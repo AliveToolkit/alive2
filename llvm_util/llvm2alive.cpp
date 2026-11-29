@@ -1299,6 +1299,24 @@ public:
       return make_unique<VectorInterleave>(*ty, value_name(i), std::move(args),
                                            factor, op);
     }
+    case llvm::Intrinsic::vector_reverse: {
+      PARSE_UNOP();
+      unsigned n = ty->getAsAggregateType()->numElementsConst();
+      vector<unsigned> mask;
+      for (unsigned j = 0; j < n; ++j)
+        mask.push_back(n - 1 - j);
+      ret = make_unique<ShuffleVector>(*ty, value_name(i), *val, *val,
+                                       std::move(mask));
+      break;
+    }
+    case llvm::Intrinsic::vector_splice_left:
+    case llvm::Intrinsic::vector_splice_right: {
+      PARSE_TRIOP();
+      auto dir = i.getIntrinsicID() == llvm::Intrinsic::vector_splice_left
+                   ? VectorSplice::Left : VectorSplice::Right;
+      ret = make_unique<VectorSplice>(*ty, value_name(i), *a, *b, *c, dir);
+      break;
+    }
 
     // do nothing intrinsics
     case llvm::Intrinsic::dbg_declare:
@@ -1645,8 +1663,10 @@ public:
                         Value **val, bool is_callsite) {
     bool precise = true;
     for (const llvm::Attribute &llvmattr : aset) {
-      if (!llvmattr.isEnumAttribute() && !llvmattr.isIntAttribute() &&
-          !llvmattr.isTypeAttribute())
+      // String attributes have no enum kind, so skip them. Every other kind
+      // must reach the switch, including the constant range ones (range and
+      // initializes).
+      if (llvmattr.isStringAttribute())
         continue;
 
       switch (llvmattr.getKindAsEnum()) {
