@@ -360,6 +360,7 @@ public:
              bool scalable = false);
 
   bool isScalable() const { return scalable; }
+  smt::expr sizeVar() const override;
   void fixup(const smt::Model &m) override;
 
   IR::StateValue extract(const IR::StateValue &vector,

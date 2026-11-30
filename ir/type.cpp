@@ -1226,6 +1226,16 @@ void VectorType::fixup(const Model &m) {
   AggregateType::fixup(m);
 }
 
+expr VectorType::sizeVar() const {
+  // When vscale isn't fixed, the number of elements is symbolic, and neither
+  // `elements` (possibly left over from fixing up another vscale) nor the
+  // children (allocated for vscale_hi) bound it, so multiply instead of
+  // summing the elements' sizes. Like the sum, this wraps around.
+  if (vscale_min_elements)
+    return numElements().zextOrTrunc(var_bw_bits) * children[0]->sizeVar();
+  return AggregateType::sizeVar();
+}
+
 unsigned VectorType::maxSubBitAccess() const {
   return elements * children[0]->maxSubBitAccess();
 }
