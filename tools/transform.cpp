@@ -1605,16 +1605,29 @@ TypingAssignments TransformVerify::getTypings() const {
   if (uses_vscale) {
     auto &attrs = t.src.getFnAttrs();
     expr vscales(false);
-    for (unsigned vs = config::vscale_lo; vs <= config::vscale_hi; vs *= 2) {
+    auto allow = [&](unsigned vs) {
       // a fixed vscale is not a type variable
+      vscales |= config::fixed_vscale()
+                   ? expr(true)
+                   : vscale_var() == expr::mkUInt(vs, vscale_var());
+    };
+    for (unsigned vs = config::vscale_lo; vs <= config::vscale_hi; vs *= 2) {
       if (attrs.vscaleInRange(vs))
-        vscales |= config::fixed_vscale()
-                     ? expr(true)
-                     : vscale_var() == expr::mkUInt(vs, vscale_var());
+        allow(vs);
     }
+    // If src's vscale_range is entirely above the range being checked, check
+    // its smallest vscale instead.
+    if (!config::fixed_vscale() && attrs.vscaleMin > config::vscale_hi &&
+        attrs.vscaleMin <= max_vector_elements)
+      allow(attrs.vscaleMin);
     c &= vscales;
   }
   return { std::move(c) };
+}
+
+bool TransformVerify::vscaleOutOfRange() const {
+  return uses_vscale && config::fixed_vscale() &&
+         !t.src.getFnAttrs().vscaleInRange(config::vscale_lo);
 }
 
 void TransformVerify::fixupTypes(const TypingAssignments &ty) {

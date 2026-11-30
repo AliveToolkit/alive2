@@ -1200,13 +1200,21 @@ expr VectorType::getTypeConstraints() const {
     r &= numElements().ugt(i).implies(elementTy == *children[i]);
   }
 
+  if (vscale_min_elements)
+    r &= vscale_var().ule(max_vector_elements / vscale_min_elements);
+
   return r;
 }
 
 void VectorType::fixup(const Model &m) {
   if (vscale_min_elements) {
     elements = vscale_min_elements * util::config::vscale_value;
-    assert(elements <= children.size());
+    assert(elements <= max_vector_elements);
+    // vscale may exceed vscale_hi (see TransformVerify::getTypings)
+    if (elements > children.size()) {
+      children.resize(elements, children[0]);
+      is_padding.resize(elements, false);
+    }
     vscale_fixed = true;
   }
   AggregateType::fixup(m);

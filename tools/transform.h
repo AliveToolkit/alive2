@@ -65,6 +65,8 @@ public:
   std::pair<std::unique_ptr<IR::State>,std::unique_ptr<IR::State>> exec() const;
   util::Errors verify() const;
   TypingAssignments getTypings() const;
+  // Whether vscale is fixed to a value that src's vscale_range excludes
+  bool vscaleOutOfRange() const;
   void fixupTypes(const TypingAssignments &ty);
 };
 

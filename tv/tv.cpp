@@ -320,6 +320,14 @@ struct TVLegacyPass final : public llvm::ModulePass {
     if (!config::quiet)
       t.print(*out);
 
+    if (verifier.vscaleOutOfRange()) {
+      if (config::quiet)
+        t.print(*out);
+      *out << "ERROR: Source's vscale_range excludes --single-vscale="
+           << config::vscale_lo << "\n\n";
+      goto done;
+    }
+
     {
       auto types = verifier.getTypings();
       if (!types) {

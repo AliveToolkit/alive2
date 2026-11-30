@@ -77,12 +77,15 @@ uint64_t getConcreteSize(llvm::TypeSize size, unsigned vscale) {
 }
 
 // Evaluates fn at every vscale that may be checked. Returns nullopt if the
-// result is not the same for all of them.
+// result is not the same for all of them. When vscale isn't fixed, a
+// function's vscale_range may ask for a vscale above vscale_hi, so this
+// covers every vscale a vector can have.
 template <typename Fn>
 static optional<uint64_t> vscale_invariant(Fn fn) {
+  unsigned hi = util::config::fixed_vscale() ? util::config::vscale_lo
+                                             : max_vector_elements;
   uint64_t r = fn(util::config::vscale_lo);
-  for (unsigned vs = util::config::vscale_lo * 2; vs <= util::config::vscale_hi;
-       vs *= 2) {
+  for (unsigned vs = util::config::vscale_lo * 2; vs <= hi; vs *= 2) {
     if (fn(vs) != r)
       return nullopt;
   }
