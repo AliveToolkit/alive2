@@ -37,6 +37,7 @@ using namespace std;
 
 #define LLVM_ARGS_PREFIX "tv-"
 #define ARGS_SRC_TGT
+#define ARGS_MULTI_VSCALE
 #define ARGS_REFINEMENT
 #include "llvm_util/cmd_args_list.h"
 
@@ -328,11 +329,23 @@ struct TVLegacyPass final : public llvm::ModulePass {
                 "ERROR: program doesn't type check!\n\n";
         goto done;
       }
-      assert(types.hasSingleTyping());
-    }
 
-    {
-      Errors errs = verifier.verify();
+      // there is one typing per vscale to check
+      Errors errs;
+      for (; types; ++types) {
+        verifier.fixupTypes(types);
+        errs = verifier.verify();
+        if (errs)
+          break;
+      }
+      if (types.hasError()) {
+        if (config::quiet)
+          t.print(*out);
+        *out << "Transformation doesn't verify!\n"
+                "ERROR: program doesn't type check!\n\n";
+        goto done;
+      }
+
       if (errs.hasWarnings())
         errs.printWarnings(*out);
 

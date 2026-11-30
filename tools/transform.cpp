@@ -2,6 +2,7 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "tools/transform.h"
+#include "ir/constant.h"
 #include "ir/globals.h"
 #include "ir/state.h"
 #include "smt/expr.h"
@@ -1387,8 +1388,46 @@ static void calculateAndInitConstants(Transform &t) {
 
 namespace tools {
 
+static bool has_scalable(const Type &ty) {
+  // symbolic types only come from the alive frontend, where vscale is fixed
+  if (dynamic_cast<const SymbolicType*>(&ty))
+    return false;
+  if (auto *vty = dynamic_cast<const VectorType*>(&ty))
+    return vty->isScalable();
+  auto *agg = ty.getAsAggregateType();
+  if (!agg)
+    return false;
+  for (unsigned i = 0, e = agg->numElementsConst(); i != e; ++i) {
+    if (has_scalable(agg->getChild(i)))
+      return true;
+    // all elements of an array have the same type
+    if (ty.isArrayType())
+      break;
+  }
+  return false;
+}
+
+static bool uses_vscale(const Function &f) {
+  if (has_scalable(f.getType()))
+    return true;
+  for (auto &l : { f.getConstants(), f.getInputs(), f.getUndefs() }) {
+    for (auto &v : l) {
+      if (dynamic_cast<const VScaleConst*>(&v) || has_scalable(v.getType()))
+        return true;
+    }
+  }
+  for (auto &i : f.instrs()) {
+    if (has_scalable(i.getType()))
+      return true;
+    if (auto *gep = dynamic_cast<const GEP*>(&i); gep && gep->hasScalableIdx())
+      return true;
+  }
+  return false;
+}
+
 TransformVerify::TransformVerify(Transform &t, bool check_each_var)
-  : t(t), check_each_var(check_each_var) {
+  : t(t), check_each_var(check_each_var),
+    uses_vscale(::uses_vscale(t.src) || ::uses_vscale(t.tgt)) {
   if (check_each_var) {
     for (auto &i : t.tgt.instrs()) {
       tgt_instrs.emplace(i.getName(), &i);
@@ -1411,7 +1450,10 @@ pair<unique_ptr<State>, unique_ptr<State>> TransformVerify::exec() const {
   sym_exec(*src_state);
   tgt_state->syncSEdataWithSrc(*src_state);
   src_state->cleanup();
-  sym_exec(*tgt_state);
+  // vscale_range is a precondition of the function, so tgt is UB if vscale
+  // is outside its range. vscale is always within src's range (getTypings).
+  sym_exec(*tgt_state, uses_vscale &&
+                       !t.tgt.getFnAttrs().vscaleInRange(config::vscale_value));
   tgt_state->cleanup();
   src_state->mkAxioms(*tgt_state);
 
@@ -1557,12 +1599,29 @@ TypingAssignments TransformVerify::getTypings() const {
         c &= i.getType() == tgt_instrs.at(i.getName())->getType();
     }
   }
+
+  // vscale ranges over the powers of two allowed by both the configuration
+  // and src's vscale_range; src is UB for any other vscale.
+  if (uses_vscale) {
+    auto &attrs = t.src.getFnAttrs();
+    expr vscales(false);
+    for (unsigned vs = config::vscale_lo; vs <= config::vscale_hi; vs *= 2) {
+      // a fixed vscale is not a type variable
+      if (attrs.vscaleInRange(vs))
+        vscales |= config::fixed_vscale()
+                     ? expr(true)
+                     : vscale_var() == expr::mkUInt(vs, vscale_var());
+    }
+    c &= vscales;
+  }
   return { std::move(c) };
 }
 
 void TransformVerify::fixupTypes(const TypingAssignments &ty) {
   if (ty.has_only_one_solution)
     return;
+  if (uses_vscale && !config::fixed_vscale())
+    config::vscale_value = ty.r.getModel().getUInt(vscale_var());
   if (t.precondition)
     t.precondition->fixupTypes(ty.r.getModel());
   t.src.fixupTypes(ty.r.getModel());
@@ -1864,10 +1923,14 @@ void Transform::preprocess() {
       } else if (auto *gep = dynamic_cast<const GEP*>(i)) {
         int mul_bits = sizeof(uint64_t) * 8 - 1;
         uint64_t const_offset = 0;
+        unsigned idx_num = 0;
         for (auto &[mul, v] : gep->getIdxs()) {
+          // a scalable offset is mul * vscale * n for some power-of-two
+          // vscale, so treat it as unknown and use the minimum stride
+          bool scalable = gep->isScalableIdx(idx_num++);
           if (mul == 0)
             continue;
-          if (auto n = getInt(*v))
+          if (auto n = getInt(*v); n && !scalable)
             const_offset += mul * (uint64_t)*n;
           else
             mul_bits = min(mul_bits, countr_zero(mul));

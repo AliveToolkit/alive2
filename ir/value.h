@@ -103,11 +103,15 @@ public:
 };
 
 
+// If splat is set, vals has a single element that is repeated in every lane
+// of a vector; used for scalable vectors, whose length is not fixed.
 class AggregateValue final : public Value {
   std::vector<Value*> vals;
+  bool splat;
 public:
-  AggregateValue(Type &type, std::vector<Value*> &&vals);
+  AggregateValue(Type &type, std::vector<Value*> &&vals, bool splat = false);
   auto& getVals() const { return vals; }
+  bool isSplat() const { return splat; }
   void rauw(const Value &what, Value &with) override;
   smt::expr getTypeConstraints() const override;
   void print(std::ostream &os) const override;

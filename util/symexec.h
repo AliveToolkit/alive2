@@ -8,6 +8,7 @@ namespace IR { class State; }
 namespace util {
 
 void sym_exec_init(IR::State &s);
-void sym_exec(IR::State &s);
+// If entry_is_ub is set, executing the function is UB.
+void sym_exec(IR::State &s, bool entry_is_ub = false);
 
 }

@@ -7,8 +7,7 @@
 ; CHECK: 0 Alive2 errors
 
 ; Functions that don't depend on vscale verify identically at every scale,
-; so vscale_range is not checked against the default single-vscale (2), and
-; changes to it are allowed.
+; so their vscale_range is ignored, and changes to it are allowed.
 define i32 @src_outside(i32 %x) vscale_range(4,4) {
   ret i32 %x
 }

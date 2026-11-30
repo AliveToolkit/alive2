@@ -86,6 +86,7 @@ int main(int argc, char **argv) {
         show_help();
         return -1;
       }
+      config::vscale_lo = config::vscale_hi = config::vscale_value;
     }
     else if (arg == "-h" || arg == "--help" || arg == "-v" ||
              arg == "--version") {

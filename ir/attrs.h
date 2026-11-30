@@ -158,6 +158,13 @@ public:
 
   uint16_t nofpclass = 0;
 
+  // vscale_range; vscaleMax == 0 means unbounded
+  unsigned vscaleMin = 1;
+  unsigned vscaleMax = 0;
+  bool vscaleInRange(unsigned vscale) const {
+    return vscale >= vscaleMin && (vscaleMax == 0 || vscale <= vscaleMax);
+  }
+
   void add(AllocKind k) { allockind |= (uint8_t)k; }
   bool has(AllocKind k) const { return allockind & (uint8_t)k; }
   bool isAlloc() const { return allockind != 0 || has(AllocSize); }

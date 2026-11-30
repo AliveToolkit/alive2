@@ -20,6 +20,9 @@ namespace IR {
 
 static constexpr unsigned max_vector_elements = 65535;
 
+// Type variable holding vscale, when it isn't fixed (see config::vscale_lo).
+smt::expr vscale_var();
+
 class AggregateType;
 class FloatType;
 class IntType;
@@ -274,6 +277,11 @@ protected:
   std::vector<bool> is_padding;
   std::vector<std::unique_ptr<SymbolicType>> sym;
   unsigned elements;
+  // For scalable vectors with a non-fixed vscale: the minimum number of
+  // elements; the actual number is this times vscale. Zero otherwise.
+  unsigned vscale_min_elements = 0;
+  // Whether fixup() has set elements for the current vscale.
+  bool vscale_fixed = false;
   bool defined = false;
 
   AggregateType(std::string &&name, bool symbolic = true);
@@ -344,6 +352,9 @@ public:
   VectorType(std::string &&name) : AggregateType(std::move(name)) {}
   VectorType(std::string &&name, unsigned elements, Type &elementTy,
              bool scalable = false);
+
+  bool isScalable() const { return scalable; }
+  void fixup(const smt::Model &m) override;
 
   IR::StateValue extract(const IR::StateValue &vector,
                          const smt::expr &index) const;

@@ -75,7 +75,7 @@ void sym_exec_init(State &s) {
   s.exec(Value::voidVal);
 }
 
-void sym_exec(State &s) {
+void sym_exec(State &s, bool entry_is_ub) {
   sym_exec_init(s);
 
   Function &f = const_cast<Function&>(s.getFn());
@@ -83,6 +83,11 @@ void sym_exec(State &s) {
   for (auto &bb : f.getBBs()) {
     if (bb->getName() == "#init" || !s.startBB(*bb))
       continue;
+
+    if (entry_is_ub) {
+      s.addUB(smt::expr(false));
+      entry_is_ub = false;
+    }
 
     for (auto &i : bb->instrs()) {
       sym_exec_instr(s, i);

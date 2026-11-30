@@ -33,8 +33,8 @@ class Value;
 
 namespace llvm_util {
 
-// Evaluate a fixed or scalable size at the configured vscale.
-uint64_t getConcreteSize(llvm::TypeSize size);
+// Evaluate a fixed or scalable size at the given vscale.
+uint64_t getConcreteSize(llvm::TypeSize size, unsigned vscale);
 
 IR::FastMathFlags parse_fmath(llvm::Instruction &i);
 

@@ -76,16 +76,24 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
   if (print_transform)
     r.t.print(out, {});
 
-  {
-    auto types = verifier.getTypings();
-    if (!types) {
-      r.status = Results::TYPE_CHECKER_FAILED;
-      return r;
-    }
-    assert(types.hasSingleTyping());
+  auto types = verifier.getTypings();
+  if (!types) {
+    r.status = Results::TYPE_CHECKER_FAILED;
+    return r;
   }
 
-  r.errs = verifier.verify();
+  // there is one typing per vscale to check
+  for (; types; ++types) {
+    verifier.fixupTypes(types);
+    r.errs = verifier.verify();
+    if (r.errs)
+      break;
+  }
+  if (types.hasError()) {
+    r.status = Results::TYPE_CHECKER_FAILED;
+    return r;
+  }
+
   if (r.errs) {
     r.status = r.errs.isUnsound() ? Results::UNSOUND : Results::FAILED_TO_PROVE;
   } else {

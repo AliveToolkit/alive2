@@ -57,6 +57,8 @@ class TransformVerify {
   Transform &t;
   std::unordered_map<std::string, const IR::Instr*> tgt_instrs;
   bool check_each_var;
+  // whether src or tgt depends on vscale
+  bool uses_vscale;
 
 public:
   TransformVerify(Transform &t, bool check_each_var);

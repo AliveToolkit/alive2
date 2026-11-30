@@ -32,7 +32,13 @@ if (!std::has_single_bit(unsigned(opt_single_vscale))) {
           "single-vscale must be a positive power of two!" << endl;
   exit(1);
 }
-config::vscale_value = opt_single_vscale;
+config::vscale_lo = config::vscale_hi = config::vscale_value = opt_single_vscale;
+#ifdef ARGS_MULTI_VSCALE
+if (!opt_single_vscale.getNumOccurrences()) {
+  config::vscale_lo = 1;
+  config::vscale_hi = 4;
+}
+#endif
 
 if ((config::disallow_ub_exploitation = opt_disallow_ub_exploitation)) {
   config::disable_undef_input = true;

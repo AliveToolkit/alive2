@@ -905,7 +905,9 @@ public:
 
 class GEP final : public MemInstr {
   Value *ptr;
+  // (stride, index); the stride is multiplied by vscale if scalable
   std::vector<std::pair<uint64_t, Value*>> idxs;
+  std::vector<bool> scalable_idxs;
   bool inbounds;
   bool nusw;
   bool nuw;
@@ -917,9 +919,14 @@ public:
     nusw |= inbounds;
   }
 
-  void addIdx(uint64_t obj_size, Value &idx);
+  void addIdx(uint64_t obj_size, Value &idx, bool scalable = false);
   Value& getPtr() const { return *ptr; }
+  // Strides of scalable indices are their minimum; see getStride()
   auto& getIdxs() const { return idxs; }
+  bool isScalableIdx(unsigned i) const { return scalable_idxs[i]; }
+  bool hasScalableIdx() const;
+  // The stride of index i at the vscale being verified
+  uint64_t getStride(unsigned i) const;
   bool isInBounds() const { return inbounds; }
   bool hasNoUnsignedSignedWrap() const { return nusw; }
   bool hasNoUnsignedWrap() const { return nuw; }
@@ -1328,14 +1335,18 @@ public:
 };
 
 
+// If the result is a scalable vector, the mask is repeated vscale times.
+// If reverse is set, the mask is ignored and v1 is reversed.
 class ShuffleVector final : public Instr {
   Value *v1, *v2;
   std::vector<unsigned> mask;
+  bool reverse;
 public:
   ShuffleVector(Type &type, std::string &&name, Value &v1, Value &v2,
-                std::vector<unsigned> mask)
-    : Instr(type, std::move(name)), v1(&v1), v2(&v2), mask(std::move(mask)) {}
-  
+                std::vector<unsigned> mask, bool reverse = false)
+    : Instr(type, std::move(name)), v1(&v1), v2(&v2), mask(std::move(mask)),
+      reverse(reverse) {}
+
   const auto& getMask() const { return mask; }
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;

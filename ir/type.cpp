@@ -40,6 +40,10 @@ unsigned Type::maxSubBitAccess() const {
   return 0;
 }
 
+expr vscale_var() {
+  return expr::mkVar("vscale", var_elements_bits);
+}
+
 expr Type::var(const char *var, unsigned bits) const {
   auto str = name + '_' + var;
   return expr::mkVar(str.c_str(), bits);
@@ -810,6 +814,8 @@ AggregateType::AggregateType(string &&name, vector<Type*> &&vchildren,
 }
 
 expr AggregateType::numElements() const {
+  if (vscale_min_elements && !vscale_fixed)
+    return expr::mkUInt(vscale_min_elements, var_elements_bits) * vscale_var();
   return defined ? expr::mkUInt(elements, var_elements_bits) :
                    var("elements", var_elements_bits);
 }
@@ -1122,8 +1128,13 @@ VectorType::VectorType(string &&name, unsigned elements, Type &elementTy,
                        bool scalable)
   : AggregateType(std::move(name), false), scalable(scalable) {
   assert(elements != 0);
-  if (scalable)
-    elements *= util::config::vscale_value;
+  if (scalable) {
+    // Allocate children for the largest vscale; fixup() sets the actual
+    // number of elements.
+    if (!util::config::fixed_vscale())
+      vscale_min_elements = elements;
+    elements *= util::config::vscale_hi;
+  }
   this->elements = elements;
   defined = true;
   children.resize(elements, &elementTy);
@@ -1192,6 +1203,15 @@ expr VectorType::getTypeConstraints() const {
   return r;
 }
 
+void VectorType::fixup(const Model &m) {
+  if (vscale_min_elements) {
+    elements = vscale_min_elements * util::config::vscale_value;
+    assert(elements <= children.size());
+    vscale_fixed = true;
+  }
+  AggregateType::fixup(m);
+}
+
 unsigned VectorType::maxSubBitAccess() const {
   return elements * children[0]->maxSubBitAccess();
 }
@@ -1213,10 +1233,14 @@ void VectorType::print(ostream &os) const {
   if (!elements)
     return;
   os << '<';
-  if (scalable)
-    os << "vscale:" << util::config::vscale_value << " x ";
-  os << (scalable ? elements / util::config::vscale_value : elements)
-     << " x " << *children[0] << '>';
+  if (vscale_min_elements)
+    os << "vscale x " << vscale_min_elements;
+  else if (scalable)
+    os << "vscale:" << util::config::vscale_value << " x "
+       << elements / util::config::vscale_value;
+  else
+    os << elements;
+  os << " x " << *children[0] << '>';
 }
 
 
