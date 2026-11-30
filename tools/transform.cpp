@@ -1587,17 +1587,15 @@ vector<unsigned> TransformVerify::vscaleCandidates() const {
 
   auto &attrs = t.src.getFnAttrs();
   if (config::fixed_vscale()) {
-    if (attrs.vscaleInRange(config::vscale_lo))
-      r.push_back(config::vscale_lo);
+    if (attrs.vscaleInRange(config::vscale_value))
+      r.push_back(config::vscale_value);
     return r;
   }
 
-  // As many powers of two as [vscale_lo, vscale_hi] has, but starting at the
-  // smallest vscale src allows, so that a vscale_range like (4, 1024) still
-  // gets several vscales checked.
-  unsigned n = countr_zero(config::vscale_hi) -
-               countr_zero(config::vscale_lo) + 1;
-  uint64_t vs = bit_ceil(max(config::vscale_lo, attrs.vscaleMin));
+  // num_vscales powers of two, starting at the smallest vscale src allows, so
+  // that a vscale_range like (4, 1024) still gets several vscales checked.
+  unsigned n = config::num_vscales;
+  uint64_t vs = bit_ceil(max(1u, attrs.vscaleMin));
   for (; n && vs <= attrs.vscaleMax && vs <= max_vector_elements; --n, vs *= 2)
     r.push_back(vs);
   return r;
@@ -1643,7 +1641,7 @@ string TransformVerify::vscaleSummary(vector<unsigned> checked,
 
 bool TransformVerify::vscaleOutOfRange() const {
   return uses_vscale && config::fixed_vscale() &&
-         !t.src.getFnAttrs().vscaleInRange(config::vscale_lo);
+         !t.src.getFnAttrs().vscaleInRange(config::vscale_value);
 }
 
 void TransformVerify::fixupTypes(const TypingAssignments &ty) {

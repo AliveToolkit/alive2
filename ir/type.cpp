@@ -1135,11 +1135,12 @@ VectorType::VectorType(string &&name, unsigned elements, Type &elementTy,
   : AggregateType(std::move(name), false), scalable(scalable) {
   assert(elements != 0);
   if (scalable) {
-    // Allocate children for the largest vscale; fixup() sets the actual
-    // number of elements.
-    if (!util::config::fixed_vscale())
+    // When vscale isn't fixed, allocate children for vscale 1; fixup() sets
+    // the actual number of elements.
+    if (util::config::fixed_vscale())
+      elements *= util::config::vscale_value;
+    else
       vscale_min_elements = elements;
-    elements *= util::config::vscale_hi;
   }
   this->elements = elements;
   defined = true;
@@ -1216,7 +1217,6 @@ void VectorType::fixup(const Model &m) {
   if (vscale_min_elements) {
     elements = vscale_min_elements * util::config::vscale_value;
     assert(elements <= max_vector_elements);
-    // vscale may exceed vscale_hi (see TransformVerify::getTypings)
     if (elements > children.size()) {
       children.resize(elements, children[0]);
       is_padding.resize(elements, false);
@@ -1229,7 +1229,7 @@ void VectorType::fixup(const Model &m) {
 expr VectorType::sizeVar() const {
   // When vscale isn't fixed, the number of elements is symbolic, and neither
   // `elements` (possibly left over from fixing up another vscale) nor the
-  // children (allocated for vscale_hi) bound it, so multiply instead of
+  // children (allocated for vscale 1) bound it, so multiply instead of
   // summing the elements' sizes. Like the sum, this wraps around.
   if (vscale_min_elements)
     return numElements().zextOrTrunc(var_bw_bits) * children[0]->sizeVar();

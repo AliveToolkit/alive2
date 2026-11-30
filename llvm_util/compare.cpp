@@ -80,7 +80,7 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
 
   if (verifier.vscaleOutOfRange())
     return Results::Error("Source's vscale_range excludes --single-vscale=" +
-                          to_string(config::vscale_lo) + "\n");
+                          to_string(config::vscale_value) + "\n");
 
   auto types = verifier.getTypings();
   if (!types) {

@@ -24,8 +24,7 @@ unsigned src_unroll_cnt = 0;
 unsigned tgt_unroll_cnt = 0;
 unsigned max_offset_bits = 64;
 unsigned max_sizet_bits = 64;
-unsigned vscale_lo = 2;
-unsigned vscale_hi = 2;
+unsigned num_vscales = 1;
 unsigned vscale_value = 2;
 
 ostream &dbg() {

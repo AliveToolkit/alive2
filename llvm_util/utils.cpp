@@ -77,15 +77,15 @@ uint64_t getConcreteSize(llvm::TypeSize size, unsigned vscale) {
 }
 
 // Evaluates fn at every vscale that may be checked. Returns nullopt if the
-// result is not the same for all of them. When vscale isn't fixed, a
-// function's vscale_range may ask for a vscale above vscale_hi, so this
-// covers every vscale a vector can have.
+// result is not the same for all of them. When vscale isn't fixed, which
+// vscales are checked depends on the function's vscale_range, so this covers
+// every vscale a vector can have.
 template <typename Fn>
 static optional<uint64_t> vscale_invariant(Fn fn) {
-  unsigned hi = util::config::fixed_vscale() ? util::config::vscale_lo
-                                             : max_vector_elements;
-  uint64_t r = fn(util::config::vscale_lo);
-  for (unsigned vs = util::config::vscale_lo * 2; vs <= hi; vs *= 2) {
+  if (util::config::fixed_vscale())
+    return fn(util::config::vscale_value);
+  uint64_t r = fn(1);
+  for (unsigned vs = 2; vs <= max_vector_elements; vs *= 2) {
     if (fn(vs) != r)
       return nullopt;
   }
@@ -241,9 +241,11 @@ Type* llvm_type2alive(const llvm::Type *ty) {
       auto ety = llvm_type2alive(vty->getElementType());
       if (!ety || elems > 1024)
         return nullptr;
+      // when vscale isn't fixed, larger vscales are ruled out by
+      // VectorType::getTypeConstraints if the vector would be too large
       uint64_t count = elems;
-      if (vty->isScalableTy())
-        count *= util::config::vscale_hi;
+      if (vty->isScalableTy() && util::config::fixed_vscale())
+        count *= util::config::vscale_value;
       if (!count || count > max_vector_elements) {
         *out << "ERROR: Vector type is too large\n";
         return nullptr;

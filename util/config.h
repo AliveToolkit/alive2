@@ -46,18 +46,17 @@ extern unsigned max_offset_bits;
 // size and size of pointers (not to be confused with program pointer size).
 extern unsigned max_sizet_bits;
 
-// Range of vscales (powers of two) to check scalable vectors at. When
-// vscale_lo == vscale_hi, vscale is fixed and scalable vectors have a fixed
-// number of elements. Otherwise, vscale is a type variable, and as many
-// vscales as this range has are checked, starting at the minimum of the
-// source's vscale_range (see TransformVerify::vscaleCandidates).
-extern unsigned vscale_lo;
-extern unsigned vscale_hi;
+// Number of vscales (consecutive powers of two) to check scalable vectors at.
+// If 1, vscale is fixed to vscale_value and scalable vectors have a fixed
+// number of elements. Otherwise, vscale is a type variable, and the vscales
+// checked start at the minimum of the source's vscale_range (see
+// TransformVerify::vscaleCandidates).
+extern unsigned num_vscales;
 
-// The vscale of the typing currently being verified.
+// The fixed vscale, or the vscale of the typing currently being verified.
 extern unsigned vscale_value;
 
-inline bool fixed_vscale() { return vscale_lo == vscale_hi; }
+inline bool fixed_vscale() { return num_vscales == 1; }
 
 std::ostream &dbg();
 void set_debug(std::ostream &os);

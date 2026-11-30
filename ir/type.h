@@ -20,7 +20,7 @@ namespace IR {
 
 static constexpr unsigned max_vector_elements = 65535;
 
-// Type variable holding vscale, when it isn't fixed (see config::vscale_lo).
+// Type variable holding vscale, when it isn't fixed (see config::num_vscales).
 smt::expr vscale_var();
 
 // Makes scalable vectors' number of elements symbolic again, undoing fixup().
