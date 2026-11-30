@@ -1397,8 +1397,7 @@ void UnaryReductionOp::print(ostream &os) const {
   case UMin:  str = "reduce_umin "; break;
   }
 
-  os << getName() << " = " << str << print_type(val->getType())
-     << val->getName();
+  os << getName() << " = " << str << *val;
 }
 
 StateValue UnaryReductionOp::toSMT(State &s) const {
@@ -1465,8 +1464,7 @@ void FpUnaryReductionOp::print(ostream &os) const {
   case FMaximum: str = "reduce_fmaximum "; break;
   }
 
-  os << getName() << " = " << str << print_type(val->getType())
-     << val->getName();
+  os << getName() << " = " << str << *val;
 }
 
 StateValue FpUnaryReductionOp::toSMT(State &s) const {
@@ -3200,7 +3198,7 @@ void Freeze::rauw(const Value &what, Value &with) {
 }
 
 void Freeze::print(ostream &os) const {
-  os << getName() << " = freeze " << print_type(getType()) << val->getName();
+  os << getName() << " = freeze " << *val;
 }
 
 StateValue Freeze::toSMT(State &s) const {
@@ -5292,7 +5290,7 @@ void VectorInterleave::print(ostream &os) const {
      << factor;
   bool first = true;
   for (auto *v : ops) {
-    os << (first ? " " : ", ") << print_type(v->getType()) << v->getName();
+    os << (first ? " " : ", ") << *v;
     first = false;
   }
 }
