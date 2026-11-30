@@ -2883,7 +2883,7 @@ StateValue FnCall::toSMT(State &s) const {
     return {};
   }
 
-  auto ret = s.addFnCall(getMangledName(ptr), std::move(inputs),
+  auto ret = s.addFnCall(getMangledName(ptr != nullptr), std::move(inputs),
                          std::move(ptr_inputs), getType(), std::move(ret_val),
                          ret_arg_ty, std::move(ret_vals), attrs, indirect_hash);
 
