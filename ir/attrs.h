@@ -158,11 +158,13 @@ public:
 
   uint16_t nofpclass = 0;
 
-  // vscale_range; vscaleMax == 0 means unbounded
+  // vscale_range. An unbounded maximum is the largest power of two that a
+  // vector can have (see max_vector_elements).
+  static constexpr unsigned maxVScale = 32768;
   unsigned vscaleMin = 1;
-  unsigned vscaleMax = 0;
+  unsigned vscaleMax = maxVScale;
   bool vscaleInRange(unsigned vscale) const {
-    return vscale >= vscaleMin && (vscaleMax == 0 || vscale <= vscaleMax);
+    return vscale >= vscaleMin && vscale <= vscaleMax;
   }
 
   void add(AllocKind k) { allockind |= (uint8_t)k; }

@@ -2031,7 +2031,7 @@ public:
     if (auto vr = f.getFnAttribute(llvm::Attribute::VScaleRange);
         vr.isValid()) {
       attrs.vscaleMin = vr.getVScaleRangeMin();
-      attrs.vscaleMax = vr.getVScaleRangeMax().value_or(0);
+      attrs.vscaleMax = vr.getVScaleRangeMax().value_or(FnAttrs::maxVScale);
     }
     vector<ParamAttrs> param_attrs;
     llvm::AttributeList attrlist = f.getAttributes();
