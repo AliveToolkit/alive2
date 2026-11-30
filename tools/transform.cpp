@@ -1166,9 +1166,6 @@ static void calculateAndInitConstants(Transform &t) {
         has_fncall |= true;
         auto &attrs = call->getAttributes();
         if (!attrs.isAlloc()) {
-          // Each callee gets its own inaccessible memory block. This must use
-          // the same name as State::addFnCall (instruction names won't do, as
-          // e.g. all void calls have the same name).
           auto count_fn = [&](bool indirect) {
             if (inaccessiblememonly_fns.emplace(call->getMangledName(indirect))
                   .second)
@@ -1181,8 +1178,6 @@ static void calculateAndInitConstants(Transform &t) {
               count_fn(call->isIndirect());
             has_write_fncall |= attrs.mem.canWriteSomething();
           }
-          // we do an indirect call if the fn is address taken. This may
-          // over-count by one (direct + indirect names), which is harmless.
           if (!call->isIndirect() && fn->getGlobalVar(call->getFnName()))
             count_fn(true);
         }
