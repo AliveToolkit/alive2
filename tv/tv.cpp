@@ -340,12 +340,16 @@ struct TVLegacyPass final : public llvm::ModulePass {
 
       // there is one typing per vscale to check
       Errors errs;
+      vector<unsigned> checked;
       for (; types; ++types) {
         verifier.fixupTypes(types);
+        if (verifier.usesVScale())
+          checked.push_back(config::vscale_value);
         errs = verifier.verify();
         if (errs)
           break;
       }
+      auto vscales = verifier.vscaleSummary(std::move(checked), (bool)errs);
       if (types.hasError()) {
         if (config::quiet)
           t.print(*out);
@@ -361,7 +365,7 @@ struct TVLegacyPass final : public llvm::ModulePass {
         if (config::quiet)
           t.print(*out);
 
-        *out << "Transformation doesn't verify!" <<
+        *out << vscales << "Transformation doesn't verify!" <<
                 (errs.isUnsound() ? " (unsound)\n" : " (not unsound)\n")
              << errs
              << "\nPass: " << pass_name << '\n';
@@ -375,7 +379,7 @@ struct TVLegacyPass final : public llvm::ModulePass {
         if (opt_error_fatal && has_failure)
           finalize();
       } else if (!config::quiet) {
-        *out << "Transformation seems to be correct!\n\n";
+        *out << vscales << "Transformation seems to be correct!\n\n";
       }
     }
 

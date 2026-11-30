@@ -48,7 +48,9 @@ extern unsigned max_sizet_bits;
 
 // Range of vscales (powers of two) to check scalable vectors at. When
 // vscale_lo == vscale_hi, vscale is fixed and scalable vectors have a fixed
-// number of elements. Otherwise, vscale is a type variable.
+// number of elements. Otherwise, vscale is a type variable, and as many
+// vscales as this range has are checked, starting at the minimum of the
+// source's vscale_range (see TransformVerify::vscaleCandidates).
 extern unsigned vscale_lo;
 extern unsigned vscale_hi;
 

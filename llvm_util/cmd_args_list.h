@@ -188,7 +188,7 @@ llvm::cl::opt<bool> opt_disallow_ub_exploitation(
 llvm::cl::opt<unsigned> opt_single_vscale(LLVM_ARGS_PREFIX "single-vscale",
   llvm::cl::desc("Check scalable vectors at this one concrete vscale, "
                  "which must be a power of two (default: alive-tv and the opt "
-                 "plugin check every power of two from 1 to 4 allowed by "
+                 "plugin check three powers of two, starting at the minimum of "
                  "the source's vscale_range; other tools use 2)"),
   llvm::cl::init(2), llvm::cl::value_desc("value"),
   llvm::cl::cat(alive_cmdargs));

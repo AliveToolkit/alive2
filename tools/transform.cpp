@@ -19,6 +19,7 @@
 #include <iostream>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -1587,7 +1588,7 @@ void TypingAssignments::operator++(void) {
 TypingAssignments TransformVerify::getTypings() const {
   // types may have been fixed up for another function's vscale
   reset_vscale_fixups();
-  auto c =t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
+  auto c = t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
 
   if (t.precondition)
     c &= t.precondition->getTypeConstraints();
@@ -1602,29 +1603,80 @@ TypingAssignments TransformVerify::getTypings() const {
     }
   }
 
-  // vscale ranges over the powers of two allowed by both the configuration
-  // and src's vscale_range; src is UB for any other vscale.
+  // vscale ranges over the candidate vscales; src is UB for any vscale
+  // outside its vscale_range.
   if (uses_vscale) {
-    auto &attrs = t.src.getFnAttrs();
     expr vscales(false);
-    auto allow = [&](unsigned vs) {
+    for (unsigned vs : vscaleCandidates()) {
       // a fixed vscale is not a type variable
       vscales |= config::fixed_vscale()
                    ? expr(true)
                    : vscale_var() == expr::mkUInt(vs, vscale_var());
-    };
-    for (unsigned vs = config::vscale_lo; vs <= config::vscale_hi; vs *= 2) {
-      if (attrs.vscaleInRange(vs))
-        allow(vs);
     }
-    // If src's vscale_range is entirely above the range being checked, check
-    // its smallest vscale instead.
-    if (!config::fixed_vscale() && attrs.vscaleMin > config::vscale_hi &&
-        attrs.vscaleMin <= max_vector_elements)
-      allow(attrs.vscaleMin);
     c &= vscales;
   }
   return { std::move(c) };
+}
+
+vector<unsigned> TransformVerify::vscaleCandidates() const {
+  vector<unsigned> r;
+  if (!uses_vscale)
+    return r;
+
+  auto &attrs = t.src.getFnAttrs();
+  if (config::fixed_vscale()) {
+    if (attrs.vscaleInRange(config::vscale_lo))
+      r.push_back(config::vscale_lo);
+    return r;
+  }
+
+  // As many powers of two as [vscale_lo, vscale_hi] has, but starting at the
+  // smallest vscale src allows, so that a vscale_range like (4, 1024) still
+  // gets several vscales checked.
+  unsigned n = countr_zero(config::vscale_hi) -
+               countr_zero(config::vscale_lo) + 1;
+  uint64_t vs = bit_ceil(max(config::vscale_lo, attrs.vscaleMin));
+  for (; n && vs <= attrs.vscaleMax && vs <= max_vector_elements; --n, vs *= 2)
+    r.push_back(vs);
+  return r;
+}
+
+string TransformVerify::vscaleSummary(vector<unsigned> checked,
+                                      bool failed) const {
+  if (!uses_vscale)
+    return {};
+
+  auto list = [](const vector<unsigned> &vs) {
+    string s;
+    for (auto v : vs) {
+      if (!s.empty())
+        s += ", ";
+      s += to_string(v);
+    }
+    return s;
+  };
+
+  // the failing vscale is the last one checked
+  optional<unsigned> failed_at;
+  if (failed && !checked.empty())
+    failed_at = checked.back();
+  sort(checked.begin(), checked.end());
+
+  string r = "Checked vscale: " + (checked.empty() ? "none" : list(checked));
+  if (failed_at) {
+    r += " (failed at vscale = " + to_string(*failed_at) + ')';
+  } else {
+    // candidates the typechecker ruled out, e.g., because a vector would be
+    // too large
+    vector<unsigned> skipped;
+    for (auto v : vscaleCandidates()) {
+      if (!binary_search(checked.begin(), checked.end(), v))
+        skipped.push_back(v);
+    }
+    if (!skipped.empty())
+      r += " (could not check: " + list(skipped) + ')';
+  }
+  return r + '\n';
 }
 
 bool TransformVerify::vscaleOutOfRange() const {

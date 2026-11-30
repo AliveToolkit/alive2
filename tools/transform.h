@@ -11,6 +11,7 @@
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 class Cache;
 
@@ -65,6 +66,14 @@ public:
   std::pair<std::unique_ptr<IR::State>,std::unique_ptr<IR::State>> exec() const;
   util::Errors verify() const;
   TypingAssignments getTypings() const;
+  bool usesVScale() const { return uses_vscale; }
+  // The vscales getTypings() allows, in increasing order; empty if neither
+  // function depends on vscale.
+  std::vector<unsigned> vscaleCandidates() const;
+  // A line saying which vscales were verified (checked, in the order they
+  // were verified; if failed, the last one failed). Empty if neither function
+  // depends on vscale.
+  std::string vscaleSummary(std::vector<unsigned> checked, bool failed) const;
   // Whether vscale is fixed to a value that src's vscale_range excludes
   bool vscaleOutOfRange() const;
   void fixupTypes(const TypingAssignments &ty);
