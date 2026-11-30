@@ -1166,21 +1166,20 @@ static void calculateAndInitConstants(Transform &t) {
         has_fncall |= true;
         auto &attrs = call->getAttributes();
         if (!attrs.isAlloc()) {
-          if (attrs.mem.canOnlyWrite(MemoryAccess::Inaccessible)) {
-            if (inaccessiblememonly_fns.emplace(call->getName()).second)
+          auto count_fn = [&](bool indirect) {
+            if (inaccessiblememonly_fns.emplace(call->getMangledName(indirect))
+                  .second)
               ++num_inaccessiblememonly_fns;
+          };
+          if (attrs.mem.canOnlyWrite(MemoryAccess::Inaccessible)) {
+            count_fn(call->isIndirect());
           } else {
-            if (attrs.mem.canOnlyRead(MemoryAccess::Inaccessible)) {
-              if (inaccessiblememonly_fns.emplace(call->getName()).second)
-                ++num_inaccessiblememonly_fns;
-            }
+            if (attrs.mem.canOnlyRead(MemoryAccess::Inaccessible))
+              count_fn(call->isIndirect());
             has_write_fncall |= attrs.mem.canWriteSomething();
           }
-          // we do an indirect call if the fn is address taken
-          if (!call->isIndirect() &&
-              fn->getGlobalVar(string_view(call->getFnName()).substr(1)) &&
-              inaccessiblememonly_fns.emplace(call->getName()).second)
-            ++num_inaccessiblememonly_fns;
+          if (!call->isIndirect() && fn->getGlobalVar(call->getFnName()))
+            count_fn(true);
         }
         if (call->isIndirect()) {
           has_indirect_fncalls = true;
