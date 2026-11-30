@@ -44,6 +44,12 @@ expr vscale_var() {
   return expr::mkVar("vscale", var_elements_bits);
 }
 
+static unsigned vscale_epoch = 1;
+
+void reset_vscale_fixups() {
+  ++vscale_epoch;
+}
+
 expr Type::var(const char *var, unsigned bits) const {
   auto str = name + '_' + var;
   return expr::mkVar(str.c_str(), bits);
@@ -814,7 +820,7 @@ AggregateType::AggregateType(string &&name, vector<Type*> &&vchildren,
 }
 
 expr AggregateType::numElements() const {
-  if (vscale_min_elements && !vscale_fixed)
+  if (vscale_min_elements && vscale_fixed_epoch != vscale_epoch)
     return expr::mkUInt(vscale_min_elements, var_elements_bits) * vscale_var();
   return defined ? expr::mkUInt(elements, var_elements_bits) :
                    var("elements", var_elements_bits);
@@ -1215,7 +1221,7 @@ void VectorType::fixup(const Model &m) {
       children.resize(elements, children[0]);
       is_padding.resize(elements, false);
     }
-    vscale_fixed = true;
+    vscale_fixed_epoch = vscale_epoch;
   }
   AggregateType::fixup(m);
 }

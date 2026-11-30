@@ -1585,7 +1585,9 @@ void TypingAssignments::operator++(void) {
 }
 
 TypingAssignments TransformVerify::getTypings() const {
-  auto c = t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
+  // types may have been fixed up for another function's vscale
+  reset_vscale_fixups();
+  auto c =t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
 
   if (t.precondition)
     c &= t.precondition->getTypeConstraints();
