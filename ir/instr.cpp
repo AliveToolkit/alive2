@@ -2717,6 +2717,16 @@ pack_return(State &s, Type &ty, StateValue &&val, const FnAttrs &attrs,
   return check_return_value(s, std::move(val), ty, attrs, args);
 }
 
+string FnCall::getMangledName(bool indirect) const {
+  ostringstream os;
+  os << (indirect ? "#indirect_call" : fnName);
+  for (auto &[arg, flags] : args) {
+    os << '#' << arg->getType();
+  }
+  os << '!' << getType();
+  return std::move(os).str();
+}
+
 StateValue FnCall::toSMT(State &s) const {
   if (approx)
     s.doesApproximation("Unknown libcall: " + fnName);
@@ -2733,10 +2743,7 @@ StateValue FnCall::toSMT(State &s) const {
   if (!ptr && has_indirect_fncalls)
     ptr = s.getFn().getGlobalVar(fnName);
 
-  ostringstream fnName_mangled;
   if (ptr) {
-    fnName_mangled << "#indirect_call";
-
     Pointer p(s.getMemory(), s.getAndAddPoisonUB(*ptr, true).value);
     auto bid = p.getShortBid();
     inputs.emplace_back(expr(bid), true);
@@ -2755,8 +2762,6 @@ StateValue FnCall::toSMT(State &s) const {
     s.addUB(p.getOffset() == 0);
     s.addUB(expr::mkUF("#fndeclty", { std::move(bid) }, expr::mkUInt(0, 32)) ==
             (indirect_hash = decl.hash()));
-  } else {
-    fnName_mangled << fnName;
   }
 
   StateValue ret_val;
@@ -2787,9 +2792,7 @@ StateValue FnCall::toSMT(State &s) const {
 
     unpack_inputs(s, *arg, arg->getType(), flags, std::move(sv), std::move(sv2),
                   inputs, ptr_inputs, i);
-    fnName_mangled << '#' << arg->getType();
   }
-  fnName_mangled << '!' << getType();
 
   // Callee must return if caller must return
   if (s.getFn().has(FnAttrs::WillReturn) &&
@@ -2880,7 +2883,7 @@ StateValue FnCall::toSMT(State &s) const {
     return {};
   }
 
-  auto ret = s.addFnCall(std::move(fnName_mangled).str(), std::move(inputs),
+  auto ret = s.addFnCall(getMangledName(ptr), std::move(inputs),
                          std::move(ptr_inputs), getType(), std::move(ret_val),
                          ret_arg_ty, std::move(ret_vals), attrs, indirect_hash);
 

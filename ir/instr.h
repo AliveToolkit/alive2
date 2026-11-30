@@ -1203,6 +1203,8 @@ public:
   uint64_t getAlign() const;
   bool isIndirect() const { return fnptr != nullptr; }
   void setTailCallSite(TailCallInfo tci) { this->tci = tci; }
+  // The name under which State records calls to this function.
+  std::string getMangledName(bool indirect) const;
 
   std::pair<uint64_t, uint64_t> getMaxAllocSize() const override;
   uint64_t getMaxAccessSize() const override;
