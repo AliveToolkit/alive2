@@ -10,6 +10,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -1253,6 +1254,64 @@ public:
       if (!val)
         return error(i);
       ret = make_unique<UnaryOp>(*ty, value_name(i), *val, UnaryOp::Copy);
+      break;
+    }
+    case llvm::Intrinsic::vector_interleave2:
+    case llvm::Intrinsic::vector_interleave3:
+    case llvm::Intrinsic::vector_interleave4:
+    case llvm::Intrinsic::vector_interleave5:
+    case llvm::Intrinsic::vector_interleave6:
+    case llvm::Intrinsic::vector_interleave7:
+    case llvm::Intrinsic::vector_interleave8:
+    case llvm::Intrinsic::vector_deinterleave2:
+    case llvm::Intrinsic::vector_deinterleave3:
+    case llvm::Intrinsic::vector_deinterleave4:
+    case llvm::Intrinsic::vector_deinterleave5:
+    case llvm::Intrinsic::vector_deinterleave6:
+    case llvm::Intrinsic::vector_deinterleave7:
+    case llvm::Intrinsic::vector_deinterleave8: {
+      auto id = i.getIntrinsicID();
+      unsigned factor = llvm::getInterleaveIntrinsicFactor(id);
+      auto op = VectorInterleave::Interleave;
+      if (factor == 0) {
+        factor = llvm::getDeinterleaveIntrinsicFactor(id);
+        op = VectorInterleave::Deinterleave;
+      }
+      assert(factor >= 2);
+
+      auto ty = llvm_type2alive(i.getType());
+      if (!ty)
+        return error(i);
+      vector<Value*> args;
+      for (auto &arg : i.args()) {
+        auto *a = get_operand(arg);
+        if (!a)
+          return error(i);
+        args.emplace_back(a);
+      }
+      for (unsigned idx = 0; idx < args.size(); ++idx) {
+        if (i.paramHasAttr(idx, llvm::Attribute::NoUndef))
+          BB->addInstr(make_unique<Assume>(*args[idx], Assume::WellDefined));
+      }
+      return make_unique<VectorInterleave>(*ty, value_name(i), std::move(args),
+                                           factor, op);
+    }
+    case llvm::Intrinsic::vector_reverse: {
+      PARSE_UNOP();
+      unsigned n = ty->getAsAggregateType()->numElementsConst();
+      vector<unsigned> mask;
+      for (unsigned j = 0; j < n; ++j)
+        mask.push_back(n - 1 - j);
+      ret = make_unique<ShuffleVector>(*ty, value_name(i), *val, *val,
+                                       std::move(mask));
+      break;
+    }
+    case llvm::Intrinsic::vector_splice_left:
+    case llvm::Intrinsic::vector_splice_right: {
+      PARSE_TRIOP();
+      auto dir = i.getIntrinsicID() == llvm::Intrinsic::vector_splice_left
+                   ? VectorSplice::Left : VectorSplice::Right;
+      ret = make_unique<VectorSplice>(*ty, value_name(i), *a, *b, *c, dir);
       break;
     }
 

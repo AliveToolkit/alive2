@@ -5269,6 +5269,168 @@ unique_ptr<Instr> ShuffleVector::dup(Function &f, const string &suffix) const {
 }
 
 
+vector<Value*> VectorInterleave::operands() const {
+  return ops;
+}
+
+bool VectorInterleave::propagatesPoison() const {
+  return false;
+}
+
+bool VectorInterleave::hasSideEffects() const {
+  return false;
+}
+
+void VectorInterleave::rauw(const Value &what, Value &with) {
+  for (auto &v : ops)
+    RAUW(v);
+}
+
+void VectorInterleave::print(ostream &os) const {
+  os << getName() << " = "
+     << (op == Interleave ? "vector_interleave" : "vector_deinterleave")
+     << factor;
+  bool first = true;
+  for (auto *v : ops) {
+    os << (first ? " " : ", ") << print_type(v->getType()) << v->getName();
+    first = false;
+  }
+}
+
+StateValue VectorInterleave::toSMT(State &s) const {
+  auto *inty = ops[0]->getType().getAsAggregateType();
+  vector<StateValue> vals;
+
+  if (op == Interleave) {
+    unsigned m = inty->numElementsConst();
+    for (unsigned i = 0; i != m; ++i) {
+      for (unsigned k = 0; k != factor; ++k) {
+        vals.emplace_back(inty->extract(s[*ops[k]], i));
+      }
+    }
+    return getType().getAsAggregateType()->aggregateVals(vals);
+  } else {
+    auto *retty = getType().getAsAggregateType();
+    auto &in = s[*ops[0]];
+    unsigned m = inty->numElementsConst() / factor;
+    for (unsigned k = 0; k != factor; ++k) {
+      vector<StateValue> lanes;
+      for (unsigned i = 0; i != m; ++i) {
+        lanes.emplace_back(inty->extract(in, i * factor + k));
+      }
+      auto &childty = retty->getChild(retty->paddedIndex(k));
+      vals.emplace_back(childty.getAsAggregateType()->aggregateVals(lanes));
+    }
+    return retty->aggregateVals(vals);
+  }
+}
+
+expr VectorInterleave::getTypeConstraints(const Function &f) const {
+  auto &inty = ops[0]->getType();
+  auto c = Value::getTypeConstraints() && inty.enforceVectorType();
+
+  auto times_factor = [this](const Type &ty) {
+    auto n = ty.getAsAggregateType()->numElements();
+    return n * expr::mkUInt(factor, n);
+  };
+
+  if (op == Interleave) {
+    for (auto *v : ops) {
+      c &= v->getType() == inty;
+    }
+    return c &&
+           getType().enforceVectorTypeSameChildTy(inty) &&
+           getType().getAsAggregateType()->numElements() == times_factor(inty);
+  }
+
+  c &= getType().enforceStructType();
+  if (auto *ty = getType().getAsStructType()) {
+    c &= ty->numElementsExcludingPadding() == factor;
+    auto &child0 = ty->getChild(ty->paddedIndex(0));
+    c &= child0.enforceVectorTypeSameChildTy(inty) &&
+         inty.getAsAggregateType()->numElements() == times_factor(child0);
+    for (unsigned k = 1; k < factor; ++k) {
+      c &= ty->getChild(ty->paddedIndex(k)) == child0;
+    }
+  }
+  return c;
+}
+
+unique_ptr<Instr>
+VectorInterleave::dup(Function &f, const string &suffix) const {
+  return make_unique<VectorInterleave>(getType(), getName() + suffix,
+                                       vector<Value*>(ops), factor, op);
+}
+
+
+vector<Value*> VectorSplice::operands() const {
+  return { v1, v2, offset };
+}
+
+bool VectorSplice::propagatesPoison() const {
+  // lane poison does not propagate to all lanes
+  return false;
+}
+
+bool VectorSplice::hasSideEffects() const {
+  return false;
+}
+
+void VectorSplice::rauw(const Value &what, Value &with) {
+  RAUW(v1);
+  RAUW(v2);
+  RAUW(offset);
+}
+
+void VectorSplice::print(ostream &os) const {
+  os << getName() << " = vector.splice." << (dir == Left ? "left " : "right ")
+     << *v1 << ", " << *v2 << ", " << *offset;
+}
+
+StateValue VectorSplice::toSMT(State &s) const {
+  auto &a = s[*v1];
+  auto &b = s[*v2];
+  auto &[off, off_np] = s[*offset];
+  auto vty = getType().getAsAggregateType();
+  unsigned n = vty->numElementsConst();
+  auto &elemTy = vty->getChild(0);
+
+  // Elements are laid out from the most significant bits down, so splicing
+  // is a left shift of concat(v1, v2) followed by taking the upper half.
+  // splice.right(k) == splice.left(n - k).
+  // If off > n, the result is poison, so we don't care about wrap-around
+  // and truncation below. Otherwise, k <= n and k * elem_bits fits in the
+  // concatenation's width.
+  expr k = dir == Left ? off : expr::mkUInt(n, off) - off;
+
+  auto splice = [&](const expr &x, const expr &y, unsigned elem_bits) {
+    expr cat = x.concat(y);
+    unsigned w = cat.bits();
+    expr amt = k.zextOrTrunc(w) * expr::mkUInt(elem_bits, w);
+    return (cat << amt).extract(w - 1, w / 2);
+  };
+
+  expr val = splice(a.value, b.value, elemTy.bits());
+  expr np  = splice(a.non_poison, b.non_poison, elemTy.np_bits(false));
+  return { std::move(val),
+           expr::mkIf(off_np && off.ule(n), std::move(np),
+                      vty->getDummyValue(false).non_poison) };
+}
+
+expr VectorSplice::getTypeConstraints(const Function &f) const {
+  return Value::getTypeConstraints() &&
+         getType().enforceVectorType() &&
+         getType() == v1->getType() &&
+         getType() == v2->getType() &&
+         offset->getType().enforceIntType(32);
+}
+
+unique_ptr<Instr> VectorSplice::dup(Function &f, const string &suffix) const {
+  return make_unique<VectorSplice>(getType(), getName() + suffix,
+                                   *v1, *v2, *offset, dir);
+}
+
+
 const ConversionOp* isCast(ConversionOp::Op op, const Value &v) {
   auto c = dynamic_cast<const ConversionOp*>(&v);
   return (c && c->getOp() == op) ? c : nullptr;
