@@ -94,7 +94,10 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
     verifier.fixupTypes(types);
     if (verifier.usesVScale())
       checked.push_back(config::vscale_value);
-    r.errs = verifier.verify();
+    auto errs = verifier.verify();
+    // keep the warnings from the vscales already checked
+    errs.addWarnings(r.errs);
+    r.errs = std::move(errs);
     if (r.errs)
       break;
   }

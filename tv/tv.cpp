@@ -345,7 +345,10 @@ struct TVLegacyPass final : public llvm::ModulePass {
         verifier.fixupTypes(types);
         if (verifier.usesVScale())
           checked.push_back(config::vscale_value);
-        errs = verifier.verify();
+        auto vs_errs = verifier.verify();
+        // keep the warnings from the vscales already checked
+        vs_errs.addWarnings(errs);
+        errs = std::move(vs_errs);
         if (errs)
           break;
       }

@@ -152,9 +152,6 @@ ostream& operator<<(ostream &os, const FnAttrs &attr) {
     print(AllocKind::Aligned, "aligned");
     os << ')';
   }
-  if (attr.vscaleMin != 1 || attr.vscaleMax != FnAttrs::maxVScale) {
-    os << " vscale_range(" << attr.vscaleMin << ", " << attr.vscaleMax << ')';
-  }
   if (attr.has(FnAttrs::AllocSize)) {
     os << " allocsize(" << attr.allocsize_0;
     if (attr.allocsize_1 != -1u)

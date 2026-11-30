@@ -181,6 +181,8 @@ public:
   void setReturnedInput(Value *v) { returned_input = v; }
 
   bool hasReturn() const;
+  // Whether the function's semantics may depend on vscale
+  bool usesVScale() const;
   unsigned bitsPointers() const { return bits_pointers; }
   unsigned bitsPtrOffset() const { return bits_ptr_offset; }
   bool isLittleEndian() const { return little_endian; }

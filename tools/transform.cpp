@@ -2,7 +2,6 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "tools/transform.h"
-#include "ir/constant.h"
 #include "ir/globals.h"
 #include "ir/state.h"
 #include "smt/expr.h"
@@ -1389,46 +1388,9 @@ static void calculateAndInitConstants(Transform &t) {
 
 namespace tools {
 
-static bool has_scalable(const Type &ty) {
-  // symbolic types only come from the alive frontend, where vscale is fixed
-  if (dynamic_cast<const SymbolicType*>(&ty))
-    return false;
-  if (auto *vty = dynamic_cast<const VectorType*>(&ty))
-    return vty->isScalable();
-  auto *agg = ty.getAsAggregateType();
-  if (!agg)
-    return false;
-  for (unsigned i = 0, e = agg->numElementsConst(); i != e; ++i) {
-    if (has_scalable(agg->getChild(i)))
-      return true;
-    // all elements of an array have the same type
-    if (ty.isArrayType())
-      break;
-  }
-  return false;
-}
-
-static bool uses_vscale(const Function &f) {
-  if (has_scalable(f.getType()))
-    return true;
-  for (auto &l : { f.getConstants(), f.getInputs(), f.getUndefs() }) {
-    for (auto &v : l) {
-      if (dynamic_cast<const VScaleConst*>(&v) || has_scalable(v.getType()))
-        return true;
-    }
-  }
-  for (auto &i : f.instrs()) {
-    if (has_scalable(i.getType()))
-      return true;
-    if (auto *gep = dynamic_cast<const GEP*>(&i); gep && gep->hasScalableIdx())
-      return true;
-  }
-  return false;
-}
-
 TransformVerify::TransformVerify(Transform &t, bool check_each_var)
   : t(t), check_each_var(check_each_var),
-    uses_vscale(::uses_vscale(t.src) || ::uses_vscale(t.tgt)) {
+    uses_vscale(t.src.usesVScale() || t.tgt.usesVScale()) {
   if (check_each_var) {
     for (auto &i : t.tgt.instrs()) {
       tgt_instrs.emplace(i.getName(), &i);
