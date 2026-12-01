@@ -158,7 +158,7 @@ public:
 
   uint16_t nofpclass = 0;
 
-  static constexpr unsigned maxVScale = 32768;
+  static constexpr unsigned maxVScale = 1024;
   unsigned vscaleMin = 1;
   unsigned vscaleMax = maxVScale;
   bool vscaleInRange(unsigned vscale) const {
