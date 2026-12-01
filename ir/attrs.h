@@ -158,8 +158,6 @@ public:
 
   uint16_t nofpclass = 0;
 
-  // vscale_range. An unbounded maximum is the largest power of two that a
-  // vector can have (see max_vector_elements).
   static constexpr unsigned maxVScale = 32768;
   unsigned vscaleMin = 1;
   unsigned vscaleMax = maxVScale;
