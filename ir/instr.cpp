@@ -3783,7 +3783,9 @@ bool AssumeVal::propagatesPoison() const {
 }
 
 bool AssumeVal::hasSideEffects() const {
-  return false;
+  // A well-defined assumption is UB when it fails, so it must stay even if its
+  // result is unused.
+  return is_welldefined;
 }
 
 DEFINE_AS_RETZERO(AssumeVal, getMaxGEPOffset)
