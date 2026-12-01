@@ -76,20 +76,25 @@ uint64_t getConcreteSize(llvm::TypeSize size, unsigned vscale) {
   return size.getKnownMinValue() * (size.isScalable() ? vscale : 1);
 }
 
-// Evaluates fn at every vscale that may be checked. Returns nullopt if the
-// result is not the same for all of them. When vscale isn't fixed, which
-// vscales are checked depends on the function's vscale_range, so this covers
-// every vscale a vector can have.
-template <typename Fn>
-static optional<uint64_t> vscale_invariant(Fn fn) {
-  if (util::config::fixed_vscale())
-    return fn(util::config::vscale_value);
-  uint64_t r = fn(1);
-  for (unsigned vs = 2; vs <= max_vector_elements; vs *= 2) {
-    if (fn(vs) != r)
-      return nullopt;
+// The padding (in bytes) after an element of the given size (in bits) that
+// has space bytes until the next element. Returns nullopt if the padding
+// depends on vscale, as types are translated once for all vscales. Scalable
+// sizes are their minimum times vscale, so the padding is space_min * vscale -
+// ceil(bits_min * vscale / 8), which is the same for every vscale only if the
+// element fills its space exactly.
+static optional<uint64_t> layout_padding(llvm::TypeSize space,
+                                         llvm::TypeSize bits) {
+  assert(space.isScalable() == bits.isScalable());
+  if (util::config::fixed_vscale() || !space.isScalable()) {
+    auto vs = util::config::vscale_value;
+    auto sz = llvm::divideCeil(getConcreteSize(bits, vs), 8);
+    auto space_sz = getConcreteSize(space, vs);
+    assert(sz <= space_sz);
+    return space_sz - sz;
   }
-  return r;
+  if (bits.getKnownMinValue() == 8 * space.getKnownMinValue())
+    return 0;
+  return nullopt;
 }
 
 FastMathFlags parse_fmath(llvm::Instruction &i) {
@@ -201,16 +206,11 @@ Type* llvm_type2alive(const llvm::Type *ty) {
         if (!layout)
           continue;
 
-        auto padding = vscale_invariant([&](unsigned vs) {
-          auto ofs = getConcreteSize(layout->getElementOffset(i), vs);
-          auto sz =
-            llvm::divideCeil(getConcreteSize(DL->getTypeSizeInBits(e), vs), 8);
-          auto ofs_next = getConcreteSize(i + 1 == strty->getNumElements() ?
-                  layout->getSizeInBytes() :
-                  layout->getElementOffset(i + 1), vs);
-          assert(ofs + sz <= ofs_next);
-          return ofs_next - ofs - sz;
-        });
+        auto ofs_next = i + 1 == strty->getNumElements() ?
+                          layout->getSizeInBytes() :
+                          layout->getElementOffset(i + 1);
+        auto padding = layout_padding(ofs_next - layout->getElementOffset(i),
+                                      DL->getTypeSizeInBits(e));
         if (!padding) {
           *out << "ERROR: Struct layout depends on vscale; "
                   "try --single-vscale\n";
@@ -241,8 +241,6 @@ Type* llvm_type2alive(const llvm::Type *ty) {
       auto ety = llvm_type2alive(vty->getElementType());
       if (!ety || elems > 1024)
         return nullptr;
-      // when vscale isn't fixed, larger vscales are ruled out by
-      // VectorType::getTypeConstraints if the vector would be too large
       uint64_t count = elems;
       if (vty->isScalableTy() && util::config::fixed_vscale())
         count *= util::config::vscale_value;
@@ -267,16 +265,11 @@ Type* llvm_type2alive(const llvm::Type *ty) {
 
       Type *paddingTy = nullptr;
       if (elemty->isSized()) {
-        auto padding = vscale_invariant([&](unsigned vs) {
-          auto sz_with_padding =
-            getConcreteSize(DL->getTypeAllocSize(elemty), vs);
-          auto sz = llvm::divideCeil(
-            getConcreteSize(DL->getTypeSizeInBits(elemty), vs), 8);
-          assert(getConcreteSize(DL->getTypeAllocSize(
-                   const_cast<llvm::ArrayType *>(aty)), vs) ==
-                 elems * sz_with_padding);
-          return sz_with_padding - sz;
-        });
+        auto sz_with_padding = DL->getTypeAllocSize(elemty);
+        assert(DL->getTypeAllocSize(const_cast<llvm::ArrayType *>(aty)) ==
+               sz_with_padding * elems);
+        auto padding = layout_padding(sz_with_padding,
+                                      DL->getTypeSizeInBits(elemty));
         if (!padding) {
           *out << "ERROR: Array layout depends on vscale; "
                   "try --single-vscale\n";

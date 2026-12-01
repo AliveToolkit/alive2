@@ -316,7 +316,6 @@ bool Function::hasReturn() const {
 }
 
 static bool has_scalable(const Type &ty) {
-  // symbolic types only come from the alive frontend, where vscale is fixed
   if (dynamic_cast<const SymbolicType*>(&ty))
     return false;
   if (auto *vty = dynamic_cast<const VectorType*>(&ty))
@@ -327,7 +326,6 @@ static bool has_scalable(const Type &ty) {
   for (unsigned i = 0, e = agg->numElementsConst(); i != e; ++i) {
     if (has_scalable(agg->getChild(i)))
       return true;
-    // all elements of an array have the same type
     if (ty.isArrayType())
       break;
   }
@@ -953,7 +951,6 @@ void Function::print(ostream &os, bool print_header) const {
     if (isVarArgs())
       os << (first ? "..." : ", ...");
     os << ')' << attrs;
-    // vscale_range only matters if the function depends on vscale
     if (usesVScale())
       os << " vscale_range(" << attrs.vscaleMin << ", " << attrs.vscaleMax
          << ')';

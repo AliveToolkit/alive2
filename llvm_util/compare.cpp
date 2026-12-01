@@ -97,7 +97,6 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
     verifier.fixupTypes(typing);
     auto errs = verifier.verify();
     verifier.printVScaleChecked(out, (bool)errs);
-    // keep the warnings from the vscales already checked
     errs.addWarnings(r.errs);
     r.errs = std::move(errs);
     if (r.errs)

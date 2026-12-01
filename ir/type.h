@@ -20,12 +20,9 @@ namespace IR {
 
 static constexpr unsigned max_vector_elements = 65535;
 
-// Type variable holding vscale, when it isn't fixed (see config::num_vscales).
+// This holds vscale, when it isn't fixed
 smt::expr vscale_var();
 
-// Makes scalable vectors' number of elements symbolic again, undoing fixup().
-// Call before computing type constraints, since types are shared across
-// functions (e.g., cached by llvm2alive).
 void reset_vscale_fixups();
 
 class AggregateType;
@@ -286,7 +283,7 @@ protected:
   // elements; the actual number is this times vscale. Zero otherwise.
   unsigned vscale_min_elements = 0;
   // fixup() has set elements for the current vscale iff this equals the
-  // current epoch (see reset_vscale_fixups()).
+  // current epoch.
   unsigned vscale_fixed_epoch = 0;
   bool defined = false;
 

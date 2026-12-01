@@ -905,7 +905,6 @@ public:
 
 class GEP final : public MemInstr {
   Value *ptr;
-  // (stride, index); the stride is multiplied by vscale if scalable
   std::vector<std::pair<uint64_t, Value*>> idxs;
   std::vector<bool> scalable_idxs;
   bool inbounds;
@@ -1335,8 +1334,6 @@ public:
 };
 
 
-// If the result is a scalable vector, the mask is repeated vscale times.
-// If reverse is set, the mask is ignored and v1 is reversed.
 class ShuffleVector final : public Instr {
   Value *v1, *v2;
   std::vector<unsigned> mask;
