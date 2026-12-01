@@ -59,7 +59,7 @@ class TransformVerify {
   std::unordered_map<std::string, const IR::Instr*> tgt_instrs;
   bool check_each_var;
   // whether the result can depend on vscale: src or tgt uses it, or tgt
-  // narrows vscale_range and there are calls (whose callees may use it)
+  // narrows vscale_range (running outside it is UB)
   bool uses_vscale;
 
   // Type constraints of src, tgt, and the precondition, without restricting

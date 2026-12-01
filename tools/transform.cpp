@@ -1386,23 +1386,14 @@ static void calculateAndInitConstants(Transform &t) {
 }
 
 
-static bool has_fn_calls(const Function &f) {
-  for (auto &i : f.instrs()) {
-    if (dynamic_cast<const FnCall*>(&i))
-      return true;
-  }
-  return false;
-}
-
 // Whether the result of verifying t can depend on vscale
 static bool depends_on_vscale(const Transform &t) {
   if (t.src.usesVScale() || t.tgt.usesVScale())
     return true;
-  // A callee may use vscale, so narrowing tgt's vscale_range adds UB for the
-  // vscales that are no longer in it. Without calls, nothing observes vscale,
-  // so vscale_range doesn't matter.
-  return !t.tgt.getFnAttrs().vscaleRangeIncludes(t.src.getFnAttrs()) &&
-         (has_fn_calls(t.src) || has_fn_calls(t.tgt));
+  // Running a function at a vscale outside its vscale_range is UB, so
+  // narrowing tgt's vscale_range adds UB for the vscales that are no longer
+  // in it, even if nothing in either function observes vscale.
+  return !t.tgt.getFnAttrs().vscaleRangeIncludes(t.src.getFnAttrs());
 }
 
 namespace tools {

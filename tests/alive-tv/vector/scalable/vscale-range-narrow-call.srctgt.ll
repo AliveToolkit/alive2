@@ -1,5 +1,5 @@
-; Neither function uses vscale itself, but the callee may, so the target may
-; not narrow vscale_range.
+; Neither function uses vscale itself, but the target still may not narrow
+; vscale_range, here with a callee that may observe vscale.
 ; ERROR: Source is more defined than target
 
 declare void @f()

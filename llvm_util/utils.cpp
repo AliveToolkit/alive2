@@ -213,7 +213,7 @@ Type* llvm_type2alive(const llvm::Type *ty) {
                                       DL->getTypeSizeInBits(e));
         if (!padding) {
           *out << "ERROR: Struct layout depends on vscale; "
-                  "try --single-vscale\n";
+                  "check a single vscale (single-vscale option)\n";
           return nullptr;
         }
 
@@ -272,7 +272,7 @@ Type* llvm_type2alive(const llvm::Type *ty) {
                                       DL->getTypeSizeInBits(elemty));
         if (!padding) {
           *out << "ERROR: Array layout depends on vscale; "
-                  "try --single-vscale\n";
+                  "check a single vscale (single-vscale option)\n";
           return nullptr;
         }
         if (*padding != 0) {
