@@ -332,6 +332,12 @@ struct TVLegacyPass final : public llvm::ModulePass {
       if (!types) {
         if (config::quiet)
           t.print(*out);
+        if (verifier.allVScalesExcluded()) {
+          verifier.printVScalesNotChecked(*out, {});
+          *out << "ERROR: No vscale in the source's vscale_range could be "
+                  "checked\n\n";
+          goto done;
+        }
         *out << "Transformation doesn't verify!\n"
                 "ERROR: program doesn't type check!\n\n";
         goto done;

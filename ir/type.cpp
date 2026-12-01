@@ -969,8 +969,11 @@ expr AggregateType::sizeVar() const {
 expr AggregateType::operator==(const AggregateType &rhs) const {
   expr elems = numElements();
   expr res = elems == rhs.numElements();
-  for (unsigned i = 0, e = min(children.size(), rhs.children.size());
-       i != e; ++i) {
+  unsigned e = min(children.size(), rhs.children.size());
+  // the lanes of a scalable vector all share one child
+  if (vscale_min_elements && rhs.vscale_min_elements)
+    e = min(e, 1u);
+  for (unsigned i = 0; i != e; ++i) {
     res &= elems.ugt(i).implies(*children[i] == *rhs.children[i]);
   }
   return res;
@@ -1194,34 +1197,40 @@ StateValue VectorType::update(const StateValue &vector,
 
 expr VectorType::getTypeConstraints() const {
   auto &elementTy = *children[0];
-  expr r = AggregateType::getTypeConstraints() &&
-           (elementTy.enforceIntType() ||
+  expr r = (elementTy.enforceIntType() ||
             elementTy.enforceFloatType() ||
             elementTy.enforcePtrType()) &&
            numElements() != 0;
+
+  // The lanes of a scalable vector all share one child, and there may be
+  // many of them (as many as the largest vscale checked so far), so look at
+  // that child only.
+  if (vscale_min_elements)
+    return r && elementTy.getTypeConstraints() &&
+           vscale_var().ule(max_vector_elements / vscale_min_elements);
+
+  r &= AggregateType::getTypeConstraints();
 
   // all elements have the same type
   for (unsigned i = 1, e = children.size(); i != e; ++i) {
     r &= numElements().ugt(i).implies(elementTy == *children[i]);
   }
-
-  if (vscale_min_elements)
-    r &= vscale_var().ule(max_vector_elements / vscale_min_elements);
-
   return r;
 }
 
 void VectorType::fixup(const Model &m) {
-  if (vscale_min_elements) {
-    elements = vscale_min_elements * util::config::vscale_value;
-    assert(elements <= max_vector_elements);
-    if (elements > children.size()) {
-      children.resize(elements, children[0]);
-      is_padding.resize(elements, false);
-    }
-    vscale_fixed_epoch = vscale_epoch;
+  if (!vscale_min_elements) {
+    AggregateType::fixup(m);
+    return;
   }
-  AggregateType::fixup(m);
+  elements = vscale_min_elements * util::config::vscale_value;
+  assert(elements <= max_vector_elements);
+  auto *child = children[0];
+  children.resize(elements, child);
+  is_padding.resize(elements, false);
+  vscale_fixed_epoch = vscale_epoch;
+  // every lane is the same child
+  child->fixup(m);
 }
 
 expr VectorType::sizeVar() const {

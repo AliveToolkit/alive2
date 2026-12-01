@@ -158,11 +158,20 @@ public:
 
   uint16_t nofpclass = 0;
 
-  static constexpr unsigned maxVScale = 1024;
+  // vscale_range; vscaleMax == 0 means there is no upper bound
   unsigned vscaleMin = 1;
-  unsigned vscaleMax = maxVScale;
+  unsigned vscaleMax = 0;
   bool vscaleInRange(unsigned vscale) const {
-    return vscale >= vscaleMin && vscale <= vscaleMax;
+    return vscale >= vscaleMin && (vscaleMax == 0 || vscale <= vscaleMax);
+  }
+  bool hasDefaultVScaleRange() const {
+    return vscaleMin == 1 && vscaleMax == 0;
+  }
+  // Whether every vscale in other's vscale_range is also in this one's
+  bool vscaleRangeIncludes(const FnAttrs &other) const {
+    return vscaleMin <= other.vscaleMin &&
+           (vscaleMax == 0 || (other.vscaleMax != 0 &&
+                               other.vscaleMax <= vscaleMax));
   }
 
   void add(AllocKind k) { allockind |= (uint8_t)k; }

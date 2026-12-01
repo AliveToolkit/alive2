@@ -1386,11 +1386,29 @@ static void calculateAndInitConstants(Transform &t) {
 }
 
 
+static bool has_fn_calls(const Function &f) {
+  for (auto &i : f.instrs()) {
+    if (dynamic_cast<const FnCall*>(&i))
+      return true;
+  }
+  return false;
+}
+
+// Whether the result of verifying t can depend on vscale
+static bool depends_on_vscale(const Transform &t) {
+  if (t.src.usesVScale() || t.tgt.usesVScale())
+    return true;
+  // A callee may use vscale, so narrowing tgt's vscale_range adds UB for the
+  // vscales that are no longer in it. Without calls, nothing observes vscale,
+  // so vscale_range doesn't matter.
+  return !t.tgt.getFnAttrs().vscaleRangeIncludes(t.src.getFnAttrs()) &&
+         (has_fn_calls(t.src) || has_fn_calls(t.tgt));
+}
+
 namespace tools {
 
 TransformVerify::TransformVerify(Transform &t, bool check_each_var)
-  : t(t), check_each_var(check_each_var),
-    uses_vscale(t.src.usesVScale() || t.tgt.usesVScale()) {
+  : t(t), check_each_var(check_each_var), uses_vscale(depends_on_vscale(t)) {
   if (check_each_var) {
     for (auto &i : t.tgt.instrs()) {
       tgt_instrs.emplace(i.getName(), &i);
@@ -1547,7 +1565,7 @@ void TypingAssignments::operator++(void) {
   }
 }
 
-TypingAssignments TransformVerify::getTypings() const {
+expr TransformVerify::typeConstraints() const {
   // types may have been fixed up for another function's vscale
   reset_vscale_fixups();
   auto c = t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
@@ -1564,6 +1582,11 @@ TypingAssignments TransformVerify::getTypings() const {
         c &= i.getType() == tgt_instrs.at(i.getName())->getType();
     }
   }
+  return c;
+}
+
+TypingAssignments TransformVerify::getTypings() const {
+  auto c = typeConstraints();
 
   // vscale ranges over the candidate vscales; src is UB for any vscale
   // outside its vscale_range.
@@ -1602,8 +1625,21 @@ vector<Result> TransformVerify::allTypings(TypingAssignments &ty) const {
                 [&](const Result &a, const Result &b) {
       return a.getModel().getUInt(var) < b.getModel().getUInt(var);
     });
+    // vscale must be the only type variable, so it's one typing per vscale
+    assert(adjacent_find(typings.begin(), typings.end(),
+                         [&](const Result &a, const Result &b) {
+      return a.getModel().getUInt(var) == b.getModel().getUInt(var);
+    }) == typings.end());
   }
   return typings;
+}
+
+bool TransformVerify::allVScalesExcluded() const {
+  if (!uses_vscale || config::fixed_vscale())
+    return false;
+  // getTypings() failed; see if it's only because of the vscale candidates
+  TypingAssignments ty(typeConstraints());
+  return (bool)ty;
 }
 
 vector<unsigned> TransformVerify::vscaleCandidates() const {
@@ -1620,9 +1656,12 @@ vector<unsigned> TransformVerify::vscaleCandidates() const {
 
   // num_vscales powers of two (or all up to max_vscale), starting at the
   // smallest vscale src allows, so that a vscale_range like (4, 1024) still
-  // gets several vscales checked.
+  // gets several vscales checked. Vectors can't have more than
+  // max_vector_elements elements, so neither can vscale exceed that.
   unsigned n = config::max_vscale ? UINT_MAX : config::num_vscales;
-  uint64_t limit = min<uint64_t>(attrs.vscaleMax, max_vector_elements);
+  uint64_t limit = max_vector_elements;
+  if (attrs.vscaleMax)
+    limit = min<uint64_t>(limit, attrs.vscaleMax);
   if (config::max_vscale)
     limit = min<uint64_t>(limit, config::max_vscale);
   for (uint64_t vs = bit_ceil(max(1u, attrs.vscaleMin)); n && vs <= limit;

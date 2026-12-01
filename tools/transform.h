@@ -58,8 +58,13 @@ class TransformVerify {
   Transform &t;
   std::unordered_map<std::string, const IR::Instr*> tgt_instrs;
   bool check_each_var;
-  // whether src or tgt depends on vscale
+  // whether the result can depend on vscale: src or tgt uses it, or tgt
+  // narrows vscale_range and there are calls (whose callees may use it)
   bool uses_vscale;
+
+  // Type constraints of src, tgt, and the precondition, without restricting
+  // vscale to the candidates
+  smt::expr typeConstraints() const;
 
 public:
   TransformVerify(Transform &t, bool check_each_var);
@@ -70,6 +75,10 @@ public:
   // is only one typing and it needs no fixup, it is a Result without a model.
   // Check ty.hasError() afterwards.
   std::vector<smt::Result> allTypings(TypingAssignments &ty) const;
+  // After getTypings() found no typing: whether that's only because none of
+  // the candidate vscales is feasible (e.g., a vector would be too large),
+  // rather than a type error.
+  bool allVScalesExcluded() const;
   bool usesVScale() const { return uses_vscale; }
   // The vscales getTypings() allows, in increasing order; empty if neither
   // function depends on vscale.

@@ -81,6 +81,11 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
 
   auto types = verifier.getTypings();
   if (!types) {
+    if (verifier.allVScalesExcluded()) {
+      verifier.printVScalesNotChecked(out, {});
+      return Results::Error("No vscale in the source's vscale_range could be "
+                            "checked\n");
+    }
     r.status = Results::TYPE_CHECKER_FAILED;
     return r;
   }
