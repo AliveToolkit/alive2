@@ -22,8 +22,6 @@ struct Results {
   Transform t;
   string error;
   Errors errs;
-  // which vscales were verified; empty if vscale doesn't matter
-  string vscales;
   enum {
     ERROR,
     TYPE_CHECKER_FAILED,
@@ -87,23 +85,23 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
     return r;
   }
 
-  // there is one typing per vscale to check
-  vector<unsigned> checked;
-  for (; types; ++types) {
-    verifier.fixupTypes(types);
-    if (verifier.usesVScale())
-      checked.push_back(config::vscale_value);
+  // there is one typing per vscale to check, in increasing order
+  auto typings = verifier.allTypings(types);
+  if (types.hasError()) {
+    r.status = Results::TYPE_CHECKER_FAILED;
+    return r;
+  }
+
+  verifier.printVScalesNotChecked(out, typings);
+  for (auto &typing : typings) {
+    verifier.fixupTypes(typing);
     auto errs = verifier.verify();
+    verifier.printVScaleChecked(out, (bool)errs);
     // keep the warnings from the vscales already checked
     errs.addWarnings(r.errs);
     r.errs = std::move(errs);
     if (r.errs)
       break;
-  }
-  r.vscales = verifier.vscaleSummary(std::move(checked), (bool)r.errs);
-  if (types.hasError()) {
-    r.status = Results::TYPE_CHECKER_FAILED;
-    return r;
   }
 
   if (r.errs) {
@@ -131,8 +129,6 @@ bool Verifier::compareFunctions(llvm::Function &F1, llvm::Function &F2) {
 
   if (r.errs.hasWarnings())
     r.errs.printWarnings(out);
-
-  out << r.vscales;
 
   switch (r.status) {
   case Results::ERROR:

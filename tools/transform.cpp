@@ -1580,6 +1580,32 @@ TypingAssignments TransformVerify::getTypings() const {
   return { std::move(c) };
 }
 
+vector<Result> TransformVerify::allTypings(TypingAssignments &ty) const {
+  vector<Result> typings;
+  if (ty.has_only_one_solution) {
+    typings.emplace_back();
+    ty.is_unsat = true;
+    return typings;
+  }
+
+  EnableSMTQueriesTMP tmp;
+  while (ty.r.isSat()) {
+    ty.s.block(ty.r.getModel(), &ty.sneg);
+    typings.emplace_back(std::move(ty.r));
+    ty.r = ty.s.check("typing");
+  }
+
+  // verify the vscales in increasing order, so the output is deterministic
+  if (uses_vscale && !config::fixed_vscale()) {
+    auto var = vscale_var();
+    stable_sort(typings.begin(), typings.end(),
+                [&](const Result &a, const Result &b) {
+      return a.getModel().getUInt(var) < b.getModel().getUInt(var);
+    });
+  }
+  return typings;
+}
+
 vector<unsigned> TransformVerify::vscaleCandidates() const {
   vector<unsigned> r;
   if (!uses_vscale)
@@ -1605,42 +1631,26 @@ vector<unsigned> TransformVerify::vscaleCandidates() const {
   return r;
 }
 
-string TransformVerify::vscaleSummary(vector<unsigned> checked,
-                                      bool failed) const {
-  if (!uses_vscale)
-    return {};
+void TransformVerify::printVScalesNotChecked(
+    ostream &os, const vector<Result> &typings) const {
+  if (!uses_vscale || config::fixed_vscale())
+    return;
 
-  auto list = [](const vector<unsigned> &vs) {
-    string s;
-    for (auto v : vs) {
-      if (!s.empty())
-        s += ", ";
-      s += to_string(v);
-    }
-    return s;
-  };
-
-  // the failing vscale is the last one checked
-  optional<unsigned> failed_at;
-  if (failed && !checked.empty())
-    failed_at = checked.back();
-  sort(checked.begin(), checked.end());
-
-  string r = "Checked vscale: " + (checked.empty() ? "none" : list(checked));
-  if (failed_at) {
-    r += " (failed at vscale = " + to_string(*failed_at) + ')';
-  } else {
-    // candidates the typechecker ruled out, e.g., because a vector would be
-    // too large
-    vector<unsigned> skipped;
-    for (auto v : vscaleCandidates()) {
-      if (!binary_search(checked.begin(), checked.end(), v))
-        skipped.push_back(v);
-    }
-    if (!skipped.empty())
-      r += " (could not check: " + list(skipped) + ')';
+  auto var = vscale_var();
+  for (auto vs : vscaleCandidates()) {
+    bool found = any_of(typings.begin(), typings.end(),
+                        [&](const Result &r) {
+      return r.isSat() && r.getModel().getUInt(var) == vs;
+    });
+    if (!found)
+      os << "Could not check vscale = " << vs << '\n';
   }
-  return r + '\n';
+}
+
+void TransformVerify::printVScaleChecked(ostream &os, bool failed) const {
+  if (uses_vscale)
+    os << "Checked vscale = " << config::vscale_value
+       << (failed ? " (failed)\n" : "\n");
 }
 
 string TransformVerify::vscaleRangeError() const {
@@ -1662,12 +1672,19 @@ string TransformVerify::vscaleRangeError() const {
 void TransformVerify::fixupTypes(const TypingAssignments &ty) {
   if (ty.has_only_one_solution)
     return;
+  fixupTypes(ty.r);
+}
+
+void TransformVerify::fixupTypes(const Result &typing) {
+  if (!typing.isSat())
+    return;
+  auto &m = typing.getModel();
   if (uses_vscale && !config::fixed_vscale())
-    config::vscale_value = ty.r.getModel().getUInt(vscale_var());
+    config::vscale_value = m.getUInt(vscale_var());
   if (t.precondition)
-    t.precondition->fixupTypes(ty.r.getModel());
-  t.src.fixupTypes(ty.r.getModel());
-  t.tgt.fixupTypes(ty.r.getModel());
+    t.precondition->fixupTypes(m);
+  t.src.fixupTypes(m);
+  t.tgt.fixupTypes(m);
 }
 
 static map<string_view, Instr*> can_remove_init(Function &fn) {

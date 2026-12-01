@@ -66,18 +66,27 @@ public:
   std::pair<std::unique_ptr<IR::State>,std::unique_ptr<IR::State>> exec() const;
   util::Errors verify() const;
   TypingAssignments getTypings() const;
+  // All of ty's typings, in increasing order of vscale; consumes ty. If there
+  // is only one typing and it needs no fixup, it is a Result without a model.
+  // Check ty.hasError() afterwards.
+  std::vector<smt::Result> allTypings(TypingAssignments &ty) const;
   bool usesVScale() const { return uses_vscale; }
   // The vscales getTypings() allows, in increasing order; empty if neither
   // function depends on vscale.
   std::vector<unsigned> vscaleCandidates() const;
-  // A line saying which vscales were verified (checked, in the order they
-  // were verified; if failed, the last one failed). Empty if neither function
-  // depends on vscale.
-  std::string vscaleSummary(std::vector<unsigned> checked, bool failed) const;
+  // Print a line per candidate vscale the typechecker ruled out (e.g., because
+  // a vector would be too large). Nothing if vscale is fixed or doesn't matter.
+  void printVScalesNotChecked(
+    std::ostream &os,
+    const std::vector<smt::Result> &typings) const;
+  // Print a line saying the current typing's vscale was checked, and whether
+  // it failed. Nothing if neither function depends on vscale.
+  void printVScaleChecked(std::ostream &os, bool failed) const;
   // Why no vscale the options allow is in src's vscale_range, e.g., vscale is
   // fixed to a value src's vscale_range excludes. Empty if there is one.
   std::string vscaleRangeError() const;
   void fixupTypes(const TypingAssignments &ty);
+  void fixupTypes(const smt::Result &typing);
 };
 
 

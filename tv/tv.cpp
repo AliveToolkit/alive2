@@ -337,21 +337,8 @@ struct TVLegacyPass final : public llvm::ModulePass {
         goto done;
       }
 
-      // there is one typing per vscale to check
-      Errors errs;
-      vector<unsigned> checked;
-      for (; types; ++types) {
-        verifier.fixupTypes(types);
-        if (verifier.usesVScale())
-          checked.push_back(config::vscale_value);
-        auto vs_errs = verifier.verify();
-        // keep the warnings from the vscales already checked
-        vs_errs.addWarnings(errs);
-        errs = std::move(vs_errs);
-        if (errs)
-          break;
-      }
-      auto vscales = verifier.vscaleSummary(std::move(checked), (bool)errs);
+      // there is one typing per vscale to check, in increasing order
+      auto typings = verifier.allTypings(types);
       if (types.hasError()) {
         if (config::quiet)
           t.print(*out);
@@ -360,14 +347,32 @@ struct TVLegacyPass final : public llvm::ModulePass {
         goto done;
       }
 
+      Errors errs;
+      if (!config::quiet)
+        verifier.printVScalesNotChecked(*out, typings);
+      for (auto &typing : typings) {
+        verifier.fixupTypes(typing);
+        auto vs_errs = verifier.verify();
+        if (!config::quiet)
+          verifier.printVScaleChecked(*out, (bool)vs_errs);
+        // keep the warnings from the vscales already checked
+        vs_errs.addWarnings(errs);
+        errs = std::move(vs_errs);
+        if (errs)
+          break;
+      }
+
       if (errs.hasWarnings())
         errs.printWarnings(*out);
 
       if (errs) {
-        if (config::quiet)
+        if (config::quiet) {
           t.print(*out);
+          // vscale_value is still the one that failed
+          verifier.printVScaleChecked(*out, true);
+        }
 
-        *out << vscales << "Transformation doesn't verify!" <<
+        *out << "Transformation doesn't verify!" <<
                 (errs.isUnsound() ? " (unsound)\n" : " (not unsound)\n")
              << errs
              << "\nPass: " << pass_name << '\n';
@@ -381,7 +386,7 @@ struct TVLegacyPass final : public llvm::ModulePass {
         if (opt_error_fatal && has_failure)
           finalize();
       } else if (!config::quiet) {
-        *out << vscales << "Transformation seems to be correct!\n\n";
+        *out << "Transformation seems to be correct!\n\n";
       }
     }
 

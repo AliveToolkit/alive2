@@ -2,7 +2,12 @@
 ; on vscale. --max-vscale checks every power of two from the vscale_range
 ; minimum up to the given one.
 ; TEST-ARGS: --max-vscale=64 --disable-undef-input
-; CHECK: Checked vscale: 2, 4, 8, 16, 32, 64
+; CHECK: Checked vscale = 2
+; CHECK: Checked vscale = 4
+; CHECK: Checked vscale = 8
+; CHECK: Checked vscale = 16
+; CHECK: Checked vscale = 32
+; CHECK: Checked vscale = 64
 
 define i32 @src(<vscale x 4 x i32> %x) vscale_range(2,1024) {
   %vs = call i64 @llvm.vscale.i64()
