@@ -34,6 +34,19 @@ if (!std::has_single_bit(unsigned(opt_single_vscale))) {
 }
 config::vscale_value = opt_single_vscale;
 #ifdef ARGS_MULTI_VSCALE
+if (opt_max_vscale.getNumOccurrences()) {
+  if (opt_single_vscale.getNumOccurrences()) {
+    cerr << "Alive2: " LLVM_ARGS_PREFIX "max-vscale and " LLVM_ARGS_PREFIX
+            "single-vscale are mutually exclusive!" << endl;
+    exit(1);
+  }
+  if (!std::has_single_bit(unsigned(opt_max_vscale))) {
+    cerr << "Alive2: " LLVM_ARGS_PREFIX
+            "max-vscale must be a positive power of two!" << endl;
+    exit(1);
+  }
+  config::max_vscale = opt_max_vscale;
+}
 if (!opt_single_vscale.getNumOccurrences())
   config::num_vscales = 3;
 #endif

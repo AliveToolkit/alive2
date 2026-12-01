@@ -74,8 +74,9 @@ public:
   // were verified; if failed, the last one failed). Empty if neither function
   // depends on vscale.
   std::string vscaleSummary(std::vector<unsigned> checked, bool failed) const;
-  // Whether vscale is fixed to a value that src's vscale_range excludes
-  bool vscaleOutOfRange() const;
+  // Why no vscale the options allow is in src's vscale_range, e.g., vscale is
+  // fixed to a value src's vscale_range excludes. Empty if there is one.
+  std::string vscaleRangeError() const;
   void fixupTypes(const TypingAssignments &ty);
 };
 

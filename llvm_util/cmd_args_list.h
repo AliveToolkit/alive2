@@ -193,4 +193,11 @@ llvm::cl::opt<unsigned> opt_single_vscale(LLVM_ARGS_PREFIX "single-vscale",
   llvm::cl::init(2), llvm::cl::value_desc("value"),
   llvm::cl::cat(alive_cmdargs));
 
+llvm::cl::opt<unsigned> opt_max_vscale(LLVM_ARGS_PREFIX "max-vscale",
+  llvm::cl::desc("Check scalable vectors at every power-of-two vscale from "
+                 "the minimum of the source's vscale_range up to this one, "
+                 "which must be a power of two (alive-tv and the opt plugin "
+                 "only)"),
+  llvm::cl::value_desc("value"), llvm::cl::cat(alive_cmdargs));
+
 }

@@ -53,6 +53,10 @@ extern unsigned max_sizet_bits;
 // TransformVerify::vscaleCandidates).
 extern unsigned num_vscales;
 
+// If nonzero (a power of two), check every power-of-two vscale from the
+// minimum of the source's vscale_range up to this, instead of num_vscales.
+extern unsigned max_vscale;
+
 // The fixed vscale, or the vscale of the typing currently being verified.
 extern unsigned vscale_value;
 

@@ -78,9 +78,8 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
   if (print_transform)
     r.t.print(out, {});
 
-  if (verifier.vscaleOutOfRange())
-    return Results::Error("Source's vscale_range excludes --single-vscale=" +
-                          to_string(config::vscale_value) + "\n");
+  if (auto err = verifier.vscaleRangeError(); !err.empty())
+    return Results::Error(err + "\n");
 
   auto types = verifier.getTypings();
   if (!types) {

@@ -1592,11 +1592,15 @@ vector<unsigned> TransformVerify::vscaleCandidates() const {
     return r;
   }
 
-  // num_vscales powers of two, starting at the smallest vscale src allows, so
-  // that a vscale_range like (4, 1024) still gets several vscales checked.
-  unsigned n = config::num_vscales;
-  uint64_t vs = bit_ceil(max(1u, attrs.vscaleMin));
-  for (; n && vs <= attrs.vscaleMax && vs <= max_vector_elements; --n, vs *= 2)
+  // num_vscales powers of two (or all up to max_vscale), starting at the
+  // smallest vscale src allows, so that a vscale_range like (4, 1024) still
+  // gets several vscales checked.
+  unsigned n = config::max_vscale ? UINT_MAX : config::num_vscales;
+  uint64_t limit = min<uint64_t>(attrs.vscaleMax, max_vector_elements);
+  if (config::max_vscale)
+    limit = min<uint64_t>(limit, config::max_vscale);
+  for (uint64_t vs = bit_ceil(max(1u, attrs.vscaleMin)); n && vs <= limit;
+       --n, vs *= 2)
     r.push_back(vs);
   return r;
 }
@@ -1639,9 +1643,20 @@ string TransformVerify::vscaleSummary(vector<unsigned> checked,
   return r + '\n';
 }
 
-bool TransformVerify::vscaleOutOfRange() const {
-  return uses_vscale && config::fixed_vscale() &&
-         !t.src.getFnAttrs().vscaleInRange(config::vscale_value);
+string TransformVerify::vscaleRangeError() const {
+  if (!uses_vscale)
+    return {};
+  auto &attrs = t.src.getFnAttrs();
+  if (config::fixed_vscale()) {
+    if (!attrs.vscaleInRange(config::vscale_value))
+      return "Source's vscale_range excludes --single-vscale=" +
+             to_string(config::vscale_value);
+  } else if (config::max_vscale &&
+             bit_ceil(max(1u, attrs.vscaleMin)) > config::max_vscale) {
+    return "Source's vscale_range minimum exceeds --max-vscale=" +
+           to_string(config::max_vscale);
+  }
+  return {};
 }
 
 void TransformVerify::fixupTypes(const TypingAssignments &ty) {
