@@ -1927,11 +1927,7 @@ void Transform::preprocess() {
     auto range = make_unique<AssumeVal>(
       i64, "%#vscale_range", *vscale,
       vector<Value*>{lower.get(), upper.get()}, AssumeVal::Range, true);
-    // Well-defined ranges raise UB even in assembly mode. Keep a consuming
-    // assume as well, so DCE cannot remove the range check.
-    auto &entry = tgt.getEntryBB();
-    entry.addInstr(make_unique<Assume>(*range, Assume::WellDefined), true);
-    entry.addInstr(std::move(range), true);
+    tgt.getEntryBB().addInstr(std::move(range), true);
     tgt.addConstant(std::move(vscale));
     tgt.addConstant(std::move(lower));
     tgt.addConstant(std::move(upper));
