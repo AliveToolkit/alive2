@@ -1597,8 +1597,6 @@ Result TypingAssignments::takeAndAdvance() {
 }
 
 expr TransformVerify::typeConstraints() const {
-  // types may have been fixed up for another function's vscale
-  reset_vscale_fixups();
   auto c = t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
 
   if (t.precondition)
