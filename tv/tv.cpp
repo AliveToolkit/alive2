@@ -327,10 +327,14 @@ struct TVLegacyPass final : public llvm::ModulePass {
       t.print(*out);
 
     {
-      auto result = verifier.verifyAll(config::quiet ? nullptr : out);
+      // in quiet mode, progress is printed only if verification fails
+      stringstream progress;
+      auto result = verifier.verifyAll(config::quiet ? &progress : out);
       if (result.status != TransformVerify::VerifyResult::COMPLETE) {
-        if (config::quiet)
+        if (config::quiet) {
           t.print(*out);
+          *out << progress.str();
+        }
         if (result.status == TransformVerify::VerifyResult::TYPE_ERROR)
           *out << "Transformation doesn't verify!\n";
         *out << "ERROR: " << result.error << "\n\n";
@@ -344,8 +348,7 @@ struct TVLegacyPass final : public llvm::ModulePass {
       if (errs) {
         if (config::quiet) {
           t.print(*out);
-          // vscale_value is still the one that failed
-          verifier.printVScaleChecked(*out, true);
+          *out << progress.str();
         }
 
         *out << "Transformation doesn't verify!" <<

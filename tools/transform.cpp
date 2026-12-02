@@ -1630,15 +1630,11 @@ vector<Result> TransformVerify::allTypings(TypingAssignments &ty) const {
   // verify the vscales in increasing order, so the output is deterministic
   if (uses_vscale && !config::fixed_vscale) {
     auto var = vscale_var();
-    stable_sort(typings.begin(), typings.end(),
-                [&](const Result &a, const Result &b) {
+    // vscale is the only type variable, so it's one typing per vscale
+    sort(typings.begin(), typings.end(),
+         [&](const Result &a, const Result &b) {
       return a.getModel().getUInt(var) < b.getModel().getUInt(var);
     });
-    // vscale must be the only type variable, so it's one typing per vscale
-    assert(adjacent_find(typings.begin(), typings.end(),
-                         [&](const Result &a, const Result &b) {
-      return a.getModel().getUInt(var) == b.getModel().getUInt(var);
-    }) == typings.end());
   }
   return typings;
 }

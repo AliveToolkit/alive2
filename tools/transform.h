@@ -84,6 +84,9 @@ class TransformVerify {
   void printVScalesNotChecked(
     std::ostream &os,
     const std::vector<smt::Result> &typings) const;
+  // Print a line saying the current typing's vscale was checked, and whether
+  // it failed. Nothing if neither function depends on vscale.
+  void printVScaleChecked(std::ostream &os, bool failed) const;
   void fixupTypes(const smt::Result &typing);
 
 public:
@@ -104,9 +107,6 @@ public:
   VerifyResult verifyAll(std::ostream *progress = nullptr);
   TypingAssignments getTypings() const;
   void fixupTypes(const TypingAssignments &ty);
-  // Print a line saying the current typing's vscale was checked, and whether
-  // it failed. Nothing if neither function depends on vscale.
-  void printVScaleChecked(std::ostream &os, bool failed) const;
 };
 
 
