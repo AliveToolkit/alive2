@@ -48,11 +48,11 @@ extern unsigned max_sizet_bits;
 
 // If true, vscale is fixed to vscale_value and scalable vectors have a fixed
 // number of elements. Otherwise, vscale is a type variable, and several
-// vscales are checked (see TransformVerify::vscaleCandidates).
+// vscales are checked.
 extern bool fixed_vscale;
 
-// If nonzero (a power of two), check every power-of-two vscale from the
-// minimum of the source's vscale_range up to this.
+// If nonzero, check every power-of-two vscale from the minimum of the
+// source's vscale_range up to this.
 extern unsigned max_vscale;
 
 // The fixed vscale, or the vscale of the typing currently being verified.

@@ -1,4 +1,3 @@
-; The vscales checked start at the minimum of src's vscale_range.
 ; CHECK: 2 correct transformations
 ; CHECK: 1 incorrect transformations
 ; CHECK: 0 failed-to-prove transformations

@@ -1,5 +1,3 @@
-; Without --single-vscale, scalable code is checked at every vscale from 1
-; up to the default cap.
 ; CHECK-NOT: ERROR:
 ; CHECK: 3 correct transformations
 ; CHECK: 0 incorrect transformations

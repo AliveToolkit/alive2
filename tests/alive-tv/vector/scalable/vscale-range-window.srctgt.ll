@@ -1,6 +1,3 @@
-; The vscales checked start at the minimum of src's vscale_range, so folding
-; vscale to that minimum is caught, and the output says which vscales were
-; checked.
 ; CHECK: Checked vscale = 4
 ; CHECK: Checked vscale = 8 (failed)
 ; ERROR: Value mismatch

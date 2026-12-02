@@ -1610,8 +1610,6 @@ expr TransformVerify::typeConstraints() const {
 TypingAssignments TransformVerify::getTypings() const {
   auto c = typeConstraints();
 
-  // vscale ranges over the candidate vscales; src is UB for any vscale
-  // outside its vscale_range.
   if (uses_vscale && !config::fixed_vscale) {
     expr vscales(false);
     for (unsigned vs : vscaleCandidates()) {
@@ -1630,7 +1628,6 @@ vector<Result> TransformVerify::allTypings(TypingAssignments &ty) const {
   // verify the vscales in increasing order, so the output is deterministic
   if (uses_vscale && !config::fixed_vscale) {
     auto var = vscale_var();
-    // vscale is the only type variable, so it's one typing per vscale
     sort(typings.begin(), typings.end(),
          [&](const Result &a, const Result &b) {
       return a.getModel().getUInt(var) < b.getModel().getUInt(var);
@@ -1642,7 +1639,6 @@ vector<Result> TransformVerify::allTypings(TypingAssignments &ty) const {
 bool TransformVerify::allVScalesExcluded() const {
   if (!uses_vscale || config::fixed_vscale)
     return false;
-  // getTypings() failed; see if it's only because of the vscale candidates
   TypingAssignments ty(typeConstraints());
   return (bool)ty;
 }
@@ -1659,11 +1655,8 @@ vector<unsigned> TransformVerify::vscaleCandidates() const {
     return r;
   }
 
-  // Three powers of two (or all up to max_vscale), starting at the smallest
-  // vscale src allows, so that a vscale_range like (4, 1024) still gets
-  // several vscales checked. Vectors can't have more than max_vector_elements
-  // elements, so neither can vscale exceed that; this also keeps vscale within
-  // vscale_var()'s bit width.
+  // Our default policy is to try 3 different vscale values, starting
+  // at the smallest one supported by src.
   unsigned n = config::max_vscale ? UINT_MAX : 3;
   uint64_t limit = max_vector_elements;
   if (attrs.vscaleMax)
@@ -1900,7 +1893,6 @@ void Transform::preprocess() {
   // restriction in tgt needs an entry assumption.
   if (auto &attrs = tgt.getFnAttrs();
       !attrs.vscaleRangeIncludes(src.getFnAttrs())) {
-    // vscale is unsigned; i64 also fits the exclusive upper bound.
     static IntType i64("i64", 64);
     auto vscale = make_unique<VScaleConst>(i64);
     auto lower = make_unique<IntConst>(i64, attrs.vscaleMin);
@@ -2031,8 +2023,6 @@ void Transform::preprocess() {
         int mul_bits = sizeof(uint64_t) * 8 - 1;
         uint64_t const_offset = 0;
         for (auto &[mul, v, scalable] : gep->getIdxs()) {
-          // a scalable offset is mul * vscale * n for some power-of-two
-          // vscale, so treat it as unknown and use the minimum stride
           if (mul == 0)
             continue;
           if (auto n = getInt(*v); n && !scalable)

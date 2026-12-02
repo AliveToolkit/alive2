@@ -1,6 +1,6 @@
-; Types are shared across functions. A type fixed up for an earlier function's
-; vscale must not pin vscale when combined with a new type in a later function.
-; Each pair below is wrong at exactly one vscale.
+; This test looks for types that are improperly shared across vscales,
+; we need that to not happen
+
 ; CHECK: 1 correct transformations
 ; CHECK: 3 incorrect transformations
 ; CHECK: 0 failed-to-prove transformations

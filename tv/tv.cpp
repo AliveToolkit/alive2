@@ -327,7 +327,6 @@ struct TVLegacyPass final : public llvm::ModulePass {
       t.print(*out);
 
     {
-      // in quiet mode, progress is printed only if verification fails
       stringstream progress;
       auto result = verifier.verifyAll(config::quiet ? &progress : out);
       if (result.status != TransformVerify::VerifyResult::COMPLETE) {
