@@ -72,12 +72,6 @@ bool hasOpaqueType(llvm::Type *ty) {
 
 namespace llvm_util {
 
-// The padding (in bytes) after an element of the given size (in bits) that
-// has space bytes until the next element. Returns nullopt if the padding
-// depends on vscale, as types are translated once for all vscales. Scalable
-// sizes are their minimum times vscale, so the padding is space_min * vscale -
-// ceil(bits_min * vscale / 8), which is the same for every vscale only if the
-// element fills its space exactly.
 static optional<uint64_t> layout_padding(llvm::TypeSize space,
                                          llvm::TypeSize bits) {
   assert(space.isScalable() == bits.isScalable());
@@ -354,8 +348,6 @@ Value* get_operand(llvm::Value *v,
     RETURN_CACHE(ret);
   }
 
-  // Only splat constant data here; constant expressions need instruction
-  // insertion through the aggregate/ConstantExpr paths below.
   if (auto cnst = dyn_cast<llvm::ConstantData>(v);
       cnst && v->getType()->isVectorTy()) {
     if (auto llvm_splat = cnst->getSplatValue()) {
@@ -364,7 +356,6 @@ Value* get_operand(llvm::Value *v,
       if (!splat)
         return nullptr;
 
-      // Scalable vectors' lane counts aren't known until types are fixed up.
       bool scalable = v->getType()->isScalableTy();
       unsigned n = scalable ? 1 : ty->getAsAggregateType()->numElementsConst();
       auto val = make_unique<AggregateValue>(*ty, vector<Value*>(n, splat),

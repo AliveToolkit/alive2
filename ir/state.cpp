@@ -1185,8 +1185,6 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
 
   call_ranges.keep_only_writes();
 
-  // Type equality may remain symbolic after fixup (e.g., scalable vectors).
-  // Skip the bitcast only when the types are known to match.
   if (ret_arg_ty && !(*ret_arg_ty == out_type).isTrue()) {
     ret_arg = out_type.fromInt(ret_arg_ty->toInt(*this, std::move(ret_arg)));
   }

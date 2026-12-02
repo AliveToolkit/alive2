@@ -20,7 +20,6 @@ namespace IR {
 
 static constexpr unsigned max_vector_elements = 65535;
 
-// This holds vscale, when it isn't fixed
 smt::expr vscale_var();
 
 class AggregateType;
@@ -277,8 +276,6 @@ protected:
   std::vector<bool> is_padding;
   std::vector<std::unique_ptr<SymbolicType>> sym;
   unsigned elements;
-  // For scalable vectors with a non-fixed vscale: the minimum number of
-  // elements; the actual number is this times vscale. Zero otherwise.
   unsigned vscale_min_elements = 0;
   bool defined = false;
 
@@ -287,7 +284,6 @@ protected:
                 std::vector<bool> &&is_padding);
 
 public:
-  // Element count for type constraints, independent of fixup().
   smt::expr numElements() const;
   smt::expr numElementsExcludingPadding() const;
   unsigned numElementsConst() const { return elements; }

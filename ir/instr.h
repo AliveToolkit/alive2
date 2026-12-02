@@ -905,12 +905,10 @@ public:
 
 class GEP final : public MemInstr {
   struct Index {
-    // Minimum stride for scalable indices; see getStride().
     uint64_t size;
     Value *value;
     bool scalable;
 
-    // The stride at the vscale being verified.
     uint64_t getStride() const;
   };
 

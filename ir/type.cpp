@@ -964,7 +964,6 @@ expr AggregateType::operator==(const AggregateType &rhs) const {
   expr elems = numElements();
   expr res = elems == rhs.numElements();
   unsigned e = min(children.size(), rhs.children.size());
-  // the lanes of a scalable vector all share one child
   if (vscale_min_elements && rhs.vscale_min_elements)
     e = min(e, 1u);
   for (unsigned i = 0; i != e; ++i) {
@@ -1196,9 +1195,6 @@ expr VectorType::getTypeConstraints() const {
             elementTy.enforcePtrType()) &&
            numElements() != 0;
 
-  // The lanes of a scalable vector all share one child, and there may be
-  // many of them (as many as the largest vscale checked so far), so look at
-  // that child only.
   if (vscale_min_elements)
     return r && elementTy.getTypeConstraints() &&
            vscale_var().ule(max_vector_elements / vscale_min_elements);
@@ -1223,7 +1219,6 @@ void VectorType::fixup(const Model &m) {
   auto *child = children[0];
   children.resize(elements, child);
   is_padding.resize(elements, false);
-  // every lane is the same child
   child->fixup(m);
 }
 

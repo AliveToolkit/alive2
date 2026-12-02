@@ -167,7 +167,6 @@ public:
   bool hasDefaultVScaleRange() const {
     return vscaleMin == 1 && vscaleMax == 0;
   }
-  // Whether every vscale in other's vscale_range is also in this one's
   bool vscaleRangeIncludes(const FnAttrs &other) const {
     return vscaleMin <= other.vscaleMin &&
            (vscaleMax == 0 || (other.vscaleMax != 0 &&

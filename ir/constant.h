@@ -31,7 +31,6 @@ public:
 };
 
 
-// The value of llvm.vscale at the vscale being verified
 class VScaleConst final : public Constant {
 public:
   VScaleConst(Type &type) : Constant(type, "vscale") {}
