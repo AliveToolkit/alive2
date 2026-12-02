@@ -166,7 +166,10 @@ ostream& operator<<(ostream &os, const FnAttrs &attr) {
     os << " asm";
   if (attr.has(FnAttrs::NoFreeObj))
     os << " nofreeobj";
-  return os << attr.mem;
+  os << attr.mem;
+  if (!attr.hasDefaultVScaleRange())
+    os << " vscale_range(" << attr.vscaleMin << ", " << attr.vscaleMax << ')';
+  return os;
 }
 
 

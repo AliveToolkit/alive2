@@ -950,12 +950,7 @@ void Function::print(ostream &os, bool print_header) const {
     }
     if (isVarArgs())
       os << (first ? "..." : ", ...");
-    os << ')' << attrs;
-    // printed even if the function doesn't use vscale, since its callees may
-    if (!attrs.hasDefaultVScaleRange())
-      os << " vscale_range(" << attrs.vscaleMin << ", " << attrs.vscaleMax
-         << ')';
-    os << " {\n";
+    os << ')' << attrs << " {\n";
   }
 
   bool first = true;

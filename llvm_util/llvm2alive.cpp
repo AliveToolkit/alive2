@@ -1917,6 +1917,11 @@ public:
         attrs.set(FnAttrs::NullPointerIsValid);
         break;
 
+      case llvm::Attribute::VScaleRange:
+        attrs.vscaleMin = llvmattr.getVScaleRangeMin();
+        attrs.vscaleMax = llvmattr.getVScaleRangeMax().value_or(0);
+        break;
+
       default:
         break;
       }
@@ -2028,11 +2033,6 @@ public:
     BB = &Fn.getBB("#init", true);
 
     auto &attrs = Fn.getFnAttrs();
-    if (auto vr = f.getFnAttribute(llvm::Attribute::VScaleRange);
-        vr.isValid()) {
-      attrs.vscaleMin = vr.getVScaleRangeMin();
-      attrs.vscaleMax = vr.getVScaleRangeMax().value_or(0);
-    }
     vector<ParamAttrs> param_attrs;
     llvm::AttributeList attrlist = f.getAttributes();
 
