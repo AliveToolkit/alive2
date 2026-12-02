@@ -336,15 +336,6 @@ IR::Value* get_poison(Type &ty) {
   } while (0)
 
 
-// A vector with every lane set to splat. The number of lanes of a scalable
-// vector is not known until types are fixed up, so it is kept as a splat.
-static unique_ptr<Value> make_splat(Type &ty, Value &splat, bool scalable) {
-  if (scalable)
-    return make_unique<AggregateValue>(ty, vector<Value*>{&splat}, true);
-  vector<Value*> vals(ty.getAsAggregateType()->numElementsConst(), &splat);
-  return make_unique<AggregateValue>(ty, std::move(vals));
-}
-
 Value* get_operand(llvm::Value *v,
                    function<Value*(llvm::ConstantExpr*)> constexpr_conv,
                    function<Value*(AggregateValue*)> copy_inserter,
@@ -356,28 +347,36 @@ Value* get_operand(llvm::Value *v,
   if (!ty)
     return nullptr;
 
-  // automatic splat of constant values
-  if (auto vty = dyn_cast<llvm::VectorType>(v->getType());
-      vty && isa<llvm::ConstantInt, llvm::ConstantFP>(v)) {
-    llvm::Value *llvm_splat = nullptr;
-    if (auto cnst = dyn_cast<llvm::ConstantInt>(v)) {
-      llvm_splat
-        = llvm::ConstantInt::get(vty->getElementType(), cnst->getValue());
-    } else if (auto cnst = dyn_cast<llvm::ConstantFP>(v)) {
-      llvm_splat
-        = llvm::ConstantFP::get(vty->getElementType(), cnst->getValue());
-    } else
-      UNREACHABLE();
+  if (isa<llvm::PoisonValue>(v)) {
+    RETURN_CACHE(get_poison(*ty));
+  }
 
-    auto splat = get_operand(llvm_splat, constexpr_conv, copy_inserter,
-                             register_fn_decl);
-    if (!splat)
-      return nullptr;
-
-    auto val = make_splat(*ty, *splat, vty->isScalableTy());
+  if (isa<llvm::UndefValue>(v)) {
+    auto val = make_unique<UndefValue>(*ty);
     auto ret = val.get();
-    current_fn->addConstant(std::move(val));
+    current_fn->addUndef(std::move(val));
     RETURN_CACHE(ret);
+  }
+
+  // Only splat constant data here; constant expressions need instruction
+  // insertion through the aggregate/ConstantExpr paths below.
+  if (auto cnst = dyn_cast<llvm::ConstantData>(v);
+      cnst && v->getType()->isVectorTy()) {
+    if (auto llvm_splat = cnst->getSplatValue()) {
+      auto splat = get_operand(llvm_splat, constexpr_conv, copy_inserter,
+                               register_fn_decl);
+      if (!splat)
+        return nullptr;
+
+      // Scalable vectors' lane counts aren't known until types are fixed up.
+      bool scalable = v->getType()->isScalableTy();
+      unsigned n = scalable ? 1 : ty->getAsAggregateType()->numElementsConst();
+      auto val = make_unique<AggregateValue>(*ty, vector<Value*>(n, splat),
+                                             scalable);
+      auto ret = val.get();
+      current_fn->addConstant(std::move(val));
+      RETURN_CACHE(ret);
+    }
   }
 
   if (auto cnst = dyn_cast<llvm::ConstantInt>(v)) {
@@ -395,25 +394,8 @@ Value* get_operand(llvm::Value *v,
     RETURN_CACHE(ret);
   }
 
-  if (isa<llvm::PoisonValue>(v)) {
-    RETURN_CACHE(get_poison(*ty));
-  }
-
-  if (isa<llvm::UndefValue>(v)) {
-    auto val = make_unique<UndefValue>(*ty);
-    auto ret = val.get();
-    current_fn->addUndef(std::move(val));
-    RETURN_CACHE(ret);
-  }
-
   if (isa<llvm::ConstantPointerNull>(v)) {
-    std::unique_ptr<Value> val = make_unique<NullPointerValue>(
-        *llvm_type2alive(v->getType()->getScalarType()));
-    if (auto vty = dyn_cast<llvm::VectorType>(v->getType())) {
-      Value *splat = val.get();
-      current_fn->addConstant(std::move(val));
-      val = make_splat(*ty, *splat, vty->isScalableTy());
-    }
+    auto val = make_unique<NullPointerValue>(*ty);
     auto ret = val.get();
     current_fn->addConstant(std::move(val));
     RETURN_CACHE(ret);
@@ -511,18 +493,6 @@ Value* get_operand(llvm::Value *v,
       return nullptr;
 
     auto val = make_unique<AggregateValue>(*ty, std::move(vals));
-    auto ret = val.get();
-    current_fn->addConstant(std::move(val));
-    RETURN_CACHE(ret);
-  }
-
-  if (auto cnst = dyn_cast<llvm::ConstantAggregateZero>(v);
-      cnst && isa<llvm::ScalableVectorType>(v->getType())) {
-    auto splat = get_operand(cnst->getSequentialElement(), constexpr_conv,
-                             copy_inserter, register_fn_decl);
-    if (!splat)
-      return nullptr;
-    auto val = make_splat(*ty, *splat, true);
     auto ret = val.get();
     current_fn->addConstant(std::move(val));
     RETURN_CACHE(ret);
