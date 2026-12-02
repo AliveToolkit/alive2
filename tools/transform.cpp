@@ -1547,13 +1547,21 @@ TypingAssignments::operator bool() const {
 }
 
 void TypingAssignments::operator++(void) {
+  takeAndAdvance();
+}
+
+Result TypingAssignments::takeAndAdvance() {
+  assert(*this);
   if (has_only_one_solution) {
     is_unsat = true;
-  } else {
-    EnableSMTQueriesTMP tmp;
-    s.block(r.getModel(), &sneg);
-    r = s.check("typing");
+    return {};
   }
+
+  EnableSMTQueriesTMP tmp;
+  s.block(r.getModel(), &sneg);
+  auto current = std::move(r);
+  r = s.check("typing");
+  return current;
 }
 
 expr TransformVerify::typeConstraints() const {
@@ -1596,18 +1604,8 @@ TypingAssignments TransformVerify::getTypings() const {
 
 vector<Result> TransformVerify::allTypings(TypingAssignments &ty) const {
   vector<Result> typings;
-  if (ty.has_only_one_solution) {
-    typings.emplace_back();
-    ty.is_unsat = true;
-    return typings;
-  }
-
-  EnableSMTQueriesTMP tmp;
-  while (ty.r.isSat()) {
-    ty.s.block(ty.r.getModel(), &ty.sneg);
-    typings.emplace_back(std::move(ty.r));
-    ty.r = ty.s.check("typing");
-  }
+  while (ty)
+    typings.emplace_back(ty.takeAndAdvance());
 
   // verify the vscales in increasing order, so the output is deterministic
   if (uses_vscale && !config::fixed_vscale()) {

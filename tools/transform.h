@@ -45,6 +45,9 @@ public:
   bool operator!() const { return !(bool)*this; }
   operator bool() const;
   void operator++(void);
+  // Return the current typing and advance. Requires a valid current typing;
+  // returns a Result without a model if the typing needs no fixup.
+  smt::Result takeAndAdvance();
   bool hasSingleTyping() const { return has_only_one_solution; }
   bool hasError() const {
     return !has_only_one_solution && !r.isSat() && !r.isUnsat();
