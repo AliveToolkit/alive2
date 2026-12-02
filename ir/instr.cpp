@@ -4145,8 +4145,7 @@ static unsigned off_used_bits(const Value &v) {
 uint64_t GEP::getMaxGEPOffset() const {
   uint64_t off = 0;
   for (auto &idx : idxs) {
-    uint64_t mul = idx.getStride();
-    auto *v = idx.value;
+    auto [mul, v] = pair(idx.getStride(), idx.value);
     if (mul == 0)
       continue;
     if (mul >= INT64_MAX)

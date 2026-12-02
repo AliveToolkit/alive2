@@ -1209,6 +1209,7 @@ expr VectorType::getTypeConstraints() const {
   for (unsigned i = 1, e = children.size(); i != e; ++i) {
     r &= numElements().ugt(i).implies(elementTy == *children[i]);
   }
+
   return r;
 }
 

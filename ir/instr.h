@@ -1348,7 +1348,7 @@ public:
                 std::vector<unsigned> mask, bool reverse = false)
     : Instr(type, std::move(name)), v1(&v1), v2(&v2), mask(std::move(mask)),
       reverse(reverse) {}
-
+  
   const auto& getMask() const { return mask; }
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
