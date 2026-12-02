@@ -2,6 +2,7 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "tools/transform.h"
+#include "ir/constant.h"
 #include "ir/globals.h"
 #include "ir/state.h"
 #include "smt/expr.h"
@@ -1386,20 +1387,11 @@ static void calculateAndInitConstants(Transform &t) {
 }
 
 
-// Whether the result of verifying t can depend on vscale
-static bool depends_on_vscale(const Transform &t) {
-  if (t.src.usesVScale() || t.tgt.usesVScale())
-    return true;
-  // Running a function at a vscale outside its vscale_range is UB, so
-  // narrowing tgt's vscale_range adds UB for the vscales that are no longer
-  // in it, even if nothing in either function observes vscale.
-  return !t.tgt.getFnAttrs().vscaleRangeIncludes(t.src.getFnAttrs());
-}
-
 namespace tools {
 
 TransformVerify::TransformVerify(Transform &t, bool check_each_var)
-  : t(t), check_each_var(check_each_var), uses_vscale(depends_on_vscale(t)) {
+  : t(t), check_each_var(check_each_var),
+    uses_vscale(t.src.usesVScale() || t.tgt.usesVScale()) {
   if (check_each_var) {
     for (auto &i : t.tgt.instrs()) {
       tgt_instrs.emplace(i.getName(), &i);
@@ -1422,10 +1414,7 @@ pair<unique_ptr<State>, unique_ptr<State>> TransformVerify::exec() const {
   sym_exec(*src_state);
   tgt_state->syncSEdataWithSrc(*src_state);
   src_state->cleanup();
-  // vscale_range is a precondition of the function, so tgt is UB if vscale
-  // is outside its range. vscale is always within src's range (getTypings).
-  sym_exec(*tgt_state, uses_vscale &&
-                       !t.tgt.getFnAttrs().vscaleInRange(config::vscale_value));
+  sym_exec(*tgt_state);
   tgt_state->cleanup();
   src_state->mkAxioms(*tgt_state);
 
@@ -1925,6 +1914,29 @@ static void optimize_ptrcmp(Function &f) {
 }
 
 void Transform::preprocess() {
+  // getTypings() restricts vscale to src's range. Only an additional
+  // restriction in tgt needs an entry assumption.
+  if (auto &attrs = tgt.getFnAttrs();
+      !attrs.vscaleRangeIncludes(src.getFnAttrs())) {
+    // vscale is unsigned; i64 also fits the exclusive upper bound.
+    static IntType i64("i64", 64);
+    auto vscale = make_unique<VScaleConst>(i64);
+    auto lower = make_unique<IntConst>(i64, attrs.vscaleMin);
+    auto upper = make_unique<IntConst>(
+      i64, attrs.vscaleMax ? int64_t(attrs.vscaleMax) + 1 : INT64_MAX);
+    auto range = make_unique<AssumeVal>(
+      i64, "%#vscale_range", *vscale,
+      vector<Value*>{lower.get(), upper.get()}, AssumeVal::Range, true);
+    // Well-defined ranges raise UB even in assembly mode. Keep a consuming
+    // assume as well, so DCE cannot remove the range check.
+    auto &entry = tgt.getEntryBB();
+    entry.addInstr(make_unique<Assume>(*range, Assume::WellDefined), true);
+    entry.addInstr(std::move(range), true);
+    tgt.addConstant(std::move(vscale));
+    tgt.addConstant(std::move(lower));
+    tgt.addConstant(std::move(upper));
+  }
+
   if (config::tgt_is_asm) {
     tgt.getFnAttrs().set(FnAttrs::Asm);
 
