@@ -1860,7 +1860,7 @@ static void optimize_ptrcmp(Function &f) {
         return false;
 
       // ptr only in bounds if some idx is non-zero
-      for (auto &[sz, idx] : gep->getIdxs()) {
+      for (auto &[sz, idx, scalable] : gep->getIdxs()) {
         auto n = getInt(*idx);
         if (sz != 0 && n.value_or(0) != 0)
           return true;
@@ -2048,11 +2048,9 @@ void Transform::preprocess() {
       } else if (auto *gep = dynamic_cast<const GEP*>(i)) {
         int mul_bits = sizeof(uint64_t) * 8 - 1;
         uint64_t const_offset = 0;
-        unsigned idx_num = 0;
-        for (auto &[mul, v] : gep->getIdxs()) {
+        for (auto &[mul, v, scalable] : gep->getIdxs()) {
           // a scalable offset is mul * vscale * n for some power-of-two
           // vscale, so treat it as unknown and use the minimum stride
-          bool scalable = gep->isScalableIdx(idx_num++);
           if (mul == 0)
             continue;
           if (auto n = getInt(*v); n && !scalable)

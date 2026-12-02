@@ -72,10 +72,6 @@ bool hasOpaqueType(llvm::Type *ty) {
 
 namespace llvm_util {
 
-uint64_t getConcreteSize(llvm::TypeSize size, unsigned vscale) {
-  return size.getKnownMinValue() * (size.isScalable() ? vscale : 1);
-}
-
 // The padding (in bytes) after an element of the given size (in bits) that
 // has space bytes until the next element. Returns nullopt if the padding
 // depends on vscale, as types are translated once for all vscales. Scalable
@@ -86,9 +82,9 @@ static optional<uint64_t> layout_padding(llvm::TypeSize space,
                                          llvm::TypeSize bits) {
   assert(space.isScalable() == bits.isScalable());
   if (util::config::fixed_vscale() || !space.isScalable()) {
-    auto vs = util::config::vscale_value;
-    auto sz = llvm::divideCeil(getConcreteSize(bits, vs), 8);
-    auto space_sz = getConcreteSize(space, vs);
+    auto scale = space.isScalable() ? util::config::vscale_value : 1;
+    auto sz = llvm::divideCeil(bits.getKnownMinValue() * scale, 8);
+    auto space_sz = space.getKnownMinValue() * scale;
     assert(sz <= space_sz);
     return space_sz - sz;
   }

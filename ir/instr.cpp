@@ -4115,17 +4115,17 @@ unique_ptr<Instr> EndLifetime::dup(Function &f, const string &suffix) const {
 
 
 void GEP::addIdx(uint64_t obj_size, Value &idx, bool scalable) {
-  idxs.emplace_back(obj_size, &idx);
-  scalable_idxs.push_back(scalable);
+  idxs.push_back({obj_size, &idx, scalable});
 }
 
 bool GEP::hasScalableIdx() const {
-  return find(scalable_idxs.begin(), scalable_idxs.end(), true) !=
-         scalable_idxs.end();
+  return any_of(idxs.begin(), idxs.end(), [](auto &idx) {
+    return idx.scalable;
+  });
 }
 
-uint64_t GEP::getStride(unsigned i) const {
-  return idxs[i].first * (scalable_idxs[i] ? config::vscale_value : 1);
+uint64_t GEP::Index::getStride() const {
+  return size * (scalable ? config::vscale_value : 1);
 }
 
 DEFINE_AS_RETZEROALIGN(GEP, getMaxAllocSize)
@@ -4144,9 +4144,9 @@ static unsigned off_used_bits(const Value &v) {
 
 uint64_t GEP::getMaxGEPOffset() const {
   uint64_t off = 0;
-  for (unsigned i = 0, e = idxs.size(); i != e; ++i) {
-    uint64_t mul = getStride(i);
-    auto *v = idxs[i].second;
+  for (auto &idx : idxs) {
+    uint64_t mul = idx.getStride();
+    auto *v = idx.value;
     if (mul == 0)
       continue;
     if (mul >= INT64_MAX)
@@ -4166,8 +4166,8 @@ uint64_t GEP::getMaxGEPOffset() const {
 
 vector<Value*> GEP::operands() const {
   vector<Value*> v = { ptr };
-  for (auto &[sz, idx] : idxs) {
-    v.emplace_back(idx);
+  for (auto &idx : idxs) {
+    v.emplace_back(idx.value);
   }
   return v;
 }
@@ -4182,8 +4182,8 @@ bool GEP::hasSideEffects() const {
 
 void GEP::rauw(const Value &what, Value &with) {
   RAUW(ptr);
-  for (auto &[sz, idx] : idxs) {
-    RAUW(idx);
+  for (auto &idx : idxs) {
+    RAUW(idx.value);
   }
 }
 
@@ -4197,9 +4197,8 @@ void GEP::print(ostream &os) const {
     os << "nuw ";
   os << *ptr;
 
-  for (unsigned i = 0, e = idxs.size(); i != e; ++i) {
-    os << ", " << idxs[i].first << (scalable_idxs[i] ? " x vscale" : "")
-       << " x " << *idxs[i].second;
+  for (auto &[sz, idx, scalable] : idxs) {
+    os << ", " << sz << (scalable ? " x vscale" : "") << " x " << *idx;
   }
 }
 
@@ -4286,12 +4285,12 @@ StateValue GEP::toSMT(State &s) const {
 
     for (unsigned i = 0, e = aty->numElementsConst(); i != e; ++i) {
       vector<pair<uint64_t, StateValue>> offsets;
-      for (unsigned j = 0, je = idxs.size(); j != je; ++j) {
-        auto *idx = idxs[j].second;
-        if (auto idx_aty = idx->getType().getAsAggregateType())
-          offsets.emplace_back(getStride(j), idx_aty->extract(s[*idx], i));
+      for (auto &idx : idxs) {
+        if (auto idx_aty = idx.value->getType().getAsAggregateType())
+          offsets.emplace_back(idx.getStride(),
+                               idx_aty->extract(s[*idx.value], i));
         else
-          offsets.emplace_back(getStride(j), s[*idx]);
+          offsets.emplace_back(idx.getStride(), s[*idx.value]);
       }
       vals.emplace_back(scalar(ptr_isvect ? aty->extract(ptrval, i) :
                                (i == 0 ? ptrval : s[*ptr]), offsets));
@@ -4299,8 +4298,8 @@ StateValue GEP::toSMT(State &s) const {
     return getType().getAsAggregateType()->aggregateVals(vals);
   }
   vector<pair<uint64_t, StateValue>> offsets;
-  for (unsigned j = 0, je = idxs.size(); j != je; ++j)
-    offsets.emplace_back(getStride(j), s[*idxs[j].second]);
+  for (auto &idx : idxs)
+    offsets.emplace_back(idx.getStride(), s[*idx.value]);
   return scalar(s[*ptr], offsets);
 }
 
@@ -4308,7 +4307,7 @@ expr GEP::getTypeConstraints(const Function &f) const {
   auto c = Value::getTypeConstraints() &&
            getType().enforceVectorTypeIff(ptr->getType()) &&
            getType().enforcePtrOrVectorType();
-  for (auto &[sz, idx] : idxs) {
+  for (auto &[sz, idx, scalable] : idxs) {
     // It is allowed to have non-vector idx with vector pointer operand
     c &= idx->getType().enforceIntOrVectorType() &&
           getType().enforceVectorTypeIff(idx->getType());
@@ -4319,9 +4318,7 @@ expr GEP::getTypeConstraints(const Function &f) const {
 unique_ptr<Instr> GEP::dup(Function &f, const string &suffix) const {
   auto dup = make_unique<GEP>(getType(), getName() + suffix, *ptr, inbounds,
                               nusw, nuw);
-  for (unsigned i = 0, e = idxs.size(); i != e; ++i) {
-    dup->addIdx(idxs[i].first, *idxs[i].second, scalable_idxs[i]);
-  }
+  dup->idxs = idxs;
   return dup;
 }
 

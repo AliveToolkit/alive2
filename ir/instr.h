@@ -904,9 +904,18 @@ public:
 
 
 class GEP final : public MemInstr {
+  struct Index {
+    // Minimum stride for scalable indices; see getStride().
+    uint64_t size;
+    Value *value;
+    bool scalable;
+
+    // The stride at the vscale being verified.
+    uint64_t getStride() const;
+  };
+
   Value *ptr;
-  std::vector<std::pair<uint64_t, Value*>> idxs;
-  std::vector<bool> scalable_idxs;
+  std::vector<Index> idxs;
   bool inbounds;
   bool nusw;
   bool nuw;
@@ -920,12 +929,8 @@ public:
 
   void addIdx(uint64_t obj_size, Value &idx, bool scalable = false);
   Value& getPtr() const { return *ptr; }
-  // Strides of scalable indices are their minimum; see getStride()
   auto& getIdxs() const { return idxs; }
-  bool isScalableIdx(unsigned i) const { return scalable_idxs[i]; }
   bool hasScalableIdx() const;
-  // The stride of index i at the vscale being verified
-  uint64_t getStride(unsigned i) const;
   bool isInBounds() const { return inbounds; }
   bool hasNoUnsignedSignedWrap() const { return nusw; }
   bool hasNoUnsignedWrap() const { return nuw; }
