@@ -76,38 +76,17 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
   if (print_transform)
     r.t.print(out, {});
 
-  if (auto err = verifier.vscaleRangeError(); !err.empty())
-    return Results::Error(err + "\n");
-
-  auto types = verifier.getTypings();
-  if (!types) {
-    if (verifier.allVScalesExcluded()) {
+  auto result = verifier.verifyAll(&out);
+  if (result.status == TransformVerify::VerifyResult::TYPE_ERROR) {
+    r.status = Results::TYPE_CHECKER_FAILED;
+    return r;
+  }
+  if (result.status != TransformVerify::VerifyResult::COMPLETE) {
+    if (result.status == TransformVerify::VerifyResult::NO_VSCALES)
       verifier.printVScalesNotChecked(out, {});
-      return Results::Error("No vscale in the source's vscale_range could be "
-                            "checked\n");
-    }
-    r.status = Results::TYPE_CHECKER_FAILED;
-    return r;
+    return Results::Error(result.error + "\n");
   }
-
-  // there is one typing per vscale to check, in increasing order
-  auto typings = verifier.allTypings(types);
-  if (types.hasError()) {
-    r.status = Results::TYPE_CHECKER_FAILED;
-    return r;
-  }
-
-  verifier.printVScalesNotChecked(out, typings);
-  for (auto &typing : typings) {
-    verifier.fixupTypes(typing);
-    auto errs = verifier.verify();
-    verifier.printVScaleChecked(out, (bool)errs);
-    errs.addWarnings(r.errs);
-    r.errs = std::move(errs);
-    if (r.errs)
-      break;
-  }
-
+  r.errs = std::move(result.errs);
   if (r.errs) {
     r.status = r.errs.isUnsound() ? Results::UNSOUND : Results::FAILED_TO_PROVE;
   } else {

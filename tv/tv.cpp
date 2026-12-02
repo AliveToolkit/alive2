@@ -327,54 +327,20 @@ struct TVLegacyPass final : public llvm::ModulePass {
     if (!config::quiet)
       t.print(*out);
 
-    if (auto err = verifier.vscaleRangeError(); !err.empty()) {
-      if (config::quiet)
-        t.print(*out);
-      *out << "ERROR: " << err << "\n\n";
-      goto done;
-    }
-
     {
-      auto types = verifier.getTypings();
-      if (!types) {
+      auto result = verifier.verifyAll(config::quiet ? nullptr : out);
+      if (result.status != TransformVerify::VerifyResult::COMPLETE) {
         if (config::quiet)
           t.print(*out);
-        if (verifier.allVScalesExcluded()) {
+        if (result.status == TransformVerify::VerifyResult::NO_VSCALES)
           verifier.printVScalesNotChecked(*out, {});
-          *out << "ERROR: No vscale in the source's vscale_range could be "
-                  "checked\n\n";
-          goto done;
-        }
-        *out << "Transformation doesn't verify!\n"
-                "ERROR: program doesn't type check!\n\n";
+        if (result.status == TransformVerify::VerifyResult::TYPE_ERROR)
+          *out << "Transformation doesn't verify!\n";
+        *out << "ERROR: " << result.error << "\n\n";
         goto done;
       }
 
-      // there is one typing per vscale to check, in increasing order
-      auto typings = verifier.allTypings(types);
-      if (types.hasError()) {
-        if (config::quiet)
-          t.print(*out);
-        *out << "Transformation doesn't verify!\n"
-                "ERROR: program doesn't type check!\n\n";
-        goto done;
-      }
-
-      Errors errs;
-      if (!config::quiet)
-        verifier.printVScalesNotChecked(*out, typings);
-      for (auto &typing : typings) {
-        verifier.fixupTypes(typing);
-        auto vs_errs = verifier.verify();
-        if (!config::quiet)
-          verifier.printVScaleChecked(*out, (bool)vs_errs);
-        // keep the warnings from the vscales already checked
-        vs_errs.addWarnings(errs);
-        errs = std::move(vs_errs);
-        if (errs)
-          break;
-      }
-
+      auto &errs = result.errs;
       if (errs.hasWarnings())
         errs.printWarnings(*out);
 

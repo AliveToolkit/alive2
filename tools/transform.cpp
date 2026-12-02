@@ -1530,6 +1530,38 @@ Errors TransformVerify::verify() const {
   return errs;
 }
 
+TransformVerify::VerifyResult TransformVerify::verifyAll(ostream *progress) {
+  if (auto err = vscaleRangeError(); !err.empty())
+    return { VerifyResult::VSCALE_ERROR, std::move(err), {} };
+
+  auto types = getTypings();
+  if (!types) {
+    if (allVScalesExcluded())
+      return { VerifyResult::NO_VSCALES,
+               "No vscale in the source's vscale_range could be checked", {} };
+    return { VerifyResult::TYPE_ERROR, "program doesn't type check!", {} };
+  }
+
+  auto typings = allTypings(types);
+  if (types.hasError())
+    return { VerifyResult::TYPE_ERROR, "program doesn't type check!", {} };
+
+  VerifyResult result;
+  if (progress)
+    printVScalesNotChecked(*progress, typings);
+  for (auto &typing : typings) {
+    fixupTypes(typing);
+    auto errs = verify();
+    if (progress)
+      printVScaleChecked(*progress, (bool)errs);
+    errs.addWarnings(result.errs);
+    result.errs = std::move(errs);
+    if (result.errs)
+      break;
+  }
+  return result;
+}
+
 
 TypingAssignments::TypingAssignments(const expr &e) : s(true), sneg(true) {
   if (e.isTrue()) {

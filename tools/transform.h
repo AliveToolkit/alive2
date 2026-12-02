@@ -68,12 +68,6 @@ class TransformVerify {
   // Type constraints of src, tgt, and the precondition, without restricting
   // vscale to the candidates
   smt::expr typeConstraints() const;
-
-public:
-  TransformVerify(Transform &t, bool check_each_var);
-  std::pair<std::unique_ptr<IR::State>,std::unique_ptr<IR::State>> exec() const;
-  util::Errors verify() const;
-  TypingAssignments getTypings() const;
   // All of ty's typings, in increasing order of vscale; consumes ty. If there
   // is only one typing and it needs no fixup, it is a Result without a model.
   // Check ty.hasError() afterwards.
@@ -82,10 +76,31 @@ public:
   // the candidate vscales is feasible (e.g., a vector would be too large),
   // rather than a type error.
   bool allVScalesExcluded() const;
-  bool usesVScale() const { return uses_vscale; }
   // The vscales getTypings() allows, in increasing order; empty if neither
   // function depends on vscale.
   std::vector<unsigned> vscaleCandidates() const;
+  // Why no vscale the options allow is in src's vscale_range.
+  std::string vscaleRangeError() const;
+  void fixupTypes(const smt::Result &typing);
+
+public:
+  struct VerifyResult {
+    // COMPLETE includes both successful and failed verification; see errs.
+    enum Status { COMPLETE, TYPE_ERROR, VSCALE_ERROR, NO_VSCALES };
+    Status status = COMPLETE;
+    std::string error;
+    util::Errors errs;
+  };
+
+  TransformVerify(Transform &t, bool check_each_var);
+  std::pair<std::unique_ptr<IR::State>,std::unique_ptr<IR::State>> exec() const;
+  util::Errors verify() const;
+  // Validate and check all candidate vscales, stopping at the first failure
+  // and retaining warnings. Progress is optional; validation errors (including
+  // the unchecked vscales for NO_VSCALES) are reported by the caller.
+  VerifyResult verifyAll(std::ostream *progress = nullptr);
+  TypingAssignments getTypings() const;
+  void fixupTypes(const TypingAssignments &ty);
   // Print a line per candidate vscale the typechecker ruled out (e.g., because
   // a vector would be too large). Nothing if vscale is fixed or doesn't matter.
   void printVScalesNotChecked(
@@ -94,11 +109,6 @@ public:
   // Print a line saying the current typing's vscale was checked, and whether
   // it failed. Nothing if neither function depends on vscale.
   void printVScaleChecked(std::ostream &os, bool failed) const;
-  // Why no vscale the options allow is in src's vscale_range, e.g., vscale is
-  // fixed to a value src's vscale_range excludes. Empty if there is one.
-  std::string vscaleRangeError() const;
-  void fixupTypes(const TypingAssignments &ty);
-  void fixupTypes(const smt::Result &typing);
 };
 
 
