@@ -24,7 +24,7 @@ unsigned src_unroll_cnt = 0;
 unsigned tgt_unroll_cnt = 0;
 unsigned max_offset_bits = 64;
 unsigned max_sizet_bits = 64;
-unsigned num_vscales = 1;
+bool fixed_vscale = true;
 unsigned max_vscale = 0;
 unsigned vscale_value = 2;
 

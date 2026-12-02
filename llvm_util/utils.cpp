@@ -81,7 +81,7 @@ namespace llvm_util {
 static optional<uint64_t> layout_padding(llvm::TypeSize space,
                                          llvm::TypeSize bits) {
   assert(space.isScalable() == bits.isScalable());
-  if (util::config::fixed_vscale() || !space.isScalable()) {
+  if (util::config::fixed_vscale || !space.isScalable()) {
     auto scale = space.isScalable() ? util::config::vscale_value : 1;
     auto sz = llvm::divideCeil(bits.getKnownMinValue() * scale, 8);
     auto space_sz = space.getKnownMinValue() * scale;
@@ -238,7 +238,7 @@ Type* llvm_type2alive(const llvm::Type *ty) {
       if (!ety || elems > 1024)
         return nullptr;
       uint64_t count = elems;
-      if (vty->isScalableTy() && util::config::fixed_vscale())
+      if (vty->isScalableTy() && util::config::fixed_vscale)
         count *= util::config::vscale_value;
       if (!count || count > max_vector_elements) {
         *out << "ERROR: Vector type is too large\n";

@@ -48,7 +48,7 @@ if (opt_max_vscale.getNumOccurrences()) {
   config::max_vscale = opt_max_vscale;
 }
 if (!opt_single_vscale.getNumOccurrences())
-  config::num_vscales = 3;
+  config::fixed_vscale = false;
 #endif
 
 if ((config::disallow_ub_exploitation = opt_disallow_ub_exploitation)) {

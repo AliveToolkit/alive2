@@ -1132,7 +1132,7 @@ VectorType::VectorType(string &&name, unsigned elements, Type &elementTy,
   : AggregateType(std::move(name), false), scalable(scalable) {
   assert(elements != 0);
   if (scalable) {
-    if (util::config::fixed_vscale())
+    if (util::config::fixed_vscale)
       elements *= util::config::vscale_value;
     else
       vscale_min_elements = elements;

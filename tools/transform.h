@@ -79,14 +79,17 @@ class TransformVerify {
   // The vscales getTypings() allows, in increasing order; empty if neither
   // function depends on vscale.
   std::vector<unsigned> vscaleCandidates() const;
-  // Why no vscale the options allow is in src's vscale_range.
-  std::string vscaleRangeError() const;
+  // Print a line per candidate vscale the typechecker ruled out (e.g., because
+  // a vector would be too large). Nothing if vscale is fixed or doesn't matter.
+  void printVScalesNotChecked(
+    std::ostream &os,
+    const std::vector<smt::Result> &typings) const;
   void fixupTypes(const smt::Result &typing);
 
 public:
   struct VerifyResult {
     // COMPLETE includes both successful and failed verification; see errs.
-    enum Status { COMPLETE, TYPE_ERROR, VSCALE_ERROR, NO_VSCALES };
+    enum Status { COMPLETE, TYPE_ERROR, VSCALE_ERROR };
     Status status = COMPLETE;
     std::string error;
     util::Errors errs;
@@ -96,16 +99,11 @@ public:
   std::pair<std::unique_ptr<IR::State>,std::unique_ptr<IR::State>> exec() const;
   util::Errors verify() const;
   // Validate and check all candidate vscales, stopping at the first failure
-  // and retaining warnings. Progress is optional; validation errors (including
-  // the unchecked vscales for NO_VSCALES) are reported by the caller.
+  // and retaining warnings. Progress is optional; validation errors are
+  // reported by the caller.
   VerifyResult verifyAll(std::ostream *progress = nullptr);
   TypingAssignments getTypings() const;
   void fixupTypes(const TypingAssignments &ty);
-  // Print a line per candidate vscale the typechecker ruled out (e.g., because
-  // a vector would be too large). Nothing if vscale is fixed or doesn't matter.
-  void printVScalesNotChecked(
-    std::ostream &os,
-    const std::vector<smt::Result> &typings) const;
   // Print a line saying the current typing's vscale was checked, and whether
   // it failed. Nothing if neither function depends on vscale.
   void printVScaleChecked(std::ostream &os, bool failed) const;

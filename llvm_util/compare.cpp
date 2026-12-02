@@ -81,11 +81,8 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
     r.status = Results::TYPE_CHECKER_FAILED;
     return r;
   }
-  if (result.status != TransformVerify::VerifyResult::COMPLETE) {
-    if (result.status == TransformVerify::VerifyResult::NO_VSCALES)
-      verifier.printVScalesNotChecked(out, {});
+  if (result.status != TransformVerify::VerifyResult::COMPLETE)
     return Results::Error(result.error + "\n");
-  }
   r.errs = std::move(result.errs);
   if (r.errs) {
     r.status = r.errs.isUnsound() ? Results::UNSOUND : Results::FAILED_TO_PROVE;

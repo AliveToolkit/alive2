@@ -269,10 +269,9 @@ struct TVLegacyPass final : public llvm::ModulePass {
     // vscale_value in fixed mode; otherwise it changes during verification.
     if (opt_assume_cache_hit ||
         (cache && cache->lookup(
-          "num-vscales=" + to_string(config::num_vscales) +
-          "\nmax-vscale=" + to_string(config::max_vscale) +
+          "max-vscale=" + to_string(config::max_vscale) +
           "\nsingle-vscale=" +
-          to_string(config::fixed_vscale() ? config::vscale_value : 0) +
+          to_string(config::fixed_vscale ? config::vscale_value : 0) +
           '\n' + src_tostr + "===\n" + tgt_tostr))) {
       if (!config::quiet)
         *out << "Skipping repeated query\n\n";
@@ -332,8 +331,6 @@ struct TVLegacyPass final : public llvm::ModulePass {
       if (result.status != TransformVerify::VerifyResult::COMPLETE) {
         if (config::quiet)
           t.print(*out);
-        if (result.status == TransformVerify::VerifyResult::NO_VSCALES)
-          verifier.printVScalesNotChecked(*out, {});
         if (result.status == TransformVerify::VerifyResult::TYPE_ERROR)
           *out << "Transformation doesn't verify!\n";
         *out << "ERROR: " << result.error << "\n\n";

@@ -19,7 +19,6 @@
 #include <iostream>
 #include <map>
 #include <numeric>
-#include <optional>
 #include <queue>
 #include <set>
 #include <sstream>
@@ -1520,15 +1519,20 @@ Errors TransformVerify::verify() const {
 }
 
 TransformVerify::VerifyResult TransformVerify::verifyAll(ostream *progress) {
-  if (auto err = vscaleRangeError(); !err.empty())
-    return { VerifyResult::VSCALE_ERROR, std::move(err), {} };
+  string no_vscales = config::fixed_vscale
+    ? "Source's vscale_range excludes --single-vscale=" +
+        to_string(config::vscale_value)
+    : "No vscale in the source's vscale_range could be checked";
+  if (uses_vscale && vscaleCandidates().empty())
+    return { VerifyResult::VSCALE_ERROR, std::move(no_vscales), {} };
 
   auto types = getTypings();
   if (!types) {
-    if (allVScalesExcluded())
-      return { VerifyResult::NO_VSCALES,
-               "No vscale in the source's vscale_range could be checked", {} };
-    return { VerifyResult::TYPE_ERROR, "program doesn't type check!", {} };
+    if (!allVScalesExcluded())
+      return { VerifyResult::TYPE_ERROR, "program doesn't type check!", {} };
+    if (progress)
+      printVScalesNotChecked(*progress, {});
+    return { VerifyResult::VSCALE_ERROR, std::move(no_vscales), {} };
   }
 
   auto typings = allTypings(types);
@@ -1608,13 +1612,10 @@ TypingAssignments TransformVerify::getTypings() const {
 
   // vscale ranges over the candidate vscales; src is UB for any vscale
   // outside its vscale_range.
-  if (uses_vscale) {
+  if (uses_vscale && !config::fixed_vscale) {
     expr vscales(false);
     for (unsigned vs : vscaleCandidates()) {
-      // a fixed vscale is not a type variable
-      vscales |= config::fixed_vscale()
-                   ? expr(true)
-                   : vscale_var() == expr::mkUInt(vs, vscale_var());
+      vscales |= vscale_var() == expr::mkUInt(vs, vscale_var());
     }
     c &= vscales;
   }
@@ -1627,7 +1628,7 @@ vector<Result> TransformVerify::allTypings(TypingAssignments &ty) const {
     typings.emplace_back(ty.takeAndAdvance());
 
   // verify the vscales in increasing order, so the output is deterministic
-  if (uses_vscale && !config::fixed_vscale()) {
+  if (uses_vscale && !config::fixed_vscale) {
     auto var = vscale_var();
     stable_sort(typings.begin(), typings.end(),
                 [&](const Result &a, const Result &b) {
@@ -1643,7 +1644,7 @@ vector<Result> TransformVerify::allTypings(TypingAssignments &ty) const {
 }
 
 bool TransformVerify::allVScalesExcluded() const {
-  if (!uses_vscale || config::fixed_vscale())
+  if (!uses_vscale || config::fixed_vscale)
     return false;
   // getTypings() failed; see if it's only because of the vscale candidates
   TypingAssignments ty(typeConstraints());
@@ -1656,17 +1657,18 @@ vector<unsigned> TransformVerify::vscaleCandidates() const {
     return r;
 
   auto &attrs = t.src.getFnAttrs();
-  if (config::fixed_vscale()) {
+  if (config::fixed_vscale) {
     if (attrs.vscaleInRange(config::vscale_value))
       r.push_back(config::vscale_value);
     return r;
   }
 
-  // num_vscales powers of two (or all up to max_vscale), starting at the
-  // smallest vscale src allows, so that a vscale_range like (4, 1024) still
-  // gets several vscales checked. Vectors can't have more than
-  // max_vector_elements elements, so neither can vscale exceed that.
-  unsigned n = config::max_vscale ? UINT_MAX : config::num_vscales;
+  // Three powers of two (or all up to max_vscale), starting at the smallest
+  // vscale src allows, so that a vscale_range like (4, 1024) still gets
+  // several vscales checked. Vectors can't have more than max_vector_elements
+  // elements, so neither can vscale exceed that; this also keeps vscale within
+  // vscale_var()'s bit width.
+  unsigned n = config::max_vscale ? UINT_MAX : 3;
   uint64_t limit = max_vector_elements;
   if (attrs.vscaleMax)
     limit = min<uint64_t>(limit, attrs.vscaleMax);
@@ -1680,7 +1682,7 @@ vector<unsigned> TransformVerify::vscaleCandidates() const {
 
 void TransformVerify::printVScalesNotChecked(
     ostream &os, const vector<Result> &typings) const {
-  if (!uses_vscale || config::fixed_vscale())
+  if (!uses_vscale || config::fixed_vscale)
     return;
 
   auto var = vscale_var();
@@ -1700,22 +1702,6 @@ void TransformVerify::printVScaleChecked(ostream &os, bool failed) const {
        << (failed ? " (failed)\n" : "\n");
 }
 
-string TransformVerify::vscaleRangeError() const {
-  if (!uses_vscale)
-    return {};
-  auto &attrs = t.src.getFnAttrs();
-  if (config::fixed_vscale()) {
-    if (!attrs.vscaleInRange(config::vscale_value))
-      return "Source's vscale_range excludes --single-vscale=" +
-             to_string(config::vscale_value);
-  } else if (config::max_vscale &&
-             bit_ceil(max(1u, attrs.vscaleMin)) > config::max_vscale) {
-    return "Source's vscale_range minimum exceeds --max-vscale=" +
-           to_string(config::max_vscale);
-  }
-  return {};
-}
-
 void TransformVerify::fixupTypes(const TypingAssignments &ty) {
   if (ty.has_only_one_solution)
     return;
@@ -1726,7 +1712,7 @@ void TransformVerify::fixupTypes(const Result &typing) {
   if (!typing.isSat())
     return;
   auto &m = typing.getModel();
-  if (uses_vscale && !config::fixed_vscale())
+  if (uses_vscale && !config::fixed_vscale)
     config::vscale_value = m.getUInt(vscale_var());
   if (t.precondition)
     t.precondition->fixupTypes(m);
