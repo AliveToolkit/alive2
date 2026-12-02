@@ -265,8 +265,15 @@ struct TVLegacyPass final : public llvm::ModulePass {
 
     // Since we have an open connection to the Redis server, we have
     // to do this before forking. Anyway, this is fast.
+    // The IR doesn't encode which vscales are checked. Only include
+    // vscale_value in fixed mode; otherwise it changes during verification.
     if (opt_assume_cache_hit ||
-        (cache && cache->lookup(src_tostr + "===\n" + tgt_tostr))) {
+        (cache && cache->lookup(
+          "num-vscales=" + to_string(config::num_vscales) +
+          "\nmax-vscale=" + to_string(config::max_vscale) +
+          "\nsingle-vscale=" +
+          to_string(config::fixed_vscale() ? config::vscale_value : 0) +
+          '\n' + src_tostr + "===\n" + tgt_tostr))) {
       if (!config::quiet)
         *out << "Skipping repeated query\n\n";
       return;

@@ -173,8 +173,13 @@ bool Verifier::compareFunctions(llvm::Function &F1, llvm::Function &F2) {
     switch (r.status) {
     case Results::ERROR:
     case Results::TYPE_CHECKER_FAILED:
-      UNREACHABLE();
-      break;
+      out << "Failed to verify the reverse transformation\n"
+             "ERROR: "
+          << (r.status == Results::ERROR ? r.error
+                                        : "program doesn't type check!\n")
+          << '\n';
+      ++num_errors;
+      return true;
 
     case Results::SYNTACTIC_EQ:
     case Results::CORRECT:
