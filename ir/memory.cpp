@@ -2350,6 +2350,23 @@ void Memory::startLifetime(const StateValue &ptr) {
 
   store_bv(p, true, local_block_liveness, non_local_block_liveness, true,
            ptr.non_poison);
+
+  if (ptr.non_poison.isFalse())
+    return;
+
+  expr bid = p.getShortBid();
+  for (unsigned i = 0, e = numLocals(); i != e; ++i) {
+    expr cond = ptr.non_poison && bid == i;
+    if (cond.isFalse())
+      continue;
+    auto &blk = local_block_val[i];
+    blk.val =
+        mk_block_if(cond, Byte::mkPoisonByte(*this)(), std::move(blk.val));
+    if (cond.isTrue()) {
+      blk.undef.clear();
+      blk.type = DATA_NONE;
+    }
+  }
 }
 
 void Memory::constrainFreezePointer(const Pointer &ptr) {
