@@ -345,6 +345,8 @@ public:
   VectorType(std::string &&name, unsigned elements, Type &elementTy,
              bool scalable = false);
 
+  bool isScalable() const { return scalable; }
+
   IR::StateValue extract(const IR::StateValue &vector,
                          const smt::expr &index) const;
   IR::StateValue update(const IR::StateValue &vector,

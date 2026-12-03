@@ -4,6 +4,7 @@
 #include "ir/constant.h"
 #include "smt/expr.h"
 #include "util/compiler.h"
+#include "util/config.h"
 #include <bit>
 #include <cassert>
 #include <charconv>
@@ -44,6 +45,19 @@ expr IntConst::getTypeConstraints() const {
   return Value::getTypeConstraints() &&
          getType().enforceIntType() &&
          getType().sizeVar().uge(min_bits);
+}
+
+StateValue VScaleConst::toSMT(State &s) const {
+  unsigned bw = bits();
+  uint64_t v = config::vscale_value;
+  // poison if vscale doesn't fit in the result type
+  if (bw < 64 && (v >> bw) != 0)
+    return { expr::mkUInt(0, bw), false };
+  return { expr::mkUInt(v, bw), true };
+}
+
+expr VScaleConst::getTypeConstraints() const {
+  return Value::getTypeConstraints() && getType().enforceIntType();
 }
 
 template <typename TI, typename TO>
