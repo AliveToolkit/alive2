@@ -320,14 +320,13 @@ static bool has_scalable(const Type &ty) {
     return false;
   if (auto *vty = dynamic_cast<const VectorType*>(&ty))
     return vty->isScalable();
-  auto *agg = ty.getAsAggregateType();
-  if (!agg)
-    return false;
-  for (unsigned i = 0, e = agg->numElementsConst(); i != e; ++i) {
-    if (has_scalable(agg->getChild(i)))
-      return true;
-    if (ty.isArrayType())
-      break;
+  if (auto *agg = ty.getAsAggregateType()) {
+    for (unsigned i = 0, e = agg->numElementsConst(); i != e; ++i) {
+      if (has_scalable(agg->getChild(i)))
+        return true;
+      if (ty.isArrayType())
+        break;
+    }
   }
   return false;
 }
