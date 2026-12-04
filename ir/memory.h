@@ -359,6 +359,9 @@ public:
   void free(const StateValue &ptr, bool unconstrained);
 
   static unsigned getStoreByteSize(const Type &ty);
+  // Block id of the idx-th inaccessible memory block (see
+  // State::inaccessiblemem_bids).
+  static unsigned getInaccessibleBid(unsigned idx);
   void store(const smt::expr &ptr, const StateValue &val, const Type &type,
              uint64_t align, const std::set<smt::expr> &undef_vars);
   std::pair<StateValue, std::pair<smt::AndExpr, smt::expr>>
