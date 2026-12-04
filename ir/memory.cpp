@@ -2351,9 +2351,6 @@ void Memory::startLifetime(const StateValue &ptr) {
   store_bv(p, true, local_block_liveness, non_local_block_liveness, true,
            ptr.non_poison);
 
-  if (ptr.non_poison.isFalse())
-    return;
-
   expr bid = p.getShortBid();
   for (unsigned i = 0, e = numLocals(); i != e; ++i) {
     expr cond = ptr.non_poison && bid == i;
