@@ -2790,7 +2790,7 @@ Memory::refined(const Memory &other, bool fncall,
   for (const auto &[mem, set] : sets) {
     if (set) {
       TmpValueChange tmp(next_local_bid, mem->numLocals());
-      for (auto &it: *set_ptrs) {
+      for (auto &it: *set) {
         block_alias.unionWith(
           mem->computeAliasing(Pointer(*mem, it.val.value), min_read_sz_expr,
                                min_read_sz, false));
