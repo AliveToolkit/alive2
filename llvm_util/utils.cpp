@@ -107,8 +107,10 @@ string value_name(const llvm::Value &v) {
   if (!name.empty())
     return name;
 
-  if (!v.getName().empty())
-    return name = '%' + v.getName().str();
+  if (!v.getName().empty()) {
+    auto n = v.getName().str();
+    return name = n.find('#') == string::npos ? '%' + n : "%\"" + n + '"';
+  }
   return name = v.getType()->isVoidTy() ? "<void>"
                                         : "%#" + to_string(value_id_counter++);
 }
