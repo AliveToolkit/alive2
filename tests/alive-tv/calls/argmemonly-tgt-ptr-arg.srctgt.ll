@@ -1,6 +1,6 @@
 ; The poison argument in src may be @g, so the two calls can read different
-; values. This used to verify because the blocks that tgt's call may read
-; were computed from src's pointer arguments.
+; values and this transformation must be rejected
+
 ; ERROR: Source is more defined than target
 
 @g = global i8 0
