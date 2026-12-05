@@ -656,7 +656,7 @@ void Function::unroll(unsigned k) {
     set<pair<BasicBlock*, BasicBlock*>> exit_edges;
     for (auto *bb : loop_bbs) {
       for (auto &dst : bb->targets()) {
-        if (!bbmap.count(&dst)) {
+        if (&dst != &sink && !bbmap.count(&dst)) {
           exit_edges.emplace(bb, const_cast<BasicBlock*>(&dst));
           header->addExitBlock(const_cast<BasicBlock*>(&dst));
         }
