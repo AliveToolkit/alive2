@@ -904,8 +904,16 @@ public:
 
 
 class GEP final : public MemInstr {
+  struct Index {
+    uint64_t size;
+    Value *value;
+    bool scalable;
+
+    uint64_t getStride() const;
+  };
+
   Value *ptr;
-  std::vector<std::pair<uint64_t, Value*>> idxs;
+  std::vector<Index> idxs;
   bool inbounds;
   bool nusw;
   bool nuw;
@@ -917,7 +925,7 @@ public:
     nusw |= inbounds;
   }
 
-  void addIdx(uint64_t obj_size, Value &idx);
+  void addIdx(uint64_t obj_size, Value &idx, bool scalable = false);
   Value& getPtr() const { return *ptr; }
   auto& getIdxs() const { return idxs; }
   bool isInBounds() const { return inbounds; }
@@ -1331,10 +1339,12 @@ public:
 class ShuffleVector final : public Instr {
   Value *v1, *v2;
   std::vector<unsigned> mask;
+  bool reverse;
 public:
   ShuffleVector(Type &type, std::string &&name, Value &v1, Value &v2,
-                std::vector<unsigned> mask)
-    : Instr(type, std::move(name)), v1(&v1), v2(&v2), mask(std::move(mask)) {}
+                std::vector<unsigned> mask, bool reverse = false)
+    : Instr(type, std::move(name)), v1(&v1), v2(&v2), mask(std::move(mask)),
+      reverse(reverse) {}
   
   const auto& getMask() const { return mask; }
   std::vector<Value*> operands() const override;

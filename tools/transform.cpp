@@ -1695,7 +1695,7 @@ static void optimize_ptrcmp(Function &f) {
         return false;
 
       // ptr only in bounds if some idx is non-zero
-      for (auto &[sz, idx] : gep->getIdxs()) {
+      for (auto &[sz, idx, scalable] : gep->getIdxs()) {
         auto n = getInt(*idx);
         if (sz != 0 && n.value_or(0) != 0)
           return true;
@@ -1864,10 +1864,10 @@ void Transform::preprocess() {
       } else if (auto *gep = dynamic_cast<const GEP*>(i)) {
         int mul_bits = sizeof(uint64_t) * 8 - 1;
         uint64_t const_offset = 0;
-        for (auto &[mul, v] : gep->getIdxs()) {
+        for (auto &[mul, v, scalable] : gep->getIdxs()) {
           if (mul == 0)
             continue;
-          if (auto n = getInt(*v))
+          if (auto n = getInt(*v); n && !scalable)
             const_offset += mul * (uint64_t)*n;
           else
             mul_bits = min(mul_bits, countr_zero(mul));

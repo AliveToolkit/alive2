@@ -1142,8 +1142,9 @@ static Value* dup_aggregate(Function &f, Value *val) {
     for (auto v : agg->getVals()) {
       elems.emplace_back(dup_aggregate(f, v));
     }
-    auto agg_new
-      = make_unique<AggregateValue>(agg->getType(), std::move(elems));
+    auto agg_new = make_unique<AggregateValue>(agg->getType(),
+                                               std::move(elems),
+                                               agg->isSplat());
     auto ret = agg_new.get();
     f.addAggregate(std::move(agg_new));
     return ret;
@@ -4113,8 +4114,12 @@ unique_ptr<Instr> EndLifetime::dup(Function &f, const string &suffix) const {
 }
 
 
-void GEP::addIdx(uint64_t obj_size, Value &idx) {
-  idxs.emplace_back(obj_size, &idx);
+void GEP::addIdx(uint64_t obj_size, Value &idx, bool scalable) {
+  idxs.push_back({obj_size, &idx, scalable});
+}
+
+uint64_t GEP::Index::getStride() const {
+  return size * (scalable ? config::vscale_value : 1);
 }
 
 DEFINE_AS_RETZEROALIGN(GEP, getMaxAllocSize)
@@ -4133,7 +4138,8 @@ static unsigned off_used_bits(const Value &v) {
 
 uint64_t GEP::getMaxGEPOffset() const {
   uint64_t off = 0;
-  for (auto &[mul, v] : getIdxs()) {
+  for (auto &idx : idxs) {
+    auto [mul, v] = pair(idx.getStride(), idx.value);
     if (mul == 0)
       continue;
     if (mul >= INT64_MAX)
@@ -4153,8 +4159,8 @@ uint64_t GEP::getMaxGEPOffset() const {
 
 vector<Value*> GEP::operands() const {
   vector<Value*> v = { ptr };
-  for (auto &[sz, idx] : idxs) {
-    v.emplace_back(idx);
+  for (auto &idx : idxs) {
+    v.emplace_back(idx.value);
   }
   return v;
 }
@@ -4169,8 +4175,8 @@ bool GEP::hasSideEffects() const {
 
 void GEP::rauw(const Value &what, Value &with) {
   RAUW(ptr);
-  for (auto &[sz, idx] : idxs) {
-    RAUW(idx);
+  for (auto &idx : idxs) {
+    RAUW(idx.value);
   }
 }
 
@@ -4184,8 +4190,8 @@ void GEP::print(ostream &os) const {
     os << "nuw ";
   os << *ptr;
 
-  for (auto &[sz, idx] : idxs) {
-    os << ", " << sz << " x " << *idx;
+  for (auto &[sz, idx, scalable] : idxs) {
+    os << ", " << sz << (scalable ? " x vscale" : "") << " x " << *idx;
   }
 }
 
@@ -4272,11 +4278,12 @@ StateValue GEP::toSMT(State &s) const {
 
     for (unsigned i = 0, e = aty->numElementsConst(); i != e; ++i) {
       vector<pair<uint64_t, StateValue>> offsets;
-      for (auto &[sz, idx] : idxs) {
-        if (auto idx_aty = idx->getType().getAsAggregateType())
-          offsets.emplace_back(sz, idx_aty->extract(s[*idx], i));
+      for (auto &idx : idxs) {
+        if (auto idx_aty = idx.value->getType().getAsAggregateType())
+          offsets.emplace_back(idx.getStride(),
+                               idx_aty->extract(s[*idx.value], i));
         else
-          offsets.emplace_back(sz, s[*idx]);
+          offsets.emplace_back(idx.getStride(), s[*idx.value]);
       }
       vals.emplace_back(scalar(ptr_isvect ? aty->extract(ptrval, i) :
                                (i == 0 ? ptrval : s[*ptr]), offsets));
@@ -4284,8 +4291,8 @@ StateValue GEP::toSMT(State &s) const {
     return getType().getAsAggregateType()->aggregateVals(vals);
   }
   vector<pair<uint64_t, StateValue>> offsets;
-  for (auto &[sz, idx] : idxs)
-    offsets.emplace_back(sz, s[*idx]);
+  for (auto &idx : idxs)
+    offsets.emplace_back(idx.getStride(), s[*idx.value]);
   return scalar(s[*ptr], offsets);
 }
 
@@ -4293,7 +4300,7 @@ expr GEP::getTypeConstraints(const Function &f) const {
   auto c = Value::getTypeConstraints() &&
            getType().enforceVectorTypeIff(ptr->getType()) &&
            getType().enforcePtrOrVectorType();
-  for (auto &[sz, idx] : idxs) {
+  for (auto &[sz, idx, scalable] : idxs) {
     // It is allowed to have non-vector idx with vector pointer operand
     c &= idx->getType().enforceIntOrVectorType() &&
           getType().enforceVectorTypeIff(idx->getType());
@@ -4304,9 +4311,7 @@ expr GEP::getTypeConstraints(const Function &f) const {
 unique_ptr<Instr> GEP::dup(Function &f, const string &suffix) const {
   auto dup = make_unique<GEP>(getType(), getName() + suffix, *ptr, inbounds,
                               nusw, nuw);
-  for (auto &[sz, idx] : idxs) {
-    dup->addIdx(sz, *idx);
-  }
+  dup->idxs = idxs;
   return dup;
 }
 
@@ -5233,6 +5238,10 @@ void ShuffleVector::rauw(const Value &what, Value &with) {
 }
 
 void ShuffleVector::print(ostream &os) const {
+  if (reverse) {
+    os << getName() << " = vector.reverse " << *v1;
+    return;
+  }
   os << getName() << " = shufflevector " << *v1 << ", " << *v2;
   for (auto m : mask)
     os << ", " << m;
@@ -5241,9 +5250,11 @@ void ShuffleVector::print(ostream &os) const {
 StateValue ShuffleVector::toSMT(State &s) const {
   auto vty = v1->getType().getAsAggregateType();
   auto sz = vty->numElementsConst();
+  auto n = getType().getAsAggregateType()->numElementsConst();
   vector<StateValue> vals;
 
-  for (auto m : mask) {
+  for (unsigned j = 0; j != n; ++j) {
+    unsigned m = reverse ? sz - 1 - j : mask[j % mask.size()];
     if (m >= 2 * sz) {
       vals.emplace_back(vty->getChild(0).getDummyValue(false));
     } else {
@@ -5256,16 +5267,22 @@ StateValue ShuffleVector::toSMT(State &s) const {
 }
 
 expr ShuffleVector::getTypeConstraints(const Function &f) const {
-  return Value::getTypeConstraints() &&
-         getType().enforceVectorTypeSameChildTy(v1->getType()) &&
-         getType().getAsAggregateType()->numElements() == mask.size() &&
-         v1->getType().enforceVectorType() &&
-         v1->getType() == v2->getType();
+  expr c = Value::getTypeConstraints() &&
+           getType().enforceVectorTypeSameChildTy(v1->getType()) &&
+           v1->getType().enforceVectorType() &&
+           v1->getType() == v2->getType();
+  if (reverse)
+    return c && getType() == v1->getType();
+
+  auto *vty = dynamic_cast<const VectorType*>(&getType());
+  if (!vty || !vty->isScalable())
+    c &= getType().getAsAggregateType()->numElements() == mask.size();
+  return c;
 }
 
 unique_ptr<Instr> ShuffleVector::dup(Function &f, const string &suffix) const {
   return make_unique<ShuffleVector>(getType(), getName() + suffix,
-                                    *v1, *v2, mask);
+                                    *v1, *v2, mask, reverse);
 }
 
 
