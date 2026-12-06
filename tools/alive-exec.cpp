@@ -116,6 +116,16 @@ StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
       if (error(r))
         return {};
 
+      solver.add(val.domain());
+      r = solver.check("domain");
+      if (error(r))
+        return {};
+
+      if (r.isUnsat()) {
+        cout << name << " = UB triggered!\n\n";
+        return {};
+      }
+
       if (dynamic_cast<const Return*>(&next_instr)) {
         assert(r.isSat());
         auto ret = eval(r, state.returnVal().val);
@@ -153,16 +163,6 @@ StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
           }
         }
         continue;
-      }
-
-      solver.add(val.domain());
-      r = solver.check("domain");
-      if (error(r))
-        return {};
-
-      if (r.isUnsat()) {
-        cout << name << " = UB triggered!\n\n";
-        return {};
       }
 
       if (!config::quiet) {
