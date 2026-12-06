@@ -1023,11 +1023,12 @@ expr State::FnCallInput::refinedBy(
     auto restrict_ptrs2 = argmemonly ? &args_ptr2 : nullptr;
     if (memaccess2.canOnlyRead(MemoryAccess::Inaccessible).isTrue()) {
       assert(inaccessible_bid != -1u);
+      unsigned bid = Memory::getInaccessibleBid(inaccessible_bid);
       dummy1.emplace_back(0,
-        StateValue(Pointer(m, inaccessible_bid, false).release(), true), 0,
+        StateValue(Pointer(m, bid, false).release(), true), 0,
         false, false, false);
       dummy2.emplace_back(0,
-        StateValue(Pointer(m2, inaccessible_bid, false).release(), true), 0,
+        StateValue(Pointer(m2, bid, false).release(), true), 0,
         false, false, false);
       assert(!restrict_ptrs && !restrict_ptrs2);
       restrict_ptrs = &dummy1;

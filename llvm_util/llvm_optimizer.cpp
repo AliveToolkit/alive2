@@ -3,6 +3,7 @@
 
 #include "llvm_optimizer.h"
 #include "llvm/CodeGen/CommandFlags.h"
+#include "llvm/IR/Module.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Target/TargetMachine.h"

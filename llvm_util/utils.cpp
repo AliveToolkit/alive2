@@ -72,6 +72,8 @@ bool hasOpaqueType(llvm::Type *ty) {
 
 namespace llvm_util {
 
+// Bytes of padding when bits are stored in space, at the configured vscale;
+// nullopt if it depends on vscale (only possible without fixed_vscale).
 static optional<uint64_t> layout_padding(llvm::TypeSize space,
                                          llvm::TypeSize bits) {
   assert(space.isScalable() == bits.isScalable());
@@ -117,8 +119,10 @@ string value_name(const llvm::Value &v) {
   if (!name.empty())
     return name;
 
-  if (!v.getName().empty())
-    return name = '%' + v.getName().str();
+  if (!v.getName().empty()) {
+    auto n = v.getName().str();
+    return name = n.find('#') == string::npos ? '%' + n : "%\"" + n + '"';
+  }
   return name = v.getType()->isVoidTy() ? "<void>"
                                         : "%#" + to_string(value_id_counter++);
 }
