@@ -40,8 +40,22 @@ unsigned Type::maxSubBitAccess() const {
   return 0;
 }
 
+static bool symbolic_vscale = true;
+
+void set_symbolic_vscale(bool symbolic) {
+  symbolic_vscale = symbolic;
+}
+
 expr vscale_var() {
   return expr::mkVar("vscale", var_elements_bits);
+}
+
+// vscale as seen by scalable types: the type variable while typing, and the
+// vscale being verified once a typing has been fixed up
+static expr vscale_expr() {
+  return symbolic_vscale ? vscale_var()
+                         : expr::mkUInt(util::config::vscale_value,
+                                        var_elements_bits);
 }
 
 expr Type::var(const char *var, unsigned bits) const {
@@ -815,7 +829,7 @@ AggregateType::AggregateType(string &&name, vector<Type*> &&vchildren,
 
 expr AggregateType::numElements() const {
   if (vscale_min_elements)
-    return expr::mkUInt(vscale_min_elements, var_elements_bits) * vscale_var();
+    return expr::mkUInt(vscale_min_elements, var_elements_bits) * vscale_expr();
   return defined ? expr::mkUInt(elements, var_elements_bits) :
                    var("elements", var_elements_bits);
 }
@@ -1197,7 +1211,7 @@ expr VectorType::getTypeConstraints() const {
 
   if (vscale_min_elements)
     return r && elementTy.getTypeConstraints() &&
-           vscale_var().ule(max_vector_elements / vscale_min_elements);
+           vscale_expr().ule(max_vector_elements / vscale_min_elements);
 
   r &= AggregateType::getTypeConstraints();
 

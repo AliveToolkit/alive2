@@ -1186,7 +1186,7 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
 
   call_ranges.keep_only_writes();
 
-  if (ret_arg_ty && !(*ret_arg_ty == out_type).isTrue()) {
+  if (ret_arg_ty && (*ret_arg_ty == out_type).isFalse()) {
     ret_arg = out_type.fromInt(ret_arg_ty->toInt(*this, std::move(ret_arg)));
   }
 

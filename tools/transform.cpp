@@ -1590,7 +1590,9 @@ Result TypingAssignments::takeAndAdvance() {
 }
 
 expr TransformVerify::typeConstraints() const {
-  auto c = t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
+  // types may still be concrete from a previous verification
+  set_symbolic_vscale(true);
+  auto c =t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
 
   if (t.precondition)
     c &= t.precondition->getTypeConstraints();
@@ -1701,8 +1703,11 @@ void TransformVerify::fixupTypes(const Result &typing) {
   if (!typing.isSat())
     return;
   auto &m = typing.getModel();
-  if (uses_vscale && !config::fixed_vscale)
+  if (uses_vscale && !config::fixed_vscale) {
     config::vscale_value = m.getUInt(vscale_var());
+    // make scalable types concrete for execution
+    set_symbolic_vscale(false);
+  }
   if (t.precondition)
     t.precondition->fixupTypes(m);
   t.src.fixupTypes(m);
