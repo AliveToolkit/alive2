@@ -2348,6 +2348,20 @@ void Memory::startLifetime(const StateValue &ptr) {
 
   store_bv(p, true, local_block_liveness, non_local_block_liveness, true,
            ptr.non_poison);
+
+  expr bid = p.getShortBid();
+  for (unsigned i = 0, e = numLocals(); i != e; ++i) {
+    expr cond = ptr.non_poison && bid == i;
+    if (cond.isFalse())
+      continue;
+    auto &blk = local_block_val[i];
+    blk.val =
+        mk_block_if(cond, Byte::mkPoisonByte(*this)(), std::move(blk.val));
+    if (cond.isTrue()) {
+      blk.undef.clear();
+      blk.type = DATA_NONE;
+    }
+  }
 }
 
 void Memory::constrainFreezePointer(const Pointer &ptr) {
@@ -2795,7 +2809,7 @@ Memory::refined(const Memory &other, bool fncall,
   for (const auto &[mem, set] : sets) {
     if (set) {
       TmpValueChange tmp(next_local_bid, mem->numLocals());
-      for (auto &it: *set_ptrs) {
+      for (auto &it: *set) {
         // Inaccessible memory blocks can't be accessed through pointers, so
         // computeAliasing ignores them. Add them explicitly.
         uint64_t bid;
