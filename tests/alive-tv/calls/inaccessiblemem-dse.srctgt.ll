@@ -1,6 +1,5 @@
-; Removing a dead store across a call that only accesses inaccessible memory
-; is fine. This used to fail because the call's input memory was checked
-; against the wrong block (@g instead of @h's inaccessible block).
+; it's fine to remove a dead store across a call that only accesses
+; inaccessible memory
 
 @g = global i32 0
 

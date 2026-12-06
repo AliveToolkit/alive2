@@ -2810,8 +2810,6 @@ Memory::refined(const Memory &other, bool fncall,
     if (set) {
       TmpValueChange tmp(next_local_bid, mem->numLocals());
       for (auto &it: *set) {
-        // Inaccessible memory blocks can't be accessed through pointers, so
-        // computeAliasing ignores them. Add them explicitly.
         uint64_t bid;
         Pointer p(*mem, it.val.value);
         if (p.isLocal().isFalse() && p.getShortBid().isUInt(bid) &&
@@ -2852,9 +2850,8 @@ Memory::refined(const Memory &other, bool fncall,
 
     expr bid_expr = expr::mkUInt(bid, ptr_bid);
 
-    // Blocks that encode fn calls' side effects are not real memory: only
-    // their contents matter. Writes to inaccessible memory blocks are not
-    // recorded in stored_pointers, so compare the contents unconditionally.
+    // unconditionally compare the contents of memory used to encode
+    // function call side effects
     if (is_fncall_mem(bid)) {
       Pointer p(*this, bid_expr, offset);
       ret &= (ptr_bid == bid_expr)
