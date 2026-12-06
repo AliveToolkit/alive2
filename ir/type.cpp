@@ -20,10 +20,7 @@ using namespace util;
 using namespace std;
 
 static constexpr unsigned var_type_bits = 3;
-// domain of the bitwidth type variable of scalar types
 static constexpr unsigned var_bw_bits = 11;
-// sizes in bits; wide enough that the size of any LLVM type doesn't wrap
-// (e.g., a vector of max_vector_elements i(2^23-1))
 static constexpr unsigned var_size_bits = 64;
 static constexpr unsigned var_elements_bits = 16;
 static_assert(IR::max_vector_elements == (1u << var_elements_bits) - 1);
