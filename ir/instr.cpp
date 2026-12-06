@@ -1119,8 +1119,9 @@ expr UnaryOp::getTypeConstraints(const Function &f) const {
     break;
   case BSwap:
     instrconstr &= getType().enforceScalarOrVectorType([](auto &scalar) {
+                     auto sz = scalar.sizeVar();
                      return scalar.enforceIntType() &&
-                            scalar.sizeVar().urem(expr::mkUInt(16, 8)) == 0;
+                            sz.urem(expr::mkUInt(16, sz)) == 0;
                    });
     break;
   case BitReverse:
