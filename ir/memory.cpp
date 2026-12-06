@@ -2075,9 +2075,7 @@ void Memory::setState(const Memory::CallState &st,
   if (!only_write_inaccess.isFalse()) {
     assert(inaccessible_bid != -1u);
     assert(st.non_local_block_val.size() >= 1);
-    unsigned bid
-      = num_nonlocals_src - num_inaccessiblememonly_fns + inaccessible_bid;
-    assert(is_fncall_mem(bid));
+    unsigned bid = getInaccessibleBid(inaccessible_bid);
     assert(non_local_block_val[bid].undef.empty());
     auto &cur_val = non_local_block_val[bid].val;
     cur_val = mk_block_if(only_write_inaccess && st.writes(0),
@@ -2390,6 +2388,13 @@ void Memory::free(const StateValue &ptr, bool unconstrained) {
     store_bv(p, false, local_block_liveness, non_local_block_liveness, false,
              !isnnull && ptr.non_poison);
   }
+}
+
+unsigned Memory::getInaccessibleBid(unsigned idx) {
+  assert(idx < num_inaccessiblememonly_fns);
+  unsigned bid = num_nonlocals_src - num_inaccessiblememonly_fns + idx;
+  assert(is_fncall_mem(bid));
+  return bid;
 }
 
 unsigned Memory::getStoreByteSize(const Type &ty) {
@@ -2805,9 +2810,15 @@ Memory::refined(const Memory &other, bool fncall,
     if (set) {
       TmpValueChange tmp(next_local_bid, mem->numLocals());
       for (auto &it: *set) {
+        uint64_t bid;
+        Pointer p(*mem, it.val.value);
+        if (p.isLocal().isFalse() && p.getShortBid().isUInt(bid) &&
+            is_fncall_mem(bid)) {
+          block_alias.setMayAlias(false, bid);
+          continue;
+        }
         block_alias.unionWith(
-          mem->computeAliasing(Pointer(*mem, it.val.value), min_read_sz_expr,
-                               min_read_sz, false));
+          mem->computeAliasing(p, min_read_sz_expr, min_read_sz, false));
       }
     } else {
       if (mem->next_nonlocal_bid > 0)
@@ -2838,6 +2849,16 @@ Memory::refined(const Memory &other, bool fncall,
       continue;
 
     expr bid_expr = expr::mkUInt(bid, ptr_bid);
+
+    // unconditionally compare the contents of memory used to encode
+    // function call side effects
+    if (is_fncall_mem(bid)) {
+      Pointer p(*this, bid_expr, offset);
+      ret &= (ptr_bid == bid_expr)
+               .implies(blockValRefined(p, other, bid, undef_vars, true));
+      continue;
+    }
+
     Pointer p(*this, bid_expr, offset);
     Pointer q(other, p());
     if (p.isByval().isTrue() && q.isByval().isTrue())
