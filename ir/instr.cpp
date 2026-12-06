@@ -4674,7 +4674,7 @@ StateValue Memcpy::toSMT(State &s) const {
 
   uint64_t n;
   expr vsrc, vdst;
-  if (align_dst || (vbytes.isUInt(n) && n > 0)) {
+  if (align_dst > 1 || (vbytes.isUInt(n) && n > 0)) {
     vdst = s.getWellDefinedPtr(*dst);
   } else {
     auto &sv_dst = s[*dst];
@@ -4683,7 +4683,7 @@ StateValue Memcpy::toSMT(State &s) const {
     vdst = sv_dst.value;
   }
 
-  if (align_src || (vbytes.isUInt(n) && n > 0)) {
+  if (align_src > 1 || (vbytes.isUInt(n) && n > 0)) {
     vsrc = s.getWellDefinedPtr(*src);
   } else {
     auto &sv_src = s[*src];
