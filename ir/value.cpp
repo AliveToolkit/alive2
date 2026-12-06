@@ -129,7 +129,9 @@ StateValue GlobalVariable::toSMT(State &s) const {
 }
 
 
-static string agg_str(const Type &ty, vector<Value*> &vals) {
+static string agg_str(const Type &ty, vector<Value*> &vals, bool splat) {
+  if (splat)
+    return "splat (" + vals[0]->getName() + ')';
   auto agg = ty.getAsAggregateType();
   string r = "{ ";
   unsigned j = 0;
@@ -144,15 +146,23 @@ static string agg_str(const Type &ty, vector<Value*> &vals) {
   return r + " }";
 }
 
-AggregateValue::AggregateValue(Type &type, vector<Value*> &&vals)
-  : Value(type, agg_str(type, vals)), vals(std::move(vals)) {}
+AggregateValue::AggregateValue(Type &type, vector<Value*> &&vals, bool splat)
+  : Value(type, agg_str(type, vals, splat)), vals(std::move(vals)),
+    splat(splat) {
+  assert(!splat || this->vals.size() == 1);
+}
 
 StateValue AggregateValue::toSMT(State &s) const {
+  auto *aty = getType().getAsAggregateType();
   vector<StateValue> state_vals;
-  for (auto *val : vals) {
-    state_vals.emplace_back(val->toSMT(s));
+  if (splat) {
+    state_vals.resize(aty->numElementsConst(), vals[0]->toSMT(s));
+  } else {
+    for (auto *val : vals) {
+      state_vals.emplace_back(val->toSMT(s));
+    }
   }
-  return getType().getAsAggregateType()->aggregateVals(state_vals);
+  return aty->aggregateVals(state_vals);
 }
 
 void AggregateValue::rauw(const Value &what, Value &with) {
@@ -160,7 +170,7 @@ void AggregateValue::rauw(const Value &what, Value &with) {
     if (val == &what)
       val = &with;
   }
-  setName(agg_str(getType(), vals));
+  setName(agg_str(getType(), vals, splat));
 }
 
 expr AggregateValue::getTypeConstraints() const {
@@ -174,6 +184,10 @@ expr AggregateValue::getTypeConstraints() const {
       continue;
     r &= val->getTypeConstraints();
   }
+  if (splat)
+    return r && getType().enforceVectorType([&](auto &ty) {
+      return ty == *types[0];
+    });
   return r && getType().enforceAggregateType(&types);
 }
 
