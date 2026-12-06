@@ -613,7 +613,7 @@ expr BinOp::getTypeConstraints(const Function &f) const {
   case UCmp:
   case SCmp:
     instrconstr = getType().enforceScalarOrVectorType([&](auto &ty) {
-      return ty.enforceIntType() && ty.sizeVar() >= 2;
+      return ty.enforceIntType() && ty.sizeVar().uge(2);
     }) && getType().enforceVectorTypeEquiv(lhs->getType()) &&
                   lhs->getType().enforceIntOrVectorType() &&
                   lhs->getType() == rhs->getType();
