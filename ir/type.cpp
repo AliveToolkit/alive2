@@ -41,7 +41,6 @@ unsigned Type::maxSubBitAccess() const {
   return 0;
 }
 
-// symbolic during typing, but concrete during refinement checks
 bool symbolic_vscale = true;
 
 expr vscale_var() {

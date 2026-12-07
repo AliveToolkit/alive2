@@ -20,10 +20,11 @@ namespace IR {
 
 static constexpr unsigned max_vector_elements = 65535;
 
-// The vscale type variable, for typing constraints and reading models
-smt::expr vscale_var();
-// If false, scalable types use config::vscale_value instead of vscale_var()
+// true (symbolic) during typing, in which case use vscale_var(); but
+// false (concrete) during refinement checks in which case use
+// config::vscale_value
 extern bool symbolic_vscale;
+smt::expr vscale_var();
 
 class AggregateType;
 class FloatType;
