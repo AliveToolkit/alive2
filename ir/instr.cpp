@@ -613,7 +613,7 @@ expr BinOp::getTypeConstraints(const Function &f) const {
   case UCmp:
   case SCmp:
     instrconstr = getType().enforceScalarOrVectorType([&](auto &ty) {
-      return ty.enforceIntType() && ty.sizeVar() >= 2;
+      return ty.enforceIntType() && ty.sizeVar().uge(2);
     }) && getType().enforceVectorTypeEquiv(lhs->getType()) &&
                   lhs->getType().enforceIntOrVectorType() &&
                   lhs->getType() == rhs->getType();
@@ -1119,8 +1119,9 @@ expr UnaryOp::getTypeConstraints(const Function &f) const {
     break;
   case BSwap:
     instrconstr &= getType().enforceScalarOrVectorType([](auto &scalar) {
+                     auto sz = scalar.sizeVar();
                      return scalar.enforceIntType() &&
-                            scalar.sizeVar().urem(expr::mkUInt(16, 8)) == 0;
+                            sz.urem(expr::mkUInt(16, sz)) == 0;
                    });
     break;
   case BitReverse:
