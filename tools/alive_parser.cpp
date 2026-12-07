@@ -920,6 +920,8 @@ static unique_ptr<Instr> parse_fp_unary_reduction_op(string_view name, token op_
   case REDUCE_FMIN: op = FpUnaryReductionOp::FMin; break;
   case REDUCE_FMAXIMUM: op = FpUnaryReductionOp::FMaximum; break;
   case REDUCE_FMINIMUM: op = FpUnaryReductionOp::FMinimum; break;
+  case REDUCE_FMAXIMUMNUM: op = FpUnaryReductionOp::FMaximumnum; break;
+  case REDUCE_FMINIMUMNUM: op = FpUnaryReductionOp::FMinimumnum; break;
   default: UNREACHABLE();
   }
 
@@ -1338,6 +1340,8 @@ static unique_ptr<Instr> parse_instr(string_view name) {
   case REDUCE_FMIN:
   case REDUCE_FMAXIMUM:
   case REDUCE_FMINIMUM:
+  case REDUCE_FMAXIMUMNUM:
+  case REDUCE_FMINIMUMNUM:
     return parse_fp_unary_reduction_op(name, t);
   case FSHL:
   case FSHR:
