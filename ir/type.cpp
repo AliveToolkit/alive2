@@ -1235,7 +1235,7 @@ void VectorType::fixup(const Model &m) {
 
 expr VectorType::sizeVar() const {
   if (vscale_min_elements)
-    return numElements().zextOrTrunc(var_bw_bits) * children[0]->sizeVar();
+    return numElements().zextOrTrunc(var_size_bits) * children[0]->sizeVar();
   return AggregateType::sizeVar();
 }
 
