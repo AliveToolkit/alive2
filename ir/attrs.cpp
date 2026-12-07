@@ -537,7 +537,8 @@ bool FnAttrs::refinedBy(const FnAttrs &other) const {
   if (has(NoReturn) && other.has(WillReturn))
     return false;
 
-  return fp_denormal == other.fp_denormal &&
+  return other.vscaleRangeIncludes(*this) &&
+         fp_denormal == other.fp_denormal &&
          fp_denormal32 == other.fp_denormal32;
 }
 

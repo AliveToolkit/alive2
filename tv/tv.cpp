@@ -321,7 +321,6 @@ struct TVLegacyPass final : public llvm::ModulePass {
      */
 
     smt_init->reset();
-    t.assumeTgtVScaleRange(*get_int_type(64));
     t.preprocess();
     TransformVerify verifier(t, false);
     if (!config::quiet)

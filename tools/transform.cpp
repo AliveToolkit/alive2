@@ -2,7 +2,6 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "tools/transform.h"
-#include "ir/constant.h"
 #include "ir/globals.h"
 #include "ir/state.h"
 #include "smt/expr.h"
@@ -1890,25 +1889,6 @@ static void optimize_ptrcmp(Function &f) {
         // to span across [a, b] where a >s 0 && b <s 0.
         const_cast<ICmp*>(icmp)->setPtrCmpMode(ICmp::OFFSETONLY);
     }
-  }
-}
-
-void Transform::assumeTgtVScaleRange(Type &i64) {
-  // getTypings() restricts vscale to src's range. Only an additional
-  // restriction in tgt needs an entry assumption.
-  if (auto &attrs = tgt.getFnAttrs();
-      !attrs.vscaleRangeIncludes(src.getFnAttrs())) {
-    auto vscale = make_unique<VScaleConst>(i64);
-    auto lower = make_unique<IntConst>(i64, attrs.vscaleMin);
-    auto upper = make_unique<IntConst>(
-      i64, attrs.vscaleMax ? int64_t(attrs.vscaleMax) + 1 : INT64_MAX);
-    auto range = make_unique<AssumeVal>(
-      i64, "%#vscale_range", *vscale,
-      vector<Value*>{lower.get(), upper.get()}, AssumeVal::Range, true);
-    tgt.getEntryBB().addInstr(std::move(range), true);
-    tgt.addConstant(std::move(vscale));
-    tgt.addConstant(std::move(lower));
-    tgt.addConstant(std::move(upper));
   }
 }
 

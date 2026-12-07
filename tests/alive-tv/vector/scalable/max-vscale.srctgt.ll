@@ -1,6 +1,3 @@
-; RVV-style function (zvl128b => vscale_range(2,1024)) whose semantics depend
-; on vscale. --max-vscale checks every power of two from the vscale_range
-; minimum up to the given one.
 ; TEST-ARGS: --max-vscale=64 --disable-undef-input
 ; CHECK: Checked vscale = 2
 ; CHECK: Checked vscale = 4
