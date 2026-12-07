@@ -1479,6 +1479,7 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
   case FMaximum: bop = FpBinOp::FMaximum; break;
   case FMinimumnum: bop = FpBinOp::FMinimumnum; break;
   case FMaximumnum: bop = FpBinOp::FMaximumnum; break;
+  default: UNREACHABLE();
   }
 
   auto &vec = s[*val];
