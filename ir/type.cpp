@@ -41,11 +41,8 @@ unsigned Type::maxSubBitAccess() const {
   return 0;
 }
 
-static bool symbolic_vscale = true;
-
-void set_symbolic_vscale(bool symbolic) {
-  symbolic_vscale = symbolic;
-}
+// symbolic during typing, but concrete during refinement checks
+bool symbolic_vscale = true;
 
 expr vscale_var() {
   return expr::mkVar("vscale", var_elements_bits);
