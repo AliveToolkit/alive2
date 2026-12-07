@@ -4,6 +4,7 @@
 #include "llvm_util/compare.h"
 #include "llvm_util/llvm2alive.h"
 #include "llvm_util/llvm_optimizer.h"
+#include "llvm_util/utils.h"
 #include "smt/smt.h"
 #include "tools/transform.h"
 #include "util/config.h"
@@ -70,6 +71,7 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
   }
 
   smt_init.reset();
+  r.t.assumeTgtVScaleRange(*get_int_type(64));
   r.t.preprocess();
   TransformVerify verifier(r.t, false);
 

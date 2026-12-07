@@ -28,6 +28,9 @@ struct Transform {
   IR::Function src, tgt;
   IR::Predicate *precondition = nullptr;
 
+  // If tgt's vscale_range doesn't include src's, add an entry assumption
+  // to tgt that makes it UB outside its range. i64 must be a 64-bit IntType.
+  void assumeTgtVScaleRange(IR::Type &i64);
   void preprocess();
   void print(std::ostream &os, const TransformPrintOpts &opt = {}) const;
   friend std::ostream& operator<<(std::ostream &os, const Transform &t);
@@ -62,7 +65,7 @@ class TransformVerify {
   std::unordered_map<std::string, const IR::Instr*> tgt_instrs;
   bool check_each_var;
   // Whether src or tgt uses vscale, including entry assumptions inserted
-  // by preprocessing when tgt narrows vscale_range.
+  // by Transform::assumeTgtVScaleRange() when tgt narrows vscale_range.
   bool uses_vscale;
 
   smt::expr typeConstraints() const;

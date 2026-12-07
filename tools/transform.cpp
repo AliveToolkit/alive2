@@ -1592,7 +1592,7 @@ Result TypingAssignments::takeAndAdvance() {
 expr TransformVerify::typeConstraints() const {
   // types may still be concrete from a previous verification
   set_symbolic_vscale(true);
-  auto c =t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
+  auto c = t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
 
   if (t.precondition)
     c &= t.precondition->getTypeConstraints();
@@ -1893,12 +1893,11 @@ static void optimize_ptrcmp(Function &f) {
   }
 }
 
-void Transform::preprocess() {
+void Transform::assumeTgtVScaleRange(Type &i64) {
   // getTypings() restricts vscale to src's range. Only an additional
   // restriction in tgt needs an entry assumption.
   if (auto &attrs = tgt.getFnAttrs();
       !attrs.vscaleRangeIncludes(src.getFnAttrs())) {
-    static IntType i64("i64", 64);
     auto vscale = make_unique<VScaleConst>(i64);
     auto lower = make_unique<IntConst>(i64, attrs.vscaleMin);
     auto upper = make_unique<IntConst>(
@@ -1911,7 +1910,9 @@ void Transform::preprocess() {
     tgt.addConstant(std::move(lower));
     tgt.addConstant(std::move(upper));
   }
+}
 
+void Transform::preprocess() {
   if (config::tgt_is_asm) {
     tgt.getFnAttrs().set(FnAttrs::Asm);
 
