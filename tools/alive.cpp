@@ -37,7 +37,7 @@ static void show_help() {
           " -disable-poison-input\tAssume input variables can never be poison\n"
           " -disable-undef-input\tAssume input variables can never be undef\n"
           " -single-vscale:x\tCheck scalable vectors at this one concrete vscale,\n"
-          "\t\t\ta power of two (default: 2)\n"
+          "\t\t\ta power of two no greater than 32768 (default: 2)\n"
           " -h / --help / -v / --version\tShow this help\n";
 }
 
@@ -79,13 +79,14 @@ int main(int argc, char **argv) {
     else if (arg == "-disable-poison-input")
       config::disable_poison_input = true;
     else if (arg.compare(0, 15, "-single-vscale:") == 0 && arg.size() > 15) {
-      config::vscale_value = strtoul(arg.substr(15).data(), nullptr, 10);
-      if (config::vscale_value == 0 ||
-          (config::vscale_value & (config::vscale_value - 1)) != 0) {
-        cerr << "single-vscale must be a positive power of two!\n\n";
+      auto vscale = strtoul(arg.substr(15).data(), nullptr, 10);
+      if (vscale == 0 || vscale > 32768 || (vscale & (vscale - 1)) != 0) {
+        cerr << "single-vscale must be a positive power of two "
+                "no greater than 32768!\n\n";
         show_help();
         return -1;
       }
+      config::vscale_value = vscale;
     }
     else if (arg == "-h" || arg == "--help" || arg == "-v" ||
              arg == "--version") {
