@@ -21,6 +21,7 @@ using namespace std;
 
 static constexpr unsigned var_type_bits = 3;
 static constexpr unsigned var_bw_bits = 11;
+static constexpr unsigned var_size_bits = 64;
 static constexpr unsigned var_elements_bits = 16;
 static_assert(IR::max_vector_elements == (1u << var_elements_bits) - 1);
 
@@ -50,7 +51,7 @@ expr Type::typeVar() const {
 }
 
 expr Type::sizeVar() const {
-  return var("bw", var_bw_bits);
+  return var("bw", var_bw_bits).zext(var_size_bits - var_bw_bits);
 }
 
 expr Type::scalarSize() const {
@@ -360,7 +361,7 @@ expr IntType::getTypeConstraints() const {
 }
 
 expr IntType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 expr IntType::operator==(const IntType &rhs) const {
@@ -572,7 +573,7 @@ bool FloatType::isNaNInt(const expr &e) const {
 }
 
 expr FloatType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 StateValue FloatType::getDummyValue(bool non_poison) const {
@@ -708,7 +709,7 @@ expr PtrType::getTypeConstraints() const {
 }
 
 expr PtrType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 expr PtrType::operator==(const PtrType &rhs) const {
@@ -946,7 +947,7 @@ expr AggregateType::getTypeConstraints() const {
 
 expr AggregateType::sizeVar() const {
   expr elems = numElements();
-  expr sz = expr::mkUInt(0, var_bw_bits);
+  expr sz = expr::mkUInt(0, var_size_bits);
 
   for (unsigned i = 0; i < elements; ++i) {
     sz = expr::mkIf(elems.ugt(i), sz + children[i]->sizeVar(), sz);
