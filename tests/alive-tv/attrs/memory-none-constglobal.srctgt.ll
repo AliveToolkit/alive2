@@ -1,17 +1,20 @@
-@g = external constant i32
+; Reading constant globals is allowed under memory(none). With two constant
+; globals and no other blocks, the bid is 1 bit wide and the empty
+; writable-global range used to wrap around and cover every global.
+
+@a = external constant i32
+@b = external constant i32
 
 define i32 @src() {
-  %v = load i32, ptr @g
-  %i = ptrtoint ptr null to i64
-  %t = trunc i64 %i to i32
-  %r = or i32 %v, %t
+  %x = load i32, ptr @a
+  %y = load i32, ptr @b
+  %r = add i32 %x, %y
   ret i32 %r
 }
 
 define i32 @tgt() memory(none) {
-  %v = load i32, ptr @g
-  %i = ptrtoint ptr null to i64
-  %t = trunc i64 %i to i32
-  %r = or i32 %v, %t
+  %x = load i32, ptr @a
+  %y = load i32, ptr @b
+  %r = add i32 %x, %y
   ret i32 %r
 }
