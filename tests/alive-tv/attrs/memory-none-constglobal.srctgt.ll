@@ -1,5 +1,3 @@
-; Reading constant globals is allowed under memory(none)
-
 @a = external constant i32
 @b = external constant i32
 

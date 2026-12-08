@@ -1,7 +1,3 @@
-; Reading constant globals is allowed under memory(none), so @src is not UB
-; and the wrong result in @tgt must be caught. With two constant globals the
-; bid is 1 bit wide; the empty writable-global range used to wrap around,
-; making @src UB and hiding the miscompile.
 ; ERROR: Value mismatch
 
 @a = external constant i32

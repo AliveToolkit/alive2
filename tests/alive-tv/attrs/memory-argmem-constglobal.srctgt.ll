@@ -1,5 +1,3 @@
-; Reading a constant global is allowed under memory(argmem: read)
-
 @g = external constant i32
 
 define i32 @src() {
