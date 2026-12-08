@@ -1,6 +1,4 @@
-; Reading constant globals is allowed under memory(none). With two constant
-; globals and no other blocks, the bid is 1 bit wide and the empty
-; writable-global range used to wrap around and cover every global.
+; Reading constant globals is allowed under memory(none)
 
 @a = external constant i32
 @b = external constant i32

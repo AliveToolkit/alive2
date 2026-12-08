@@ -1,6 +1,4 @@
-; Reading a constant global is allowed under memory(argmem: read). The
-; ptrtoint of null adds a null block, so null + @g give a 1-bit bid and the
-; empty writable-global range used to wrap around and cover @g.
+; Reading a constant global is allowed under memory(argmem: read)
 
 @g = external constant i32
 

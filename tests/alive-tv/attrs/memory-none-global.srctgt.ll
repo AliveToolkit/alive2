@@ -1,5 +1,3 @@
-; Counterpart to memory-none-constglobal, with the same 1-bit bid layout:
-; reading a mutable global must still be flagged under memory(none).
 ; ERROR: Source is more defined than target
 
 @c = external constant i32
