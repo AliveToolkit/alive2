@@ -4341,7 +4341,7 @@ uint64_t PtrMask::getMaxGEPOffset() const {
 
 optional<uint64_t> PtrMask::getExactAlign() const {
   if (auto n = getInt(*mask)) {
-    uint64_t align = -*n;
+    uint64_t align = -(uint64_t)*n;
     if (is_power2(align))
       return align;
   }
