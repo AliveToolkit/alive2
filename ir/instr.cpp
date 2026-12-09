@@ -4680,7 +4680,8 @@ StateValue Memcpy::toSMT(State &s) const {
   } else {
     auto &sv_dst = s[*dst];
     auto &sv_dst2 = s[*dst];
-    s.addGuardableUB((vbytes != 0).implies(sv_dst.implies(sv_dst2)));
+    s.addGuardableUB((vbytes != 0).implies(sv_dst.non_poison &&
+                                           sv_dst.value == sv_dst2.value));
     vdst = sv_dst.value;
   }
 
@@ -4689,7 +4690,8 @@ StateValue Memcpy::toSMT(State &s) const {
   } else {
     auto &sv_src = s[*src];
     auto &sv_src2 = s[*src];
-    s.addGuardableUB((vbytes != 0).implies(sv_src.implies(sv_src2)));
+    s.addGuardableUB((vbytes != 0).implies(sv_src.non_poison &&
+                                           sv_src.value == sv_src2.value));
     vsrc = sv_src.value;
   }
 
