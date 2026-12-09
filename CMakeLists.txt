@@ -1,4 +1,10 @@
 cmake_minimum_required(VERSION 3.10)
+
+# de-duplicate libraries on link lines when the linker doesn't need repeats
+if (POLICY CMP0156)
+  cmake_policy(SET CMP0156 NEW)
+endif()
+
 include(ProcessorCount)
 
 project(Alive2)
