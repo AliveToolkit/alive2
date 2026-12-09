@@ -1488,6 +1488,16 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
     vals.emplace_back(vecty->extract(vec, i));
 
   StateValue res = vals[0];
+  if (elems == 1) {
+    // No binary step will check nnan/ninf. Preserve the lane's bits, including
+    // the sign of zero even with nsz, while applying these poison flags.
+    FastMathFlags poison_flags{fmath.flags &
+                              (FastMathFlags::NNaN | FastMathFlags::NInf)};
+    auto identity = [](const expr &x, const expr &rm) { return x; };
+    return fm_poison(s, res.value, res.non_poison, identity, getType(),
+                     poison_flags, {}, true);
+  }
+
   for (unsigned i = 1; i < elems; ++i)
     res = fp_minmax(s, bop, res, vals[i], getType(), fmath, rm);
 
