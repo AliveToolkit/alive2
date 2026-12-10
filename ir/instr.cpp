@@ -1494,8 +1494,8 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
 
   StateValue res = vals[0];
   if (elems == 1) {
-    // No binary step will check nnan/ninf. Preserve the lane's bits, including
-    // the sign of zero even with nsz, while applying these poison flags.
+    // with 1 lane the result is just the value from the lane, and
+    // only nnan and ninf make sense
     FastMathFlags poison_flags{fmath.flags &
                               (FastMathFlags::NNaN | FastMathFlags::NInf)};
     auto identity = [](const expr &x, const expr &rm) { return x; };
