@@ -358,6 +358,8 @@ static bool implict_attrs_(llvm::LibFunc libfn, FnAttrs &attrs,
   case llvm::LibFunc_frexp:
   case llvm::LibFunc_frexpf:
   case llvm::LibFunc_frexpl:
+    attrs.set(FnAttrs::WillReturn);
+    [[fallthrough]];
   case llvm::LibFunc_putc:
   case llvm::LibFunc_putc_unlocked:
   case llvm::LibFunc_ungetc:
