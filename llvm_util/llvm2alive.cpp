@@ -941,7 +941,9 @@ public:
     case llvm::Intrinsic::vector_reduce_fmin:
     case llvm::Intrinsic::vector_reduce_fmax:
     case llvm::Intrinsic::vector_reduce_fminimum:
-    case llvm::Intrinsic::vector_reduce_fmaximum: {
+    case llvm::Intrinsic::vector_reduce_fmaximum:
+    case llvm::Intrinsic::vector_reduce_fminimumnum:
+    case llvm::Intrinsic::vector_reduce_fmaximumnum: {
       PARSE_UNOP();
       addNoundefAssumes(i, {val});
       FpUnaryReductionOp::Op op;
@@ -950,6 +952,12 @@ public:
       case llvm::Intrinsic::vector_reduce_fmax:     op = FpUnaryReductionOp::FMax; break;
       case llvm::Intrinsic::vector_reduce_fminimum: op = FpUnaryReductionOp::FMinimum; break;
       case llvm::Intrinsic::vector_reduce_fmaximum: op = FpUnaryReductionOp::FMaximum; break;
+      case llvm::Intrinsic::vector_reduce_fminimumnum:
+        op = FpUnaryReductionOp::FMinimumnum;
+        break;
+      case llvm::Intrinsic::vector_reduce_fmaximumnum:
+        op = FpUnaryReductionOp::FMaximumnum;
+        break;
       default: UNREACHABLE();
       }
       ret = make_unique<FpUnaryReductionOp>(*ty, value_name(i), *val, op,
