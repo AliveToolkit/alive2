@@ -3738,8 +3738,8 @@ StateValue Assume::toSMT(State &s) const {
     const auto &vptr  = s.getAndAddPoisonUB(*args[0]).value;
     const auto &bytes = s.getAndAddPoisonUB(*args[1]).value;
     Pointer ptr(s.getMemory(), vptr);
-    expr nonnull = kind == DereferenceableOrNull ? !ptr.isNull() : false;
-    s.addUB(nonnull || merge(ptr.isDereferenceable(bytes, 1, false)));
+    expr isNull = kind == DereferenceableOrNull ? ptr.isNull() : false;
+    s.addUB(isNull || merge(ptr.isDereferenceable(bytes, 1, false)));
     break;
   }
   case NonNull: {
