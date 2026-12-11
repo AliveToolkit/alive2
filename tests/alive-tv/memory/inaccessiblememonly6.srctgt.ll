@@ -1,6 +1,3 @@
-; Initial memory must not contain pointers to any of the fncall blocks, not
-; just the last one (here there is one for @w and one for @ia).
-
 declare void @w()
 declare void @ia() memory(inaccessiblemem: readwrite)
 
