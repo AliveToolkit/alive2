@@ -928,6 +928,7 @@ public:
   void addIdx(uint64_t obj_size, Value &idx, bool scalable = false);
   Value& getPtr() const { return *ptr; }
   auto& getIdxs() const { return idxs; }
+  bool hasScalableIdx() const;
   bool isInBounds() const { return inbounds; }
   bool hasNoUnsignedSignedWrap() const { return nusw; }
   bool hasNoUnsignedWrap() const { return nuw; }

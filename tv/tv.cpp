@@ -37,6 +37,7 @@ using namespace std;
 
 #define LLVM_ARGS_PREFIX "tv-"
 #define ARGS_SRC_TGT
+#define ARGS_MULTI_VSCALE
 #define ARGS_REFINEMENT
 #include "llvm_util/cmd_args_list.h"
 
@@ -264,8 +265,14 @@ struct TVLegacyPass final : public llvm::ModulePass {
 
     // Since we have an open connection to the Redis server, we have
     // to do this before forking. Anyway, this is fast.
+    // The IR doesn't encode which vscales are checked. Only include
+    // vscale_value in fixed mode; otherwise it changes during verification.
     if (opt_assume_cache_hit ||
-        (cache && cache->lookup(src_tostr + "===\n" + tgt_tostr))) {
+        (cache && cache->lookup(
+          "max-vscale=" + to_string(config::max_vscale) +
+          "\nsingle-vscale=" +
+          to_string(config::fixed_vscale ? config::vscale_value : 0) +
+          '\n' + src_tostr + "===\n" + tgt_tostr))) {
       if (!config::quiet)
         *out << "Skipping repeated query\n\n";
       return;
@@ -320,25 +327,28 @@ struct TVLegacyPass final : public llvm::ModulePass {
       t.print(*out);
 
     {
-      auto types = verifier.getTypings();
-      if (!types) {
-        if (config::quiet)
+      stringstream progress;
+      auto result = verifier.verifyAll(config::quiet ? &progress : out);
+      if (result.status != TransformVerify::VerifyResult::COMPLETE) {
+        if (config::quiet) {
           t.print(*out);
-        *out << "Transformation doesn't verify!\n"
-                "ERROR: program doesn't type check!\n\n";
+          *out << progress.str();
+        }
+        if (result.status == TransformVerify::VerifyResult::TYPE_ERROR)
+          *out << "Transformation doesn't verify!\n";
+        *out << "ERROR: " << result.error << "\n\n";
         goto done;
       }
-      assert(types.hasSingleTyping());
-    }
 
-    {
-      Errors errs = verifier.verify();
+      auto &errs = result.errs;
       if (errs.hasWarnings())
         errs.printWarnings(*out);
 
       if (errs) {
-        if (config::quiet)
+        if (config::quiet) {
           t.print(*out);
+          *out << progress.str();
+        }
 
         *out << "Transformation doesn't verify!" <<
                 (errs.isUnsound() ? " (unsound)\n" : " (not unsound)\n")

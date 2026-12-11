@@ -39,6 +39,7 @@ using namespace llvm_util;
 
 #define LLVM_ARGS_PREFIX ""
 #define ARGS_SRC_TGT
+#define ARGS_MULTI_VSCALE
 #define ARGS_REFINEMENT
 #include "llvm_util/cmd_args_list.h"
 

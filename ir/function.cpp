@@ -2,6 +2,7 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "ir/function.h"
+#include "ir/constant.h"
 #include "ir/instr.h"
 #include "util/errors.h"
 #include "util/hash.h"
@@ -309,6 +310,40 @@ void Function::replaceInput(std::unique_ptr<Value> &&c, unsigned idx) {
 bool Function::hasReturn() const {
   for (auto &i : instrs()) {
     if (dynamic_cast<const Return *>(&i))
+      return true;
+  }
+  return false;
+}
+
+static bool has_scalable(const Type &ty) {
+  if (dynamic_cast<const SymbolicType*>(&ty))
+    return false;
+  if (auto *vty = dynamic_cast<const VectorType*>(&ty))
+    return vty->isScalable();
+  if (auto *agg = ty.getAsAggregateType()) {
+    for (unsigned i = 0, e = agg->numElementsConst(); i != e; ++i) {
+      if (has_scalable(agg->getChild(i)))
+        return true;
+      if (ty.isArrayType())
+        break;
+    }
+  }
+  return false;
+}
+
+bool Function::usesVScale() const {
+  if (has_scalable(getType()))
+    return true;
+  for (auto &l : { getConstants(), getInputs(), getUndefs() }) {
+    for (auto &v : l) {
+      if (dynamic_cast<const VScaleConst*>(&v) || has_scalable(v.getType()))
+        return true;
+    }
+  }
+  for (auto &i : instrs()) {
+    if (has_scalable(i.getType()))
+      return true;
+    if (auto *gep = dynamic_cast<const GEP*>(&i); gep && gep->hasScalableIdx())
       return true;
   }
   return false;

@@ -11,6 +11,7 @@
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 class Cache;
 
@@ -44,6 +45,9 @@ public:
   bool operator!() const { return !(bool)*this; }
   operator bool() const;
   void operator++(void);
+  // Return the current typing and advance. Requires a valid current typing;
+  // returns a Result without a model if the typing needs no fixup.
+  smt::Result takeAndAdvance();
   bool hasSingleTyping() const { return has_only_one_solution; }
   bool hasError() const {
     return !has_only_one_solution && !r.isSat() && !r.isUnsat();
@@ -57,11 +61,31 @@ class TransformVerify {
   Transform &t;
   std::unordered_map<std::string, const IR::Instr*> tgt_instrs;
   bool check_each_var;
+  bool uses_vscale;
+
+  smt::expr typeConstraints() const;
+  std::vector<smt::Result> allTypings(TypingAssignments &ty) const;
+  bool allVScalesExcluded() const;
+  std::vector<unsigned> vscaleCandidates() const;
+  void printVScalesNotChecked(
+    std::ostream &os,
+    const std::vector<smt::Result> &typings) const;
+  void printVScaleChecked(std::ostream &os, bool failed) const;
+  void fixupTypes(const smt::Result &typing);
 
 public:
+  struct VerifyResult {
+    // COMPLETE includes both successful and failed verification; see errs.
+    enum Status { COMPLETE, TYPE_ERROR, VSCALE_ERROR };
+    Status status = COMPLETE;
+    std::string error;
+    util::Errors errs;
+  };
+
   TransformVerify(Transform &t, bool check_each_var);
   std::pair<std::unique_ptr<IR::State>,std::unique_ptr<IR::State>> exec() const;
   util::Errors verify() const;
+  VerifyResult verifyAll(std::ostream *progress = nullptr);
   TypingAssignments getTypings() const;
   void fixupTypes(const TypingAssignments &ty);
 };

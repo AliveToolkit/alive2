@@ -46,8 +46,16 @@ extern unsigned max_offset_bits;
 // size and size of pointers (not to be confused with program pointer size).
 extern unsigned max_sizet_bits;
 
-// Concrete vscale used to give scalable vector types a fixed number of
-// elements.
+// If true, vscale is fixed to vscale_value and scalable vectors have a fixed
+// number of elements. Otherwise, vscale is a type variable, and several
+// vscales are checked.
+extern bool fixed_vscale;
+
+// If nonzero, check every power-of-two vscale from the minimum of the
+// source's vscale_range up to this.
+extern unsigned max_vscale;
+
+// The fixed vscale, or the vscale of the typing currently being verified.
 extern unsigned vscale_value;
 
 std::ostream &dbg();

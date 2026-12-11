@@ -1388,7 +1388,8 @@ static void calculateAndInitConstants(Transform &t) {
 namespace tools {
 
 TransformVerify::TransformVerify(Transform &t, bool check_each_var)
-  : t(t), check_each_var(check_each_var) {
+  : t(t), check_each_var(check_each_var),
+    uses_vscale(t.src.usesVScale() || t.tgt.usesVScale()) {
   if (check_each_var) {
     for (auto &i : t.tgt.instrs()) {
       tgt_instrs.emplace(i.getName(), &i);
@@ -1516,6 +1517,43 @@ Errors TransformVerify::verify() const {
   return errs;
 }
 
+TransformVerify::VerifyResult TransformVerify::verifyAll(ostream *progress) {
+  string no_vscales = config::fixed_vscale
+    ? "Source's vscale_range excludes --single-vscale=" +
+        to_string(config::vscale_value)
+    : "No vscale in the source's vscale_range could be checked";
+  if (uses_vscale && vscaleCandidates().empty())
+    return { VerifyResult::VSCALE_ERROR, std::move(no_vscales), {} };
+
+  auto types = getTypings();
+  if (!types) {
+    if (!allVScalesExcluded())
+      return { VerifyResult::TYPE_ERROR, "program doesn't type check!", {} };
+    if (progress)
+      printVScalesNotChecked(*progress, {});
+    return { VerifyResult::VSCALE_ERROR, std::move(no_vscales), {} };
+  }
+
+  auto typings = allTypings(types);
+  if (types.hasError())
+    return { VerifyResult::TYPE_ERROR, "program doesn't type check!", {} };
+
+  VerifyResult result;
+  if (progress)
+    printVScalesNotChecked(*progress, typings);
+  for (auto &typing : typings) {
+    fixupTypes(typing);
+    auto errs = verify();
+    if (progress)
+      printVScaleChecked(*progress, (bool)errs);
+    errs.addWarnings(result.errs);
+    result.errs = std::move(errs);
+    if (result.errs)
+      break;
+  }
+  return result;
+}
+
 
 TypingAssignments::TypingAssignments(const expr &e) : s(true), sneg(true) {
   if (e.isTrue()) {
@@ -1533,16 +1571,26 @@ TypingAssignments::operator bool() const {
 }
 
 void TypingAssignments::operator++(void) {
-  if (has_only_one_solution) {
-    is_unsat = true;
-  } else {
-    EnableSMTQueriesTMP tmp;
-    s.block(r.getModel(), &sneg);
-    r = s.check("typing");
-  }
+  takeAndAdvance();
 }
 
-TypingAssignments TransformVerify::getTypings() const {
+Result TypingAssignments::takeAndAdvance() {
+  assert(*this);
+  if (has_only_one_solution) {
+    is_unsat = true;
+    return {};
+  }
+
+  EnableSMTQueriesTMP tmp;
+  s.block(r.getModel(), &sneg);
+  auto current = std::move(r);
+  r = s.check("typing");
+  return current;
+}
+
+expr TransformVerify::typeConstraints() const {
+  // types may still be concrete from a previous verification
+  symbolic_vscale = true;
   auto c = t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
 
   if (t.precondition)
@@ -1557,16 +1605,112 @@ TypingAssignments TransformVerify::getTypings() const {
         c &= i.getType() == tgt_instrs.at(i.getName())->getType();
     }
   }
+  return c;
+}
+
+TypingAssignments TransformVerify::getTypings() const {
+  auto c = typeConstraints();
+
+  if (uses_vscale && !config::fixed_vscale) {
+    expr vscales(false);
+    for (unsigned vs : vscaleCandidates()) {
+      vscales |= vscale_var() == expr::mkUInt(vs, vscale_var());
+    }
+    c &= vscales;
+  }
   return { std::move(c) };
+}
+
+vector<Result> TransformVerify::allTypings(TypingAssignments &ty) const {
+  vector<Result> typings;
+  while (ty)
+    typings.emplace_back(ty.takeAndAdvance());
+
+  // verify the vscales in increasing order, so the output is deterministic
+  if (uses_vscale && !config::fixed_vscale) {
+    auto var = vscale_var();
+    sort(typings.begin(), typings.end(),
+         [&](const Result &a, const Result &b) {
+      return a.getModel().getUInt(var) < b.getModel().getUInt(var);
+    });
+  }
+  return typings;
+}
+
+bool TransformVerify::allVScalesExcluded() const {
+  if (!uses_vscale || config::fixed_vscale)
+    return false;
+  TypingAssignments ty(typeConstraints());
+  return (bool)ty;
+}
+
+vector<unsigned> TransformVerify::vscaleCandidates() const {
+  vector<unsigned> r;
+  if (!uses_vscale)
+    return r;
+
+  auto &attrs = t.src.getFnAttrs();
+  if (config::fixed_vscale) {
+    if (attrs.vscaleInRange(config::vscale_value))
+      r.push_back(config::vscale_value);
+    return r;
+  }
+
+  // Our default policy is to try 3 different vscale values, starting
+  // at the smallest one supported by src.
+  unsigned n = config::max_vscale ? UINT_MAX : 3;
+  uint64_t limit = max_vector_elements;
+  if (attrs.vscaleMax)
+    limit = min<uint64_t>(limit, attrs.vscaleMax);
+  if (config::max_vscale)
+    limit = min<uint64_t>(limit, config::max_vscale);
+  for (uint64_t vs = bit_ceil(max(1u, attrs.vscaleMin)); n && vs <= limit;
+       --n, vs *= 2)
+    r.push_back(vs);
+  return r;
+}
+
+void TransformVerify::printVScalesNotChecked(
+    ostream &os, const vector<Result> &typings) const {
+  if (!uses_vscale || config::fixed_vscale)
+    return;
+
+  auto var = vscale_var();
+  for (auto vs : vscaleCandidates()) {
+    bool found = any_of(typings.begin(), typings.end(),
+                        [&](const Result &r) {
+      return r.isSat() && r.getModel().getUInt(var) == vs;
+    });
+    if (!found)
+      os << "Could not check vscale = " << vs << '\n';
+  }
+}
+
+void TransformVerify::printVScaleChecked(ostream &os, bool failed) const {
+  if (uses_vscale)
+    os << "Checked vscale = " << config::vscale_value
+       << (failed ? " (failed)\n" : "\n");
 }
 
 void TransformVerify::fixupTypes(const TypingAssignments &ty) {
   if (ty.has_only_one_solution)
     return;
+  fixupTypes(ty.r);
+}
+
+void TransformVerify::fixupTypes(const Result &typing) {
+  if (!typing.isSat())
+    return;
+  auto &m = typing.getModel();
+  if (uses_vscale && !config::fixed_vscale) {
+    config::vscale_value = m.getUInt(vscale_var());
+    // make scalable types concrete for execution
+    symbolic_vscale = false;
+  }
   if (t.precondition)
-    t.precondition->fixupTypes(ty.r.getModel());
-  t.src.fixupTypes(ty.r.getModel());
-  t.tgt.fixupTypes(ty.r.getModel());
+    t.precondition->fixupTypes(m);
+  t.src.fixupTypes(m);
+  t.tgt.fixupTypes(m);
 }
 
 static map<string_view, Instr*> can_remove_init(Function &fn) {

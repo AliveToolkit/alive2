@@ -76,16 +76,14 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
   if (print_transform)
     r.t.print(out, {});
 
-  {
-    auto types = verifier.getTypings();
-    if (!types) {
-      r.status = Results::TYPE_CHECKER_FAILED;
-      return r;
-    }
-    assert(types.hasSingleTyping());
+  auto result = verifier.verifyAll(&out);
+  if (result.status == TransformVerify::VerifyResult::TYPE_ERROR) {
+    r.status = Results::TYPE_CHECKER_FAILED;
+    return r;
   }
-
-  r.errs = verifier.verify();
+  if (result.status != TransformVerify::VerifyResult::COMPLETE)
+    return Results::Error(result.error + "\n");
+  r.errs = std::move(result.errs);
   if (r.errs) {
     r.status = r.errs.isUnsound() ? Results::UNSOUND : Results::FAILED_TO_PROVE;
   } else {
@@ -151,8 +149,13 @@ bool Verifier::compareFunctions(llvm::Function &F1, llvm::Function &F2) {
     switch (r.status) {
     case Results::ERROR:
     case Results::TYPE_CHECKER_FAILED:
-      UNREACHABLE();
-      break;
+      out << "Failed to verify the reverse transformation\n"
+             "ERROR: "
+          << (r.status == Results::ERROR ? r.error
+                                        : "program doesn't type check!\n")
+          << '\n';
+      ++num_errors;
+      return true;
 
     case Results::SYNTACTIC_EQ:
     case Results::CORRECT:

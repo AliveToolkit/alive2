@@ -4136,6 +4136,12 @@ void GEP::addIdx(uint64_t obj_size, Value &idx, bool scalable) {
   idxs.push_back({obj_size, &idx, scalable});
 }
 
+bool GEP::hasScalableIdx() const {
+  return any_of(idxs.begin(), idxs.end(), [](auto &idx) {
+    return idx.scalable;
+  });
+}
+
 uint64_t GEP::Index::getStride() const {
   return size * (scalable ? config::vscale_value : 1);
 }
