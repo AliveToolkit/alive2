@@ -1840,6 +1840,19 @@ expr Memory::CallState::getSize(unsigned bid) const {
                                       : expr::mkUInt(0, bits_size_t);
 }
 
+expr Memory::CallState::writesArg(unsigned idx) const {
+  return writes_args.extract(idx, idx) == 1;
+}
+
+expr Memory::CallState::readsArg(unsigned idx) const {
+  return reads_args.extract(idx, idx) == 1;
+}
+
+expr Memory::CallState::accessesArgs() const {
+  assert(writes_args.isValid() == reads_args.isValid());
+  return writes_args.isValid() ? (writes_args | reads_args) : expr(false);
+}
+
 Memory::CallState Memory::CallState::mkIf(const expr &cond,
                                           const CallState &then,
                                           const CallState &els) {
@@ -1871,7 +1884,10 @@ Memory::CallState Memory::CallState::mkIf(const expr &cond,
 
   ret.writes_block = expr::mkIf(cond, then.writes_block, els.writes_block);
   ret.frees_block = expr::mkIf(cond, then.frees_block, els.frees_block);
+  assert(then.writes_args.isValid() == els.writes_args.isValid());
+  assert(then.reads_args.isValid() == els.reads_args.isValid());
   ret.writes_args = expr::mkIf(cond, then.writes_args, els.writes_args);
+  ret.reads_args = expr::mkIf(cond, then.reads_args, els.reads_args);
   ret.non_local_liveness = expr::mkIf(cond, then.non_local_liveness,
                                       els.non_local_liveness);
   return ret;
@@ -1894,8 +1910,12 @@ expr Memory::CallState::operator==(const CallState &rhs) const {
 
   ret &= writes_block == rhs.writes_block;
   ret &= frees_block == rhs.frees_block;
+  assert(writes_args.isValid() == rhs.writes_args.isValid());
+  assert(reads_args.isValid() == rhs.reads_args.isValid());
   if (writes_args.isValid())
     ret &= writes_args == rhs.writes_args;
+  if (reads_args.isValid())
+    ret &= reads_args == rhs.reads_args;
   return ret;
 }
 
@@ -1917,8 +1937,15 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
     st.writes_block = expr::mkUInt(0, num_blocks);
   }
 
+  if (num_ptr_args)
+    st.reads_args
+      = access.canRead(MemoryAccess::Args).isFalse()
+          ? expr::mkUInt(0, num_ptr_args)
+          : expr::mkFreshVar("reads_args", expr::mkUInt(0, num_ptr_args));
+
   if (access.canWriteSomething().isFalse()) {
-    st.writes_args = expr::mkUInt(0, num_ptr_args);
+    if (num_ptr_args)
+      st.writes_args = expr::mkUInt(0, num_ptr_args);
     return st;
   }
 
@@ -1963,8 +1990,11 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
       st.writes_block = std::move(var);
   }
 
-  st.writes_args
-    = expr::mkFreshVar("writes_args", expr::mkUInt(0, num_ptr_args));
+  if (num_ptr_args)
+    st.writes_args
+      = access.canWrite(MemoryAccess::Args).isFalse()
+          ? expr::mkUInt(0, num_ptr_args)
+          : expr::mkFreshVar("writes_args", expr::mkUInt(0, num_ptr_args));
 
   if (num_nonlocals_src && !nofree) {
     auto may_free = access.canAccess(MemoryAccess::Other) ||
@@ -2019,22 +2049,6 @@ void Memory::setState(const Memory::CallState &st,
     unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
     const auto written_blocks = st.non_local_block_val.size();
 
-    // These constraints can't depend on the number of bids allocated so far, as
-    // that number may differ between src & tgt.
-    if (written_blocks > 1) {
-      unsigned arg_idx = 0;
-      for (auto &ptr_in : ptr_inputs) {
-        expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
-        expr cond = !ptr_in.nowrite &&
-                    ptr_in.byval == 0 &&
-                    access.canWrite(MemoryAccess::Args) &&
-                    writes;
-        state->addUB(cond.implies(ptr_in.val.non_poison));
-        state->addUB(ptr_in.nowrite.implies(!writes));
-        ++arg_idx;
-      }
-    }
-
     for (unsigned bid = 0; bid < limit && idx < written_blocks; ++bid) {
       if (always_nowrite(bid, true, true))
         continue;
@@ -2044,7 +2058,7 @@ void Memory::setState(const Memory::CallState &st,
       if (!is_fncall_mem(bid)) {
         unsigned arg_idx = 0;
         for (auto &ptr_in : ptr_inputs) {
-          expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
+          expr writes = st.writesArg(arg_idx);
           expr cond = !ptr_in.nowrite &&
                       ptr_in.byval == 0 &&
                       access.canWrite(MemoryAccess::Args) &&

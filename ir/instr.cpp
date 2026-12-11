@@ -2902,8 +2902,6 @@ StateValue FnCall::toSMT(State &s) const {
       !attrs.has(FnAttrs::WillReturn))
     s.addGuardableUB(expr(false));
 
-  tci.check(s, *this, ptr_inputs);
-
   auto get_alloc_ptr = [&]() -> Value& {
     for (auto &[arg, flags] : args) {
       if (flags.has(ParamAttrs::AllocPtr))
@@ -2915,6 +2913,10 @@ StateValue FnCall::toSMT(State &s) const {
   if (attrs.has(AllocKind::Alloc) ||
       attrs.has(AllocKind::Realloc) ||
       attrs.has(FnAttrs::AllocSize)) {
+    tci.check(s, *this, ptr_inputs,
+              attrs.has(AllocKind::Realloc) ||
+              attrs.mem.canRead(MemoryAccess::Args) ||
+              attrs.mem.canWrite(MemoryAccess::Args));
     auto [size, np_size] = attrs.computeAllocSize(s, args);
     expr nonnull = attrs.isNonNull() ? expr(true)
                                      : expr::mkBoolVar("malloc_never_fails");
@@ -2972,6 +2974,7 @@ StateValue FnCall::toSMT(State &s) const {
                         getAlignArg());
   }
   else if (attrs.has(AllocKind::Free)) {
+    tci.check(s, *this, ptr_inputs);
     auto &allocptr = s.getAndAddPoisonUB(get_alloc_ptr()).value;
 
     if (!hasAttribute(FnAttrs::NoFree)) {
@@ -2988,7 +2991,8 @@ StateValue FnCall::toSMT(State &s) const {
 
   auto ret = s.addFnCall(getMangledName(ptr != nullptr), std::move(inputs),
                          std::move(ptr_inputs), getType(), std::move(ret_val),
-                         ret_arg_ty, std::move(ret_vals), attrs, indirect_hash);
+                         ret_arg_ty, std::move(ret_vals), attrs, indirect_hash,
+                         *this, tci);
 
   return isVoid() ? StateValue()
                   : pack_return(s, getType(), std::move(ret), attrs, args);
@@ -4648,7 +4652,7 @@ StateValue Memset::toSMT(State &s) const {
   auto &vbytes = s.getAndAddPoisonUB(*bytes, true).value;
   auto vptr = get_mem_access_ptr(s, *ptr, vbytes, align);
   check_can_store(s, vptr, &vbytes);
-  tci.check(s, *this, { vptr }, &vbytes);
+  tci.check(s, *this, { vptr }, vbytes != 0);
 
   s.getMemory().memset(vptr, s[*val].zextOrTrunc(8), vbytes, align,
                        s.getUndefVars());
@@ -4719,7 +4723,7 @@ StateValue MemsetPattern::toSMT(State &s) const {
   }
   check_can_store(s, vptr, &vbytes);
   check_can_load(s, vpattern, &vbytes);
-  tci.check(s, *this, { vptr, vpattern }, &vbytes);
+  tci.check(s, *this, { vptr, vpattern }, vbytes != 0);
 
   s.getMemory().memset_pattern(vptr, vpattern, vbytes, pattern_length);
   return {};
@@ -4782,7 +4786,7 @@ StateValue Memcpy::toSMT(State &s) const {
 
   check_can_load(s, vsrc, &vbytes);
   check_can_store(s, vdst, &vbytes);
-  tci.check(s, *this, { vsrc, vdst }, &vbytes);
+  tci.check(s, *this, { vsrc, vdst }, vbytes != 0);
 
   s.getMemory().memcpy(vdst, vsrc, vbytes, align_dst, align_src, move);
   return {};
@@ -4840,7 +4844,7 @@ StateValue Memcmp::toSMT(State &s) const {
   check_can_load(s, vptr1, &vnum);
   check_can_load(s, vptr2, &vnum);
   // use vptr1/2 here as we already added guardable UB for np1/2
-  tci.check(s, *this, { vptr1, vptr2 }, &vnum);
+  tci.check(s, *this, { vptr1, vptr2 }, vnum != 0);
 
   Pointer p1(s.getMemory(), vptr1), p2(s.getMemory(), vptr2);
   // memcmp can be optimized to load & icmps, and it requires this

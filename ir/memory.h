@@ -289,12 +289,16 @@ public:
     smt::expr non_local_liveness;
     smt::expr writes_block;
     smt::expr writes_args;
+    smt::expr reads_args;
     smt::expr frees_block;
 
     smt::expr getSize(unsigned bid) const;
 
   public:
     smt::expr writes(unsigned idx) const;
+    smt::expr writesArg(unsigned idx) const;
+    smt::expr readsArg(unsigned idx) const;
+    smt::expr accessesArgs() const;
     static CallState mkIf(const smt::expr &cond, const CallState &then,
                           const CallState &els);
     smt::expr operator==(const CallState &rhs) const;
