@@ -314,7 +314,8 @@ public:
               const Type &out_type,
               StateValue &&ret_arg, const Type *ret_arg_ty,
               std::vector<StateValue> &&ret_args, const FnAttrs &attrs,
-              unsigned indirect_call_hash);
+              unsigned indirect_call_hash,
+              const Instr &instr, const TailCallInfo &tci);
 
   auto& getVarArgsData() { return var_args_data.data; }
 
