@@ -854,7 +854,8 @@ expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
   auto [p1l, d1] = toLogicalLocal();
   auto [p2l, d2] = other.toLogicalLocal();
 
-  // A byval argument is a copy of the pointee's first byval_bytes bytes.
+  // A byval argument is a copy of the pointee's first byval_bytes
+  // bytes; the value of the pointer itself is irrelevant.  
   if (!byval_bytes.isZero()) {
     uint64_t n;
     // TODO: handle symbolic sizes and physical pointers
