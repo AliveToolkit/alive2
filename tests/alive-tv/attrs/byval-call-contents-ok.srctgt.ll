@@ -1,6 +1,3 @@
-; Only the copied contents of a byval argument matter, not which block
-; they come from. Uninitialized bytes may become initialized.
-
 declare i32 @g(ptr byval(i64))
 
 define i32 @src() {

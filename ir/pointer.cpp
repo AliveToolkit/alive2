@@ -855,16 +855,13 @@ expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
   auto [p2l, d2] = other.toLogicalLocal();
 
   // A byval argument is a copy of the pointee's first byval_bytes bytes.
-  // The pointer itself doesn't matter, only the copied contents do.
   if (!byval_bytes.isZero()) {
     uint64_t n;
-    // TODO: handle symbolic sizes (indirect calls) and physical pointers
+    // TODO: handle symbolic sizes and physical pointers
     if (!byval_bytes.isUInt(n) || isLogical().isFalse() ||
         other.isLogical().isFalse())
       return true;
 
-    // load() doesn't modify memory; it's non-const only because access()
-    // hands out mutable blocks
     set<expr> undef_tgt;
     auto bytes1 = const_cast<Memory&>(m).load(*this, n, undef, 1);
     auto bytes2 = const_cast<Memory&>(other.m).load(other, n, undef_tgt, 1);
