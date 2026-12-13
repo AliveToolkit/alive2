@@ -167,6 +167,7 @@ static bool implict_attrs_(llvm::LibFunc libfn, FnAttrs &attrs,
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
     set_param(0, ParamAttrs::NoCapture);
+    set_param(0, ParamAttrs::NoRead);
     set_param(3, ParamAttrs::NoCapture);
     RETURN_EXACT();
 
@@ -358,6 +359,8 @@ static bool implict_attrs_(llvm::LibFunc libfn, FnAttrs &attrs,
   case llvm::LibFunc_frexp:
   case llvm::LibFunc_frexpf:
   case llvm::LibFunc_frexpl:
+    attrs.set(FnAttrs::WillReturn);
+    [[fallthrough]];
   case llvm::LibFunc_putc:
   case llvm::LibFunc_putc_unlocked:
   case llvm::LibFunc_ungetc:
