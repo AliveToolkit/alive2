@@ -35,12 +35,12 @@ struct TypedByte;
 // non-pointer byte.
 // Pointer byte's representation:
 //   +-+-------------+-----------+---------------+------------------------+
-//   |1| non-poison? |  Pointer  | byte offset   |         unused         |
+//   |1| non-poison? |  Pointer  | byte offset   |         padding        |
 //   | | (1 bit)     |           | (0-3 bits)    |                        |
 //   +-+-------------+-----------+---------------+------------------------+
 // Non-pointer byte's representation:
 //   +-+------------------------+-------------+---------------------------+
-//   |0| non-poison bit(s)      | data        |          unused           |
+//   |0| non-poison bit(s)      | data        |          padding          |
 //   | | (bits_poison_per_byte) | (bits_byte) |                           |
 //   +-+------------------------+-------------+---------------------------+
 // The leading bit is only present if the program does both pointer
