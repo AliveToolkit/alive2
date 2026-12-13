@@ -227,7 +227,7 @@ public:
 class FpUnaryReductionOp final : public Instr {
 public:
   enum Op {
-    FMin, FMax, FMinimum, FMaximum
+    FMin, FMax, FMinimum, FMaximum, FMinimumnum, FMaximumnum
   };
 
 private:
