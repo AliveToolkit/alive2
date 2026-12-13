@@ -1,5 +1,5 @@
-; load i12 is poison iff the padding bits are nonzero; otherwise it is
-; the truncation of the i16 at the same address
+; load i12 is poison if any padding bit is nonzero or poison (or any value
+; bit is poison); otherwise it is the truncation of the i16 at the same address
 define i12 @src(ptr %p) {
   %v = load i12, ptr %p
   ret i12 %v

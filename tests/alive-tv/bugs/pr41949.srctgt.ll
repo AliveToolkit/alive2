@@ -1,6 +1,4 @@
 ; https://bugs.llvm.org/show_bug.cgi?id=41949 with minor fixes
-; The i12 store zero-extends to i16 and is stored big-endian, so the
-; load reads 0x0014ffff, not 0x014fffff.
 ; ERROR: Value mismatch
 target datalayout = "E"
 

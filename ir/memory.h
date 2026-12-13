@@ -29,20 +29,23 @@ class State;
 struct TypedByte;
 
 
-// A data structure that represents a byte (bits_byte bits, which may be
-// more than 8). A byte is either a pointer byte or a non-pointer byte.
+// A data structure that represents one byte of memory: bits_byte bits of
+// data, where bits_byte is a multiple of 8 and may be more than 8. Its SMT
+// encoding (Byte::bitsByte() bits) holds either a pointer byte or a
+// non-pointer byte.
 // Pointer byte's representation:
 //   +-+-------------+-----------+---------------+------------------------+
-//   |1| non-poison? |  Pointer  | byte offset   |         padding        |
+//   |1| non-poison? |  Pointer  | byte offset   |         unused         |
 //   | | (1 bit)     |           | (0-3 bits)    |                        |
 //   +-+-------------+-----------+---------------+------------------------+
 // Non-pointer byte's representation:
 //   +-+------------------------+-------------+---------------------------+
-//   |0| non-poison bit(s)      | data        |          padding          |
+//   |0| non-poison bit(s)      | data        |          unused           |
 //   | | (bits_poison_per_byte) | (bits_byte) |                           |
 //   +-+------------------------+-------------+---------------------------+
 // The leading bit is only present if the program does both pointer
-// and non-pointer accesses.
+// and non-pointer accesses. The unused bits are unrelated to the padding
+// bits of a non-byte-sized value, which live in the data field.
 
 
 class Byte {

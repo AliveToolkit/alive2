@@ -581,6 +581,9 @@ bool Memory::isInitialMemoryOrLoad(const expr &e, bool match_any_init) {
 }
 }
 
+// Within one bits_byte-wide byte, the index of the first non-poison bit
+// covering the 8-bit slice that contains bit `leftover_bits` (i.e., the
+// slice holding the padding).
 static unsigned padding_byte_np_offset(unsigned leftover_bits) {
   return (leftover_bits & ~7u) * bits_poison_per_byte / bits_byte;
 }
@@ -716,10 +719,10 @@ static StateValue bytesToValue(const Memory &m, const vector<TypedByte> &bytes,
         np = np.toBVBool().sext(bits_poison_per_byte - 1);
       expr value = b.forceCastToInt();
 
-      // Loading an LLVM value that is non-byte-sized forces us to
-      // read padding bits. If any padding bit is either one or
-      // poison, then the entire loaded byte containing the padding is
-      // poison.
+      // Loading a value whose size is not a whole number of bytes
+      // reads padding bits too. If any padding bit is one or poison,
+      // every value bit in the 8-bit byte containing the padding
+      // becomes poison.
       if (leftover_bits && !is_asm && i == e - 1) {
         unsigned ppb = bits_poison_per_byte;
         unsigned pad_np_lo = leftover_bits * ppb / bits_byte;
