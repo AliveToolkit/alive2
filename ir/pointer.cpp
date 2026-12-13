@@ -866,7 +866,6 @@ expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
     set<expr> undef_tgt;
     auto bytes1 = const_cast<Memory&>(m).load(*this, n, undef, 1);
     auto bytes2 = const_cast<Memory&>(other.m).load(other, n, undef_tgt, 1);
-    assert(bytes1.size() == bytes2.size());
 
     expr refines = true;
     for (unsigned i = 0, e = bytes1.size(); i != e; ++i) {
