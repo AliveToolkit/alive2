@@ -213,14 +213,28 @@ class llvm2alive_ : public llvm::InstVisitor<llvm2alive_, unique_ptr<Instr>> {
     return make_unique<Assume>(*make_intconst(0, 1), Assume::AndNonPoison);
   }
 
-  void addNoundefAssumes(const llvm::CallBase &i,
-                         const std::initializer_list<Value *> &args) {
+  // Encode the attributes of an intrinsic call's argument that constrain its
+  // value: range and noundef. An argument with a range attribute is replaced
+  // by the constrained value.
+  void handleIntrinsicArgAttrs(const llvm::CallBase &i, unsigned idx,
+                               Value *&arg) {
+    bool noundef = i.paramHasAttr(idx, llvm::Attribute::NoUndef);
+    if (noundef)
+      BB->addInstr(make_unique<Assume>(*arg, Assume::WellDefined));
+
+    // LLVM discards attributes written on an intrinsic's declaration, so
+    // only the call site can have a range.
+    auto range = i.getParamAttr(idx, llvm::Attribute::Range);
+    if (range.isValid())
+      arg = handleRangeAttr(range, *arg, noundef);
+  }
+
+  // Arguments are given in call order.
+  void handleIntrinsicArgAttrs(const llvm::CallBase &i,
+                               const std::initializer_list<Value **> &args) {
     unsigned idx = 0;
-    for (auto *arg : args) {
-      if (i.paramHasAttr(idx, llvm::Attribute::NoUndef))
-        BB->addInstr(make_unique<Assume>(*arg, Assume::WellDefined));
-      ++idx;
-    }
+    for (auto **arg : args)
+      handleIntrinsicArgAttrs(i, idx++, *arg);
   }
 
 public:
@@ -853,7 +867,7 @@ public:
     case llvm::Intrinsic::umulh:
     case llvm::Intrinsic::smulh: {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       BinOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::sadd_with_overflow: op=BinOp::SAdd_Overflow; break;
@@ -895,7 +909,7 @@ public:
     case llvm::Intrinsic::expect_with_probability:
     case llvm::Intrinsic::is_constant: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       UnaryOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::bitreverse:  op = UnaryOp::BitReverse; break;
@@ -921,7 +935,7 @@ public:
     case llvm::Intrinsic::vector_reduce_umax:
     case llvm::Intrinsic::vector_reduce_umin: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       UnaryReductionOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::vector_reduce_add: op = UnaryReductionOp::Add; break;
@@ -945,7 +959,7 @@ public:
     case llvm::Intrinsic::vector_reduce_fminimumnum:
     case llvm::Intrinsic::vector_reduce_fmaximumnum: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       FpUnaryReductionOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::vector_reduce_fmin:     op = FpUnaryReductionOp::FMin; break;
@@ -974,7 +988,7 @@ public:
     case llvm::Intrinsic::objectsize:
     {
       PARSE_TRIOP();
-      addNoundefAssumes(i, {a, b, c});
+      handleIntrinsicArgAttrs(i, {&a, &b, &c});
       TernaryOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::fshl:         op = TernaryOp::FShl; break;
@@ -995,7 +1009,7 @@ public:
     case llvm::Intrinsic::experimental_constrained_fmuladd:
     {
       PARSE_TRIOP();
-      addNoundefAssumes(i, {a, b, c});
+      handleIntrinsicArgAttrs(i, {&a, &b, &c});
       FpTernaryOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::fma:
@@ -1026,7 +1040,7 @@ public:
     case llvm::Intrinsic::experimental_constrained_maximum:
     {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       FpBinOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::copysign:                         op = FpBinOp::CopySign; break;
@@ -1070,7 +1084,7 @@ public:
     case llvm::Intrinsic::experimental_constrained_trunc:
     {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       FpUnaryOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::canonicalize:                       op = FpUnaryOp::Canonicalize; break;
@@ -1100,7 +1114,7 @@ public:
     case llvm::Intrinsic::frexp:
     {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       FpUnaryOpVerticalZip::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::frexp: op = FpUnaryOpVerticalZip::FrExp; break;
@@ -1128,7 +1142,7 @@ public:
     case llvm::Intrinsic::fptosi_sat:
     {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       FpConversionOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::experimental_constrained_sitofp:  op = FpConversionOp::SIntToFP; break;
@@ -1159,7 +1173,7 @@ public:
     case llvm::Intrinsic::experimental_constrained_fcmps:
     {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       auto *fcmp = cast<llvm::ConstrainedFPCmpIntrinsic>(&i);
       auto cond = parse_fcmp_cond(fcmp->getPredicate());
       ret = make_unique<FCmp>(*ty, value_name(i), cond, *a, *b, FastMathFlags(),
@@ -1169,7 +1183,7 @@ public:
     case llvm::Intrinsic::is_fpclass:
     {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       TestOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::is_fpclass: op = TestOp::Is_FPClass; break;
@@ -1182,7 +1196,7 @@ public:
     case llvm::Intrinsic::lifetime_end:
     {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       if (isa<llvm::PoisonValue>(i.getOperand(1)))
         return NOP(i);
       if (i.getIntrinsicID() == llvm::Intrinsic::lifetime_end)
@@ -1214,7 +1228,7 @@ public:
     case llvm::Intrinsic::ptrmask:
     {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       ret = make_unique<PtrMask>(*ty, value_name(i), *a, *b);
       break;
     }
@@ -1236,17 +1250,17 @@ public:
     }
     case llvm::Intrinsic::vastart: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       return make_unique<VaStart>(*val);
     }
     case llvm::Intrinsic::vaend: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       return make_unique<VaEnd>(*val);
     }
     case llvm::Intrinsic::vacopy: {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       return make_unique<VaCopy>(*a, *b);
     }
     case llvm::Intrinsic::vscale: {
@@ -1292,15 +1306,14 @@ public:
           return error(i);
         args.emplace_back(a);
       }
-      for (unsigned idx = 0; idx < args.size(); ++idx) {
-        if (i.paramHasAttr(idx, llvm::Attribute::NoUndef))
-          BB->addInstr(make_unique<Assume>(*args[idx], Assume::WellDefined));
-      }
+      for (unsigned idx = 0; idx < args.size(); ++idx)
+        handleIntrinsicArgAttrs(i, idx, args[idx]);
       return make_unique<VectorInterleave>(*ty, value_name(i), std::move(args),
                                            factor, op);
     }
     case llvm::Intrinsic::vector_reverse: {
       PARSE_UNOP();
+      handleIntrinsicArgAttrs(i, {&val});
       ret = make_unique<ShuffleVector>(*ty, value_name(i), *val, *val,
                                        vector<unsigned>(), true);
       break;
@@ -1308,6 +1321,7 @@ public:
     case llvm::Intrinsic::vector_splice_left:
     case llvm::Intrinsic::vector_splice_right: {
       PARSE_TRIOP();
+      handleIntrinsicArgAttrs(i, {&a, &b, &c});
       auto dir = i.getIntrinsicID() == llvm::Intrinsic::vector_splice_left
                    ? VectorSplice::Left : VectorSplice::Right;
       ret = make_unique<VectorSplice>(*ty, value_name(i), *a, *b, *c, dir);
@@ -1332,7 +1346,7 @@ public:
 #undef PROCESS
       {
         PARSE_BINOP();
-        addNoundefAssumes(i, {a, b});
+        handleIntrinsicArgAttrs(i, {&a, &b});
         X86IntrinBinOp::Op op;
         switch (i.getIntrinsicID()) {
 #define PROCESS(NAME, A, B, C, D, E, F)                                        \
@@ -1352,7 +1366,7 @@ public:
 #undef PROCESS
       {
         PARSE_TRIOP();
-        addNoundefAssumes(i, {a, b, c});
+        handleIntrinsicArgAttrs(i, {&a, &b, &c});
         X86IntrinTerOp::Op op;
         switch (i.getIntrinsicID()) {
 #define PROCESS(NAME, A, B, C, D, E, F, G, H)                                  \
@@ -1372,7 +1386,7 @@ public:
 #undef PROCESS
       {
         PARSE_QUADOP();
-        addNoundefAssumes(i, {a, b, c, d});
+        handleIntrinsicArgAttrs(i, {&a, &b, &c, &d});
         X86IntrinQuadOp::Op op;
         switch (i.getIntrinsicID()) {
 #define PROCESS(NAME)                                                          \
