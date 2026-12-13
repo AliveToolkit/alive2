@@ -1464,6 +1464,8 @@ void FpUnaryReductionOp::print(ostream &os) const {
   case FMax: str = "reduce_fmax "; break;
   case FMinimum: str = "reduce_fminimum "; break;
   case FMaximum: str = "reduce_fmaximum "; break;
+  case FMinimumnum: str = "reduce_fminimumnum "; break;
+  case FMaximumnum: str = "reduce_fmaximumnum "; break;
   }
 
   os << getName() << " = " << str << *val;
@@ -1476,6 +1478,9 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
   case FMax:     bop = FpBinOp::FMaxnum; break;
   case FMinimum: bop = FpBinOp::FMinimum; break;
   case FMaximum: bop = FpBinOp::FMaximum; break;
+  case FMinimumnum: bop = FpBinOp::FMinimumnum; break;
+  case FMaximumnum: bop = FpBinOp::FMaximumnum; break;
+  default: UNREACHABLE();
   }
 
   auto &vec = s[*val];
@@ -3733,8 +3738,8 @@ StateValue Assume::toSMT(State &s) const {
     const auto &vptr  = s.getAndAddPoisonUB(*args[0]).value;
     const auto &bytes = s.getAndAddPoisonUB(*args[1]).value;
     Pointer ptr(s.getMemory(), vptr);
-    expr nonnull = kind == DereferenceableOrNull ? !ptr.isNull() : false;
-    s.addUB(nonnull || merge(ptr.isDereferenceable(bytes, 1, false)));
+    expr isNull = kind == DereferenceableOrNull ? ptr.isNull() : false;
+    s.addUB(isNull || merge(ptr.isDereferenceable(bytes, 1, false)));
     break;
   }
   case NonNull: {
@@ -4341,7 +4346,7 @@ uint64_t PtrMask::getMaxGEPOffset() const {
 
 optional<uint64_t> PtrMask::getExactAlign() const {
   if (auto n = getInt(*mask)) {
-    uint64_t align = -*n;
+    uint64_t align = -(uint64_t)*n;
     if (is_power2(align))
       return align;
   }
@@ -4680,7 +4685,8 @@ StateValue Memcpy::toSMT(State &s) const {
   } else {
     auto &sv_dst = s[*dst];
     auto &sv_dst2 = s[*dst];
-    s.addGuardableUB((vbytes != 0).implies(sv_dst.implies(sv_dst2)));
+    s.addGuardableUB((vbytes != 0).implies(sv_dst.non_poison &&
+                                           sv_dst.value == sv_dst2.value));
     vdst = sv_dst.value;
   }
 
@@ -4689,7 +4695,8 @@ StateValue Memcpy::toSMT(State &s) const {
   } else {
     auto &sv_src = s[*src];
     auto &sv_src2 = s[*src];
-    s.addGuardableUB((vbytes != 0).implies(sv_src.implies(sv_src2)));
+    s.addGuardableUB((vbytes != 0).implies(sv_src.non_poison &&
+                                           sv_src.value == sv_src2.value));
     vsrc = sv_src.value;
   }
 

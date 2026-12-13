@@ -234,10 +234,12 @@ expr Pointer::isConstGlobal() const {
 }
 
 expr Pointer::isWritableGlobal() const {
+  if (num_globals_src == num_consts_src)
+    return false;
+
   auto bid = getShortBid();
   return !isLocal() &&
          bid.uge(has_null_block + num_consts_src) &&
-         expr(num_globals_src > 0) &&
          bid.ule(has_null_block + num_globals_src - 1);
 }
 
