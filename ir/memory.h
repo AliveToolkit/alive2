@@ -29,21 +29,20 @@ class State;
 struct TypedByte;
 
 
-// A modeled memory byte represents bits_byte bits of program memory,
-// which may span several 8-bit bytes. Fields below are listed from
-// most to least significant bit.
-//
+// A data structure that represents a byte (bits_byte bits, which may be
+// more than 8). A byte is either a pointer byte or a non-pointer byte.
 // Pointer byte's representation:
-//   +-----+-------------+-------------+-------------+---------+
-//   | tag | non-poison? | Pointer     | chunk index | padding |
-//   |  1  | (1 bit)     |             |             |         |
-//   +-----+-------------+-------------+-------------+---------+
-//
+//   +-+-------------+-----------+---------------+------------------------+
+//   |1| non-poison? |  Pointer  | byte offset   |         padding        |
+//   | | (1 bit)     |           | (0-3 bits)    |                        |
+//   +-+-------------+-----------+---------------+------------------------+
 // Non-pointer byte's representation:
-//   +-----+------------------------+-------------+-----------------+
-//   | tag | non-poison bit(s)      | data        | padding         |
-//   |  0  | (bits_poison_per_byte) | (bits_byte) |                 |
-//   +-----+------------------------+-------------+-----------------+
+//   +-+------------------------+-------------+---------------------------+
+//   |0| non-poison bit(s)      | data        |          padding          |
+//   | | (bits_poison_per_byte) | (bits_byte) |                           |
+//   +-+------------------------+-------------+---------------------------+
+// Fields are listed from most to least significant bit. The leading 1/0 bit
+// is only present if the program does both pointer and non-pointer accesses.
 
 
 class Byte {
