@@ -581,12 +581,6 @@ bool Memory::isInitialMemoryOrLoad(const expr &e, bool match_any_init) {
 }
 }
 
-// For a non-byte-sized value whose last memory byte holds leftover_bits
-// value bits, returns the index of the first non-poison bit, within that
-// memory byte, that covers the 8-bit byte containing the padding bits.
-// When bits_byte > 8, a memory byte spans several 8-bit bytes, and LangRef's
-// padding rules apply only to the 8-bit byte that contains the padding.
-// Stores and loads must agree on this.
 static unsigned padding_byte_np_offset(unsigned leftover_bits) {
   return (leftover_bits & ~7u) * bits_poison_per_byte / bits_byte;
 }

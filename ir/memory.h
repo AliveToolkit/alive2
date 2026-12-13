@@ -41,8 +41,8 @@ struct TypedByte;
 //   |0| non-poison bit(s)      | data        |          padding          |
 //   | | (bits_poison_per_byte) | (bits_byte) |                           |
 //   +-+------------------------+-------------+---------------------------+
-// Fields are listed from most to least significant bit. The leading 1/0 bit
-// is only present if the program does both pointer and non-pointer accesses.
+// The leading bit is only present if the program does both pointer
+// and non-pointer accesses.
 
 
 class Byte {
