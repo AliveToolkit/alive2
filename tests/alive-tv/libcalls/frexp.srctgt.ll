@@ -8,7 +8,7 @@ define double @src(double %x, ptr %p) {
 }
 
 define double @tgt(double %x, ptr %p) {
-  %r = call double @frexp(double %x, ptr %p) willreturn
+  %r = call double @frexp(double %x, ptr %p) willreturn memory(argmem: write)
   ret double %r
 }
 
@@ -18,7 +18,7 @@ define float @src2(float %x, ptr %p) {
 }
 
 define float @tgt2(float %x, ptr %p) {
-  %r = call float @frexpf(float %x, ptr %p) willreturn
+  %r = call float @frexpf(float %x, ptr %p) willreturn memory(argmem: write)
   ret float %r
 }
 
@@ -28,6 +28,6 @@ define fp128 @src3(fp128 %x, ptr %p) {
 }
 
 define fp128 @tgt3(fp128 %x, ptr %p) {
-  %r = call fp128 @frexpl(fp128 %x, ptr %p) willreturn
+  %r = call fp128 @frexpl(fp128 %x, ptr %p) willreturn memory(argmem: write)
   ret fp128 %r
 }
