@@ -30,7 +30,7 @@ using namespace util;
 // 3. pointer argument inputs:
 //      has_null_block + num_globals_src + num_ptrinputs
 // 4. nonlocal blocks returned by loads/calls:
-//      has_null_block + num_globals_src + num_ptrinputs + 1 -> ...
+//      has_null_block + num_globals_src + num_ptrinputs -> ...
 // 5. a block reserved for encoding the memory touched by calls:
 //      num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall
 // 6. 1 block per inaccessiblememonly
@@ -1569,8 +1569,8 @@ Memory::Memory(State &state)
   if (memory_unused())
     return;
 
-  next_nonlocal_bid
-    = has_null_block + num_globals_src + num_ptrinputs + has_fncall;
+  next_nonlocal_bid = has_null_block + num_globals_src + num_ptrinputs;
+  assert(next_nonlocal_bid <= max_program_nonlocal_bid() + 1);
 
   if (skip_null())
     non_local_block_val.emplace_back();
