@@ -15,6 +15,7 @@
 #include "llvm/InitializePasses.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/Signals.h"
@@ -234,6 +235,11 @@ If it doesn't exist, alive-exec executes every function in the bitcode file.
 
 #define ARGS_MODULE_VAR M
 #include "llvm_util/cmd_args_def.h"
+
+  if (llvm::verifyModule(*M.get(), &llvm::errs())) {
+    cerr << "Input file is broken\n";
+    return -1;
+  }
 
   auto &DL = M.get()->getDataLayout();
   llvm::Triple targetTriple(M.get()->getTargetTriple());
