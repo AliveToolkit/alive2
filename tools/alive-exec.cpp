@@ -12,7 +12,6 @@
 
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Bitcode/BitcodeReader.h"
-#include "llvm/InitializePasses.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IRReader/IRReader.h"
@@ -22,7 +21,6 @@
 
 #include <fstream>
 #include <iostream>
-#include <utility>
 
 using namespace IR;
 using namespace llvm_util;

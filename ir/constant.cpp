@@ -5,7 +5,6 @@
 #include "smt/expr.h"
 #include "util/compiler.h"
 #include "util/config.h"
-#include <bit>
 #include <cassert>
 #include <charconv>
 #include <cmath>
