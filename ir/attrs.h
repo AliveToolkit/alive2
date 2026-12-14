@@ -202,10 +202,17 @@ struct FastMathFlags final {
 
 struct FpRoundingMode final {
   enum Mode { RNE, RNA, RTP, RTN, RTZ, Dynamic, Default } mode;
+  // a constrained intrinsic's rounding mode is a promise that the dynamic
+  // rounding mode is this one, and the result is poison if it isn't. some
+  // operations, such as llvm.fptrunc.round, instead round with the given
+  // mode whatever the dynamic one is: those are 'overriding'
+  bool overriding = false;
   FpRoundingMode() : mode(Default) {}
-  FpRoundingMode(Mode mode) : mode(mode) {}
+  FpRoundingMode(Mode mode, bool overriding = false)
+      : mode(mode), overriding(overriding) {}
   bool isDynamic() const { return mode == Dynamic; }
   bool isDefault() const { return mode == Default; }
+  bool isOverriding() const { return overriding; }
   Mode getMode() const { return mode; }
   smt::expr toSMT() const;
   friend std::ostream& operator<<(std::ostream &os, FpRoundingMode rounding);

@@ -38,18 +38,33 @@ using llvm::LLVMContext;
 namespace {
 
 FpRoundingMode parse_rounding(llvm::Instruction &i) {
-  auto *fp = dyn_cast<llvm::ConstrainedFPIntrinsic>(&i);
-  if (!fp || !fp->getRoundingMode().has_value())
+  std::optional<llvm::RoundingMode> rm;
+  bool overriding = false;
+  if (auto *fp = dyn_cast<llvm::ConstrainedFPIntrinsic>(&i)) {
+    rm = fp->getRoundingMode();
+  } else if (auto *ii = dyn_cast<llvm::IntrinsicInst>(&i);
+             ii && ii->getIntrinsicID() == llvm::Intrinsic::fptrunc_round) {
+    // not a constrained intrinsic: its second operand is a rounding mode
+    // spelled like theirs, but it is the mode to round with, whatever the
+    // dynamic one is ("round.dynamic" is not allowed)
+    auto *md = cast<llvm::MetadataAsValue>(ii->getArgOperand(1))->getMetadata();
+    rm = llvm::convertStrToRoundingMode(cast<llvm::MDString>(md)->getString());
+    overriding = true;
+  }
+  if (!rm.has_value())
     return {};
-  switch (*fp->getRoundingMode()) {
-  case llvm::RoundingMode::Dynamic:           return FpRoundingMode::Dynamic;
-  case llvm::RoundingMode::NearestTiesToAway: return FpRoundingMode::RNA;
-  case llvm::RoundingMode::NearestTiesToEven: return FpRoundingMode::RNE;
-  case llvm::RoundingMode::TowardNegative:    return FpRoundingMode::RTN;
-  case llvm::RoundingMode::TowardPositive:    return FpRoundingMode::RTP;
-  case llvm::RoundingMode::TowardZero:        return FpRoundingMode::RTZ;
+  FpRoundingMode::Mode mode;
+  switch (*rm) {
+  case llvm::RoundingMode::Dynamic:           mode = FpRoundingMode::Dynamic; break;
+  case llvm::RoundingMode::NearestTiesToAway: mode = FpRoundingMode::RNA; break;
+  case llvm::RoundingMode::NearestTiesToEven: mode = FpRoundingMode::RNE; break;
+  case llvm::RoundingMode::TowardNegative:    mode = FpRoundingMode::RTN; break;
+  case llvm::RoundingMode::TowardPositive:    mode = FpRoundingMode::RTP; break;
+  case llvm::RoundingMode::TowardZero:        mode = FpRoundingMode::RTZ; break;
   default: UNREACHABLE();
   }
+  assert(!(overriding && mode == FpRoundingMode::Dynamic));
+  return {mode, overriding};
 }
 
 FpExceptionMode parse_exceptions(llvm::Instruction &i) {

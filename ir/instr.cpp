@@ -743,6 +743,9 @@ static T round_value(const State &s, FpRoundingMode rm, AndExpr &non_poison,
   if (rm.isDefault())
     return fn(expr::rne());
 
+  if (rm.isOverriding())
+    return fn(rm.toSMT());
+
   auto &var = s.getFpRoundingMode();
   if (!rm.isDynamic()) {
     non_poison.add(var == rm.getMode());
