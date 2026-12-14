@@ -1150,8 +1150,9 @@ public:
       case llvm::Intrinsic::fptrunc_round:
         // not a constrained intrinsic: its rounding mode argument is spelled
         // like theirs, but it is the mode to round with, whatever the
-        // dynamic one is. the verifier rejects "round.dynamic"
+        // dynamic one is
         op = FpConversionOp::FPTrunc;
+        assert(!rm.isDynamic() && "rejected by the LLVM verifier");
         rm = FpRoundingMode(rm.getMode(), /*overriding=*/true);
         break;
       case llvm::Intrinsic::lrint:
