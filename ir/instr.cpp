@@ -3974,7 +3974,6 @@ MemInstr::ByteAccessInfo::get(const Type &t, bool store, unsigned align) {
   info.doesPtrLoad   = ptr_access && !store;
   info.doesPtrStore  = ptr_access && store;
   info.byteSize      = gcd(align, getCommonAccessSize(t));
-  info.subByteAccess = t.maxSubBitAccess();
   info.observesAddresses = info.doesIntLoad;
   return info;
 }
@@ -4650,9 +4649,7 @@ MemInstr::ByteAccessInfo Memcpy::getByteAccessInfo() const {
     byteSize = gcd(gcd(i->getSrcAlign(), i->getDstAlign()), *bytes);
 #endif
   // FIXME: memcpy doesn't have multi-byte support
-  // Memcpy does not have sub-byte access, unless the sub-byte type appears
-  // at other instructions
-  return { false, true, false, true, false, 1, 0 };
+  return { false, true, false, true, false, 1 };
 }
 
 vector<Value*> Memcpy::operands() const {

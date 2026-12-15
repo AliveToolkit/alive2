@@ -1084,7 +1084,6 @@ static void calculateAndInitConstants(Transform &t) {
   has_indirect_fncalls = false;
   has_ptr_arg = false;
   has_initializes_attr = false;
-  num_sub_byte_bits = 0;
 
   set<string> inaccessiblememonly_fns;
   num_inaccessiblememonly_fns = 0;
@@ -1202,8 +1201,6 @@ static void calculateAndInitConstants(Transform &t) {
         does_mem_access      |= info.doesMemAccess();
         observes_addresses   |= info.observesAddresses;
         min_access_size       = gcd_opt(min_access_size, info.byteSize);
-        num_sub_byte_bits     = max(num_sub_byte_bits,
-                                    (unsigned)bit_width(info.subByteAccess));
         has_alloca |= dynamic_cast<const Alloc*>(&i) != nullptr;
 
       } else if (isCast(ConversionOp::Int2Ptr, i) ||
@@ -1378,7 +1375,6 @@ static void calculateAndInitConstants(Transform &t) {
                   << "\ndoes_ptr_load: " << does_ptr_load
                   << "\ndoes_ptr_store: " << does_ptr_store
                   << "\ndoes_mem_access: " << does_mem_access
-                  << "\nnum_sub_byte_bits: " << num_sub_byte_bits
                   << "\nhas_ptr_arg: " << has_ptr_arg
                   << '\n';
 }
