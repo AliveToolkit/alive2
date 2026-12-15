@@ -854,9 +854,25 @@ expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
   auto [p1l, d1] = toLogicalLocal();
   auto [p2l, d2] = other.toLogicalLocal();
 
-  // TODO: check block value for byval_bytes
-  if (!byval_bytes.isZero())
-    return true;
+  // A byval argument is a copy of the pointee's first byval_bytes
+  // bytes; the value of the pointer itself is irrelevant.
+  if (!byval_bytes.isZero()) {
+    uint64_t n;
+    // TODO: handle symbolic sizes and physical pointers
+    if (!byval_bytes.isUInt(n) || isLogical().isFalse() ||
+        other.isLogical().isFalse())
+      return true;
+
+    set<expr> undef_tgt;
+    auto bytes1 = const_cast<Memory&>(m).load(*this, n, undef, 1);
+    auto bytes2 = const_cast<Memory&>(other.m).load(other, n, undef_tgt, 1);
+
+    expr refines = true;
+    for (unsigned i = 0, e = bytes1.size(); i != e; ++i) {
+      refines &= bytes1[i].refined(bytes2[i]);
+    }
+    return refines;
+  }
 
   expr local = d2 && (p2l.isLocal() || p2l.isByval()) &&
                at_least_same_offseting(p1l, p2l, false);
