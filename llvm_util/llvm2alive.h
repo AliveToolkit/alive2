@@ -6,7 +6,6 @@
 #include "ir/function.h"
 #include <optional>
 #include <ostream>
-#include <string>
 #include <vector>
 
 namespace llvm {

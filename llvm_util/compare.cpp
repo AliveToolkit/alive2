@@ -3,7 +3,6 @@
 
 #include "llvm_util/compare.h"
 #include "llvm_util/llvm2alive.h"
-#include "llvm_util/llvm_optimizer.h"
 #include "smt/smt.h"
 #include "tools/transform.h"
 #include "util/config.h"

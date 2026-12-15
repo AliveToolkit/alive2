@@ -12,7 +12,6 @@
 
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Bitcode/BitcodeReader.h"
-#include "llvm/InitializePasses.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Module.h"
@@ -27,9 +26,7 @@
 
 #include <fstream>
 #include <iostream>
-#include <sstream>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 using namespace tools;
