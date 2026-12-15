@@ -4,15 +4,12 @@
 #include "smt/expr.h"
 #include "smt/exprs.h"
 #include "smt/ctx.h"
-#include "smt/smt.h"
 #include "util/compiler.h"
 #include <algorithm>
 #include <bit>
 #include <cassert>
-#include <climits>
 #include <limits>
 #include <memory>
-#include <string>
 #include <z3.h>
 
 #define DEBUG_Z3_RC 0

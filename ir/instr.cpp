@@ -7,7 +7,6 @@
 #include "ir/type.h"
 #include "smt/expr.h"
 #include "smt/exprs.h"
-#include "smt/solver.h"
 #include "util/compiler.h"
 #include "util/config.h"
 #include <algorithm>
