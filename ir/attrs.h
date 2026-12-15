@@ -202,10 +202,15 @@ struct FastMathFlags final {
 
 struct FpRoundingMode final {
   enum Mode { RNE, RNA, RTP, RTN, RTZ, Dynamic, Default } mode;
+  // llvm.fptrunc.round uses the specified rounding mode regardless of
+  // what the dynamic one is; this is 'overriding'
+  bool overriding = false;
   FpRoundingMode() : mode(Default) {}
-  FpRoundingMode(Mode mode) : mode(mode) {}
+  FpRoundingMode(Mode mode, bool overriding = false)
+      : mode(mode), overriding(overriding) {}
   bool isDynamic() const { return mode == Dynamic; }
   bool isDefault() const { return mode == Default; }
+  bool isOverriding() const { return overriding; }
   Mode getMode() const { return mode; }
   smt::expr toSMT() const;
   friend std::ostream& operator<<(std::ostream &os, FpRoundingMode rounding);
