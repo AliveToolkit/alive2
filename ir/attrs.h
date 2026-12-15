@@ -202,11 +202,9 @@ struct FastMathFlags final {
 
 struct FpRoundingMode final {
   enum Mode { RNE, RNA, RTP, RTN, RTZ, Dynamic, Default } mode;
-  // a constrained intrinsic's rounding mode is a promise that the dynamic
-  // rounding mode is this one; LangRef makes a mismatch UB, which Alive2
-  // currently models as poison. some operations, such as
-  // llvm.fptrunc.round, instead round with the given mode whatever the
-  // dynamic one is, and never produce poison: those are 'overriding'
+  // some operations like llvm.fptrunc.round use the specified
+  // rounding mode regardless of what the dynamic one is; these are
+  // 'overriding'
   bool overriding = false;
   FpRoundingMode() : mode(Default) {}
   FpRoundingMode(Mode mode, bool overriding = false)
