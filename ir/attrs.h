@@ -202,9 +202,8 @@ struct FastMathFlags final {
 
 struct FpRoundingMode final {
   enum Mode { RNE, RNA, RTP, RTN, RTZ, Dynamic, Default } mode;
-  // some operations like llvm.fptrunc.round use the specified
-  // rounding mode regardless of what the dynamic one is; these are
-  // 'overriding'
+  // llvm.fptrunc.round uses the specified rounding mode regardless of
+  // what the dynamic one is; this is 'overriding'
   bool overriding = false;
   FpRoundingMode() : mode(Default) {}
   FpRoundingMode(Mode mode, bool overriding = false)
