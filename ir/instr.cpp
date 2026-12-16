@@ -4756,16 +4756,15 @@ void Memcmp::print(ostream &os) const {
 }
 
 StateValue Memcmp::toSMT(State &s) const {
-  auto &stptr1 = s[*ptr1];
-  auto &stptr2 = s[*ptr2];
-  auto &[vptr1, np1] = stptr1;
-  auto &[vptr2, np2] = stptr2;
+  auto &[vptr1, np1] = s[*ptr1];
+  auto &[vptr2, np2] = s[*ptr2];
   auto &vnum = s.getAndAddPoisonUB(*num).value;
   s.addGuardableUB((vnum != 0).implies(np1 && np2));
 
   check_can_load(s, vptr1);
   check_can_load(s, vptr2);
-  tci.check(s, *this, { stptr1, stptr2 });
+  // use vptr1/2 here as we already added guardable UB for np1/2
+  tci.check(s, *this, { vptr1, vptr2 });
 
   Pointer p1(s.getMemory(), vptr1), p2(s.getMemory(), vptr2);
   // memcmp can be optimized to load & icmps, and it requires this
