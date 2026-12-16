@@ -2154,7 +2154,7 @@ void Memory::setState(const Memory::CallState &st,
 
   // TODO: function calls can also free local objects passed by argument
 
-  for (unsigned bid = skip_null(); bid < num_nonlocals_src; ++bid) {
+  for (unsigned bid = skip_null(); bid < num_nonlocals_src && bid < st.non_local_sizes.size(); ++bid) {
     Pointer p(*this, bid, false);
     expr growable = p.isGrowableAlloc() && access.canWrite(MemoryAccess::Other);
     if (!growable.isFalse())
