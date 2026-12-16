@@ -20,6 +20,12 @@ namespace IR {
 
 static constexpr unsigned max_vector_elements = 65535;
 
+// true (symbolic) during typing, in which case use vscale_var(); but
+// false (concrete) during refinement checks in which case use
+// config::vscale_value
+extern bool symbolic_vscale;
+smt::expr vscale_var();
+
 class AggregateType;
 class FloatType;
 class IntType;
@@ -274,6 +280,7 @@ protected:
   std::vector<bool> is_padding;
   std::vector<std::unique_ptr<SymbolicType>> sym;
   unsigned elements;
+  unsigned vscale_min_elements = 0;
   bool defined = false;
 
   AggregateType(std::string &&name, bool symbolic = true);
@@ -346,6 +353,8 @@ public:
              bool scalable = false);
 
   bool isScalable() const { return scalable; }
+  smt::expr sizeVar() const override;
+  void fixup(const smt::Model &m) override;
 
   IR::StateValue extract(const IR::StateValue &vector,
                          const smt::expr &index) const;

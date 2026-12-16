@@ -1924,6 +1924,11 @@ public:
         attrs.set(FnAttrs::NullPointerIsValid);
         break;
 
+      case llvm::Attribute::VScaleRange:
+        attrs.vscaleMin = llvmattr.getVScaleRangeMin();
+        attrs.vscaleMax = llvmattr.getVScaleRangeMax().value_or(0);
+        break;
+
       default:
         break;
       }
