@@ -4620,7 +4620,7 @@ StateValue MemsetPattern::toSMT(State &s) const {
   auto &vbytes = s.getAndAddPoisonUB(*bytes, true).value;
   check_can_store(s, vptr);
   check_can_load(s, vpattern);
-  tci.check(s, *this, { vptr });
+  tci.check(s, *this, { vptr, vpattern });
 
   s.getMemory().memset_pattern(vptr, vpattern, vbytes, pattern_length);
   return {};
