@@ -5,7 +5,6 @@
 #include "llvm_util/utils.h"
 #include "ir/function.h"
 #include "ir/instr.h"
-#include "llvm/IR/Constants.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include <vector>
@@ -167,6 +166,7 @@ static bool implict_attrs_(llvm::LibFunc libfn, FnAttrs &attrs,
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
     set_param(0, ParamAttrs::NoCapture);
+    set_param(0, ParamAttrs::NoRead);
     set_param(3, ParamAttrs::NoCapture);
     RETURN_EXACT();
 

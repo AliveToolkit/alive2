@@ -9,7 +9,6 @@
 #include "smt/expr.h"
 #include <ostream>
 #include <string>
-#include <variant>
 
 namespace smt { class Model; }
 
