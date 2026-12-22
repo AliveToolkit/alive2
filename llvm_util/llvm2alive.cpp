@@ -1312,6 +1312,16 @@ public:
       ret = make_unique<VectorSplice>(*ty, value_name(i), *a, *b, *c, dir);
       break;
     }
+    case llvm::Intrinsic::vp_merge: {
+      PARSE_QUADOP();
+      addNoundefAssumes(i, {a, b, c, d});
+      auto mask = make_unique<VPMask>(a->getType(), value_name(i) + "#mask",
+                                      *a, *d);
+      ret = make_unique<Select>(*ty, value_name(i), *mask, *b, *c,
+                                parse_fmath(i));
+      BB->addInstr(std::move(mask));
+      break;
+    }
 
     // do nothing intrinsics
     case llvm::Intrinsic::dbg_declare:
