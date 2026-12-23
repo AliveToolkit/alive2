@@ -1,5 +1,4 @@
 ; TEST-ARGS: --disable-undef-input
-; evl > 4 gives poison, but the expansion doesn't
 
 define <4 x i32> @src(<4 x i1> %m, <4 x i32> %a, <4 x i32> %b, i32 %evl) {
   %ins = insertelement <4 x i32> poison, i32 %evl, i64 0

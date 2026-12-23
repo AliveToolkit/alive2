@@ -1,5 +1,6 @@
 ; TEST-ARGS: --disable-undef-input
-; this is the actual example from LangRef but it's slow if undef inputs are permitted
+; this is the actual example from LangRef
+; https://llvm.org/docs/LangRef.html#llvm-vp-merge-intrinsics
 
 define <4 x i32> @src(<4 x i1> %m, <4 x i32> %a, <4 x i32> %b, i32 %evl) {
   %r = call <4 x i32> @llvm.vp.merge.v4i32(<4 x i1> %m, <4 x i32> %a, <4 x i32> %b, i32 %evl)
