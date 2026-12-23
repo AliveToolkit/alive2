@@ -1417,8 +1417,6 @@ public:
 };
 
 
-// The effective mask of a vector predication (llvm.vp.*) intrinsic:
-// lanes at or past the explicit vector length are disabled
 class VPMask final : public Instr {
   Value *mask, *evl;
 

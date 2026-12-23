@@ -5472,7 +5472,6 @@ vector<Value*> VPMask::operands() const {
 }
 
 bool VPMask::propagatesPoison() const {
-  // lane poison does not propagate to all lanes
   return false;
 }
 
@@ -5502,7 +5501,6 @@ StateValue VPMask::toSMT(State &s) const {
   for (unsigned i = 0; i != n; ++i) {
     auto lane = vty->extract(m, i);
     expr enabled = len.value.ugt(i);
-    // the mask is ignored (even if poison) in lanes past evl
     vals.emplace_back(expr::mkIf(enabled, lane.value, expr::mkUInt(0, 1)),
                       len_np && enabled.implies(lane.non_poison));
   }

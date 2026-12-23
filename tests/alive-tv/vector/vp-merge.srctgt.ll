@@ -1,5 +1,5 @@
 ; TEST-ARGS: --disable-undef-input
-; the expansion given in LangRef
+; this is the actual example from LangRef but it's slow if undef inputs are permitted
 
 define <4 x i32> @src(<4 x i1> %m, <4 x i32> %a, <4 x i32> %b, i32 %evl) {
   %r = call <4 x i32> @llvm.vp.merge.v4i32(<4 x i1> %m, <4 x i32> %a, <4 x i32> %b, i32 %evl)
