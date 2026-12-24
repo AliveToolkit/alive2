@@ -2126,6 +2126,7 @@ void Memory::setState(const Memory::CallState &st,
         non_local_block_val[bid].undef.clear();
 
       if (!modifies.isFalse()) {
+        non_local_block_val[bid].type = DATA_ANY;
         auto &stores = stored_pointers[bid];
         stores.first.clear();
         stores.second = false;
