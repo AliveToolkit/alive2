@@ -72,14 +72,21 @@ bool hasOpaqueType(llvm::Type *ty) {
 
 namespace llvm_util {
 
-// Bytes of padding when bits are stored in space, at the configured vscale.
-static uint64_t layout_padding(llvm::TypeSize space, llvm::TypeSize bits) {
+// Bytes of padding when bits are stored in space, at the configured vscale;
+// nullopt if it depends on vscale (only possible without fixed_vscale).
+static optional<uint64_t> layout_padding(llvm::TypeSize space,
+                                         llvm::TypeSize bits) {
   assert(space.isScalable() == bits.isScalable());
-  auto scale = space.isScalable() ? util::config::vscale_value : 1;
-  auto sz = llvm::divideCeil(bits.getKnownMinValue() * scale, 8);
-  auto space_sz = space.getKnownMinValue() * scale;
-  assert(sz <= space_sz);
-  return space_sz - sz;
+  if (util::config::fixed_vscale || !space.isScalable()) {
+    auto scale = space.isScalable() ? util::config::vscale_value : 1;
+    auto sz = llvm::divideCeil(bits.getKnownMinValue() * scale, 8);
+    auto space_sz = space.getKnownMinValue() * scale;
+    assert(sz <= space_sz);
+    return space_sz - sz;
+  }
+  if (bits.getKnownMinValue() == 8 * space.getKnownMinValue())
+    return 0;
+  return nullopt;
 }
 
 FastMathFlags parse_fmath(llvm::Instruction &i) {
@@ -198,8 +205,14 @@ Type* llvm_type2alive(const llvm::Type *ty) {
                           layout->getElementOffset(i + 1);
         auto padding = layout_padding(ofs_next - layout->getElementOffset(i),
                                       DL->getTypeSizeInBits(e));
-        if (padding != 0) {
-          unsigned padsz = 8 * padding;
+        if (!padding) {
+          *out << "ERROR: Struct layout depends on vscale; "
+                  "check a single vscale (single-vscale option)\n";
+          return nullptr;
+        }
+
+        if (*padding != 0) {
+          unsigned padsz = 8 * *padding;
           auto padding_ty = llvm::IntegerType::get(strty->getContext(), padsz);
           if (auto ty = llvm_type2alive(padding_ty)) {
             elems.push_back(ty);
@@ -223,7 +236,7 @@ Type* llvm_type2alive(const llvm::Type *ty) {
       if (!ety || elems > 1024)
         return nullptr;
       uint64_t count = elems;
-      if (vty->isScalableTy())
+      if (vty->isScalableTy() && util::config::fixed_vscale)
         count *= util::config::vscale_value;
       if (!count || count > max_vector_elements) {
         *out << "ERROR: Vector type is too large\n";
@@ -251,9 +264,14 @@ Type* llvm_type2alive(const llvm::Type *ty) {
                sz_with_padding * elems);
         auto padding = layout_padding(sz_with_padding,
                                       DL->getTypeSizeInBits(elemty));
-        if (padding != 0) {
+        if (!padding) {
+          *out << "ERROR: Array layout depends on vscale; "
+                  "check a single vscale (single-vscale option)\n";
+          return nullptr;
+        }
+        if (*padding != 0) {
           paddingTy = llvm_type2alive(llvm::IntegerType::get(
-            aty->getContext(), 8 * padding));
+            aty->getContext(), 8 * *padding));
           if (!paddingTy)
             return nullptr;
         }

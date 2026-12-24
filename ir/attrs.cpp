@@ -166,7 +166,10 @@ ostream& operator<<(ostream &os, const FnAttrs &attr) {
     os << " asm";
   if (attr.has(FnAttrs::NoFreeObj))
     os << " nofreeobj";
-  return os << attr.mem;
+  os << attr.mem;
+  if (!attr.hasDefaultVScaleRange())
+    os << " vscale_range(" << attr.vscaleMin << ", " << attr.vscaleMax << ')';
+  return os;
 }
 
 
@@ -534,7 +537,8 @@ bool FnAttrs::refinedBy(const FnAttrs &other) const {
   if (has(NoReturn) && other.has(WillReturn))
     return false;
 
-  return fp_denormal == other.fp_denormal &&
+  return other.vscaleRangeIncludes(*this) &&
+         fp_denormal == other.fp_denormal &&
          fp_denormal32 == other.fp_denormal32;
 }
 

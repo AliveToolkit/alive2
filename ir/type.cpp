@@ -41,6 +41,20 @@ unsigned Type::maxSubBitAccess() const {
   return 0;
 }
 
+bool symbolic_vscale = true;
+
+expr vscale_var() {
+  return expr::mkVar("vscale", var_elements_bits);
+}
+
+// vscale as seen by scalable types: the type variable while typing, and the
+// vscale being verified once a typing has been fixed up
+static expr vscale_expr() {
+  return symbolic_vscale ? vscale_var()
+                         : expr::mkUInt(util::config::vscale_value,
+                                        var_elements_bits);
+}
+
 expr Type::var(const char *var, unsigned bits) const {
   auto str = name + '_' + var;
   return expr::mkVar(str.c_str(), bits);
@@ -811,6 +825,8 @@ AggregateType::AggregateType(string &&name, vector<Type*> &&vchildren,
 }
 
 expr AggregateType::numElements() const {
+  if (vscale_min_elements)
+    return expr::mkUInt(vscale_min_elements, var_elements_bits) * vscale_expr();
   return defined ? expr::mkUInt(elements, var_elements_bits) :
                    var("elements", var_elements_bits);
 }
@@ -958,8 +974,10 @@ expr AggregateType::sizeVar() const {
 expr AggregateType::operator==(const AggregateType &rhs) const {
   expr elems = numElements();
   expr res = elems == rhs.numElements();
-  for (unsigned i = 0, e = min(children.size(), rhs.children.size());
-       i != e; ++i) {
+  unsigned e = min(children.size(), rhs.children.size());
+  if (vscale_min_elements && rhs.vscale_min_elements)
+    e = min(e, 1u);
+  for (unsigned i = 0; i != e; ++i) {
     res &= elems.ugt(i).implies(*children[i] == *rhs.children[i]);
   }
   return res;
@@ -1123,8 +1141,12 @@ VectorType::VectorType(string &&name, unsigned elements, Type &elementTy,
                        bool scalable)
   : AggregateType(std::move(name), false), scalable(scalable) {
   assert(elements != 0);
-  if (scalable)
-    elements *= util::config::vscale_value;
+  if (scalable) {
+    if (util::config::fixed_vscale)
+      elements *= util::config::vscale_value;
+    else
+      vscale_min_elements = elements;
+  }
   this->elements = elements;
   defined = true;
   children.resize(elements, &elementTy);
@@ -1179,11 +1201,16 @@ StateValue VectorType::update(const StateValue &vector,
 
 expr VectorType::getTypeConstraints() const {
   auto &elementTy = *children[0];
-  expr r = AggregateType::getTypeConstraints() &&
-           (elementTy.enforceIntType() ||
+  expr r = (elementTy.enforceIntType() ||
             elementTy.enforceFloatType() ||
             elementTy.enforcePtrType()) &&
            numElements() != 0;
+
+  if (vscale_min_elements)
+    return r && elementTy.getTypeConstraints() &&
+           vscale_expr().ule(max_vector_elements / vscale_min_elements);
+
+  r &= AggregateType::getTypeConstraints();
 
   // all elements have the same type
   for (unsigned i = 1, e = children.size(); i != e; ++i) {
@@ -1191,6 +1218,25 @@ expr VectorType::getTypeConstraints() const {
   }
 
   return r;
+}
+
+void VectorType::fixup(const Model &m) {
+  if (!vscale_min_elements) {
+    AggregateType::fixup(m);
+    return;
+  }
+  elements = m.getUInt(numElements());
+  assert(elements <= max_vector_elements);
+  auto *child = children[0];
+  children.resize(elements, child);
+  is_padding.resize(elements, false);
+  child->fixup(m);
+}
+
+expr VectorType::sizeVar() const {
+  if (vscale_min_elements)
+    return numElements().zextOrTrunc(var_size_bits) * children[0]->sizeVar();
+  return AggregateType::sizeVar();
 }
 
 unsigned VectorType::maxSubBitAccess() const {
@@ -1214,10 +1260,14 @@ void VectorType::print(ostream &os) const {
   if (!elements)
     return;
   os << '<';
-  if (scalable)
-    os << "vscale:" << util::config::vscale_value << " x ";
-  os << (scalable ? elements / util::config::vscale_value : elements)
-     << " x " << *children[0] << '>';
+  if (vscale_min_elements)
+    os << "vscale x " << vscale_min_elements;
+  else if (scalable)
+    os << "vscale:" << util::config::vscale_value << " x "
+       << elements / util::config::vscale_value;
+  else
+    os << elements;
+  os << " x " << *children[0] << '>';
 }
 
 
