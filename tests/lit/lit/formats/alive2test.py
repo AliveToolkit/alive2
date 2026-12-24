@@ -51,8 +51,8 @@ class Alive2Test(TestFormat):
         yield lit.Test.Test(testSuite, path_in_suite + (filename,), localConfig)
 
 
-  def execute(self, lit_test, litConfig):
-    test = lit_test.getSourcePath()
+  def execute(self, test, litConfig):
+    test = test.getSourcePath()
 
     alive_tv_1 = test.endswith('.srctgt.ll')
     alive_tv_2 = test.endswith('.src.ll')
@@ -129,10 +129,10 @@ class Alive2Test(TestFormat):
 
     xfail = self.regex_xfail.search(input)
     if xfail is not None:
-      if result is lit.Test.PASS or \
-         output.find(xfail.group(1).strip()) != -1:
-        lit_test.xfails.append('*')
-      msg = output
+      if result is lit.Test.PASS:
+        return lit.Test.XPASS, output
+      if output.find(xfail.group(1).strip()) != -1:
+        return lit.Test.XFAIL, output
 
     return result, msg
 
