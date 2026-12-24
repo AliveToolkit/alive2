@@ -121,13 +121,24 @@ class Alive2Test(TestFormat):
     out, err, exitCode = lit.util.executeCommand(cmd)
     output = out + err
 
-    xfail = self.regex_xfail.search(input)
-    if xfail != None and output.find(xfail.group(1)) != -1:
-      return lit.Test.XFAIL, ''
-
+    # An inconclusive run says nothing about whether an XFAIL is stale.
     if is_timeout(output) or is_incomplete(output):
       return lit.Test.PASS, ''
 
+    result, msg = self.check_output(input, output, exitCode, clang_tv)
+
+    xfail = self.regex_xfail.search(input)
+    if xfail is not None:
+      if result is lit.Test.PASS:
+        return lit.Test.XPASS, output
+      if output.find(xfail.group(1).strip()) != -1:
+        return lit.Test.XFAIL, output
+
+    return result, msg
+
+
+  # Checks the output against the test's expectations, ignoring any XFAIL.
+  def check_output(self, input, output, exitCode, clang_tv):
     # allow multiple 'CHECK: ..'
     chks = self.regex_check.findall(input)
     for chk in chks:
@@ -145,8 +156,7 @@ class Alive2Test(TestFormat):
       return lit.Test.FAIL, output
 
     expect_err = self.regex_errs.search(input)
-    if expect_err is None and xfail is None and len(chks) == 0 and \
-       len(chk_not) == 0:
+    if expect_err is None and len(chks) == 0 and len(chk_not) == 0:
       # If there's no other test, correctness of the transformation should be
       # checked.
       if exitCode == 0 and output.find(ok_string) != -1 and \

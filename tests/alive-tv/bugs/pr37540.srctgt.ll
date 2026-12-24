@@ -1,5 +1,4 @@
 ; https://bugs.llvm.org/show_bug.cgi?id=37540
-; To check this, !nonnull support is needed
 
 define i1 @src(ptr %arg, i1 %arg2) {
     br i1 %arg2, label %bb1, label %bb2
@@ -27,5 +26,5 @@ bb2:                                              ; preds = %0
   ret i1 false
 }
 
-; XFAIL: Unsupported metadata: 11
+; ERROR: Value mismatch
 ; SKIP-IDENTITY
