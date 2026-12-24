@@ -5466,6 +5466,59 @@ unique_ptr<Instr> VectorSplice::dup(Function &f, const string &suffix) const {
 }
 
 
+vector<Value*> VPMask::operands() const {
+  return { mask, evl };
+}
+
+bool VPMask::propagatesPoison() const {
+  return false;
+}
+
+bool VPMask::hasSideEffects() const {
+  return false;
+}
+
+void VPMask::rauw(const Value &what, Value &with) {
+  RAUW(mask);
+  RAUW(evl);
+}
+
+void VPMask::print(ostream &os) const {
+  os << getName() << " = vp.mask " << *mask << ", " << *evl;
+}
+
+StateValue VPMask::toSMT(State &s) const {
+  auto &m = s[*mask];
+  auto &len = s[*evl];
+  auto vty = getType().getAsAggregateType();
+  unsigned n = vty->numElementsConst();
+
+  // evl > n yields poison
+  expr len_np = len.non_poison && len.value.ule(n);
+
+  vector<StateValue> vals;
+  for (unsigned i = 0; i != n; ++i) {
+    auto lane = vty->extract(m, i);
+    expr enabled = len.value.ugt(i);
+    vals.emplace_back(expr::mkIf(enabled, lane.value, expr::mkUInt(0, 1)),
+                      len_np && enabled.implies(lane.non_poison));
+  }
+  return vty->aggregateVals(vals);
+}
+
+expr VPMask::getTypeConstraints(const Function &f) const {
+  return Value::getTypeConstraints() &&
+         getType().enforceVectorType() &&
+         getType().enforceIntOrVectorType(1) &&
+         getType() == mask->getType() &&
+         evl->getType().enforceIntType(32);
+}
+
+unique_ptr<Instr> VPMask::dup(Function &f, const string &suffix) const {
+  return make_unique<VPMask>(getType(), getName() + suffix, *mask, *evl);
+}
+
+
 const ConversionOp* isCast(ConversionOp::Op op, const Value &v) {
   auto c = dynamic_cast<const ConversionOp*>(&v);
   return (c && c->getOp() == op) ? c : nullptr;

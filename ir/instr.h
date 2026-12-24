@@ -1417,6 +1417,25 @@ public:
 };
 
 
+class VPMask final : public Instr {
+  Value *mask, *evl;
+
+public:
+  VPMask(Type &type, std::string &&name, Value &mask, Value &evl)
+    : Instr(type, std::move(name)), mask(&mask), evl(&evl) {}
+
+  std::vector<Value*> operands() const override;
+  bool propagatesPoison() const override;
+  bool hasSideEffects() const override;
+  void rauw(const Value &what, Value &with) override;
+  void print(std::ostream &os) const override;
+  StateValue toSMT(State &s) const override;
+  smt::expr getTypeConstraints(const Function &f) const override;
+  std::unique_ptr<Instr>
+    dup(Function &f, const std::string &suffix) const override;
+};
+
+
 const ConversionOp *isCast(ConversionOp::Op op, const Value &v);
 Value *isNoOp(const Value &v);
 }
