@@ -1908,6 +1908,12 @@ expr Memory::CallState::writes(unsigned idx) const {
   return writes_block.extract(idx, idx) == 1;
 }
 
+// Blocks can only grow, so size 0 means that the size doesn't change
+expr Memory::CallState::getSize(unsigned bid) const {
+  return bid < non_local_sizes.size() ? non_local_sizes[bid]
+                                      : expr::mkUInt(0, bits_size_t);
+}
+
 Memory::CallState Memory::CallState::mkIf(const expr &cond,
                                           const CallState &then,
                                           const CallState &els) {
@@ -1915,6 +1921,7 @@ Memory::CallState Memory::CallState::mkIf(const expr &cond,
   auto then_sz = then.non_local_block_val.size();
   auto else_sz = els.non_local_block_val.size();
 
+  // blocks without a value aren't written (cf. writes_block), so any value works
   ret.non_local_block_val.resize(max(then_sz, else_sz));
   for (size_t i = 0, e = max(then_sz, else_sz); i != e; ++i) {
     if (i >= then_sz) {
@@ -1928,18 +1935,12 @@ Memory::CallState Memory::CallState::mkIf(const expr &cond,
     }
   }
 
-  then_sz = then.non_local_sizes.size();
-  else_sz = els.non_local_sizes.size();
-  ret.non_local_sizes.resize(max(then_sz, else_sz));
-  for (size_t i = has_null_block; i < max(then_sz, else_sz); ++i) {
-    if (i >= then_sz) {
-      ret.non_local_sizes[i] = els.non_local_sizes[i];
-    } else if (i >= else_sz) {
-      ret.non_local_sizes[i] = then.non_local_sizes[i];
-    } else {
-      ret.non_local_sizes[i] =
-        expr::mkIf(cond, then.non_local_sizes[i], els.non_local_sizes[i]);
-    }
+  // Unlike block values, sizes aren't guarded by writes_block. Hence we can't use
+  // the size of the other call if one of them doesn't change sizes.
+  ret.non_local_sizes.resize(max(then.non_local_sizes.size(),
+                                 els.non_local_sizes.size()));
+  for (size_t i = skip_null(); i < ret.non_local_sizes.size(); ++i) {
+    ret.non_local_sizes[i] = expr::mkIf(cond, then.getSize(i), els.getSize(i));
   }
 
   ret.writes_block = expr::mkIf(cond, then.writes_block, els.writes_block);
@@ -1952,18 +1953,17 @@ Memory::CallState Memory::CallState::mkIf(const expr &cond,
 
 expr Memory::CallState::operator==(const CallState &rhs) const {
   expr ret = non_local_liveness == rhs.non_local_liveness;
-  if (non_local_block_val.size() == rhs.non_local_block_val.size()) {
-    for (unsigned i = 0, e = non_local_block_val.size(); i != e; ++i) {
-      ret &= non_local_block_val[i] == rhs.non_local_block_val[i];
-    }
-  } else {
-    return false;
+
+  // If a block has a value in just one of the states, the other state doesn't
+  // write to it. The comparison of writes_block below is sufficient.
+  for (size_t i = 0, e = min(non_local_block_val.size(),
+                             rhs.non_local_block_val.size()); i != e; ++i) {
+    ret &= non_local_block_val[i] == rhs.non_local_block_val[i];
   }
 
-  assert(non_local_sizes.size() == rhs.non_local_sizes.size());
-  for (size_t i = 0, e = non_local_sizes.size(); i != e; ++i) {
-    if (non_local_sizes[i].isValid())
-      ret &= non_local_sizes[i] == rhs.non_local_sizes[i];
+  for (size_t i = 0, e = max(non_local_sizes.size(),
+                             rhs.non_local_sizes.size()); i != e; ++i) {
+    ret &= getSize(i) == rhs.getSize(i);
   }
 
   ret &= writes_block == rhs.writes_block;
@@ -1996,13 +1996,13 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
     return st;
   }
 
-  st.non_local_sizes.resize(num_nonlocals_src);
-  for (unsigned bid = skip_null(); bid < num_nonlocals_src; ++bid) {
+  if (!access.canWrite(MemoryAccess::Other).isFalse())
+    st.non_local_sizes.resize(num_nonlocals_src, expr::mkUInt(0, bits_size_t));
+  for (unsigned bid = skip_null(); bid < st.non_local_sizes.size(); ++bid) {
     Pointer p(*this, bid, false);
     if (!p.isGrowableAlloc().isFalse()) {
       expr max_size = p.blockMaxSize();
       expr new_size = expr::mkFreshVar("new_blk_size", max_size);
-      state->addAxiom(new_size.uge(p.blockSize()));
       state->addAxiom(new_size.ule(max_size));
       st.non_local_sizes[bid] = std::move(new_size);
     }
@@ -2069,12 +2069,16 @@ void Memory::setState(const Memory::CallState &st,
   if (access.canWriteSomething().isFalse())
     return;
 
+  // The call doesn't write in src. If tgt dropped the memory attributes, the
+  // function still doesn't write.
+  if (st.non_local_block_val.empty())
+    return;
+
   // 1) Havoc memory
 
   expr only_write_inaccess = access.canOnlyWrite(MemoryAccess::Inaccessible);
   if (!only_write_inaccess.isFalse()) {
     assert(inaccessible_bid != -1u);
-    assert(st.non_local_block_val.size() >= 1);
     unsigned bid = getInaccessibleBid(inaccessible_bid);
     assert(non_local_block_val[bid].undef.empty());
     auto &cur_val = non_local_block_val[bid].val;
@@ -2127,7 +2131,7 @@ void Memory::setState(const Memory::CallState &st,
         stores.second = false;
       }
     }
-    assert(written_blocks == 0 || idx == written_blocks);
+    assert(idx == written_blocks);
   }
 
   stored_pointers[get_fncallmem_bid()].second = true;
@@ -2154,13 +2158,16 @@ void Memory::setState(const Memory::CallState &st,
 
   // TODO: function calls can also free local objects passed by argument
 
-  for (unsigned bid = skip_null(); bid < num_nonlocals_src; ++bid) {
+  for (unsigned bid = skip_null(); bid < st.non_local_sizes.size(); ++bid) {
     Pointer p(*this, bid, false);
     expr growable = p.isGrowableAlloc() && access.canWrite(MemoryAccess::Other);
-    if (!growable.isFalse())
+    if (!growable.isFalse()) {
+      // functions can increase the size of a block, but cannot shrink it
+      expr size = p.blockSize();
       non_local_blk_size.replace(
         p.getShortBid(),
-        expr::mkIf(growable, st.non_local_sizes[bid], p.blockSize()));
+        expr::mkIf(growable, size.umax(st.non_local_sizes[bid]), size));
+    }
   }
 
   // TODO: havoc local blocks

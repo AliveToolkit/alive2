@@ -105,7 +105,7 @@ public:
 class UnaryOp final : public Instr {
 public:
   enum Op {
-    Copy, BitReverse, BSwap, Ctpop, IsConstant, FFS
+    Copy, BitReverse, BSwap, Ctpop, IsConstant, FFS, OrcB
   };
 
 private:
@@ -1405,6 +1405,25 @@ public:
       dir(dir) {}
 
   Dir getDir() const { return dir; }
+  std::vector<Value*> operands() const override;
+  bool propagatesPoison() const override;
+  bool hasSideEffects() const override;
+  void rauw(const Value &what, Value &with) override;
+  void print(std::ostream &os) const override;
+  StateValue toSMT(State &s) const override;
+  smt::expr getTypeConstraints(const Function &f) const override;
+  std::unique_ptr<Instr>
+    dup(Function &f, const std::string &suffix) const override;
+};
+
+
+class VPMask final : public Instr {
+  Value *mask, *evl;
+
+public:
+  VPMask(Type &type, std::string &&name, Value &mask, Value &evl)
+    : Instr(type, std::move(name)), mask(&mask), evl(&evl) {}
+
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
   bool hasSideEffects() const override;

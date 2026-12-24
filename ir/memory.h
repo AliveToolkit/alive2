@@ -284,12 +284,16 @@ public:
 
   // TODO: missing local_* equivalents
   class CallState {
+    // These vectors may be shorter than the number of blocks (or empty).
+    // Missing blocks aren't modified by the call.
     std::vector<smt::expr> non_local_block_val;
     std::vector<smt::expr> non_local_sizes;
     smt::expr non_local_liveness;
     smt::expr writes_block;
     smt::expr writes_args;
     smt::expr frees_block;
+
+    smt::expr getSize(unsigned bid) const;
 
   public:
     smt::expr writes(unsigned idx) const;
