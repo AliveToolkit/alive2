@@ -17,6 +17,7 @@
 #include "llvm/IR/InstVisitor.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicsRISCV.h"
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/ModRef.h"
@@ -892,7 +893,8 @@ public:
     case llvm::Intrinsic::arithmetic_fence:
     case llvm::Intrinsic::expect:
     case llvm::Intrinsic::expect_with_probability:
-    case llvm::Intrinsic::is_constant: {
+    case llvm::Intrinsic::is_constant:
+    case llvm::Intrinsic::riscv_orc_b: {
       PARSE_UNOP();
       addNoundefAssumes(i, {val});
       UnaryOp::Op op;
@@ -905,6 +907,7 @@ public:
       case llvm::Intrinsic::expect_with_probability:
         op = UnaryOp::Copy; break;
       case llvm::Intrinsic::is_constant: op = UnaryOp::IsConstant; break;
+      case llvm::Intrinsic::riscv_orc_b: op = UnaryOp::OrcB; break;
       default: UNREACHABLE();
       }
       ret = make_unique<UnaryOp>(*ty, value_name(i), *val, op);

@@ -1027,6 +1027,7 @@ bool UnaryOp::propagatesPoison() const {
   case BSwap:
   case Ctpop:
   case FFS:
+  case OrcB:
     return true;
   case IsConstant: return false;
   }
@@ -1053,6 +1054,7 @@ void UnaryOp::print(ostream &os) const {
   case Ctpop:       str = "ctpop "; break;
   case IsConstant:  str = "is.constant "; break;
   case FFS:         str = "ffs "; break;
+  case OrcB:        str = "orc.b "; break;
   }
 
   os << getName() << " = " << str << *val;
@@ -1095,6 +1097,18 @@ StateValue UnaryOp::toSMT(State &s) const {
       return { v.cttz(expr::mkInt(-1, v)) + expr::mkUInt(1, v), expr(np) };
     };
     break;
+  case OrcB:
+    // each byte becomes 0xff if any of its bits is set, and 0 otherwise
+    fn = [](auto &v, auto np) -> StateValue {
+      expr res;
+      for (unsigned i = 0, bw = v.bits(); i < bw; i += 8) {
+        auto byte = v.extract(i + 7, i);
+        auto set = expr::mkIf(byte == 0, byte, expr::mkInt(-1, byte));
+        res = i ? set.concat(res) : std::move(set);
+      }
+      return { std::move(res), expr(np) };
+    };
+    break;
   }
 
   auto &v = s[*val];
@@ -1128,6 +1142,12 @@ expr UnaryOp::getTypeConstraints(const Function &f) const {
   case FFS:
     instrconstr &= getType().enforceIntOrVectorType();
     break;
+  case OrcB: {
+    auto sz = getType().sizeVar();
+    instrconstr &= getType().enforceIntType() &&
+                   sz.urem(expr::mkUInt(8, sz)) == 0;
+    break;
+  }
   case IsConstant:
     instrconstr = getType().enforceIntType(1);
     break;
