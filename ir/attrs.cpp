@@ -674,19 +674,22 @@ ostream& operator<<(std::ostream &os, const TailCallInfo &tci) {
 }
 
 void TailCallInfo::check(State &s, const Instr &i,
-                         const vector<PtrInput> &args) const {
+                         const vector<PtrInput> &args, const expr *size) const {
   if (type == TailCallInfo::None)
     return;
+
+  // the callee doesn't access any memory if size == 0
+  expr accesses_mem = size ? *size != 0 : expr(true);
 
   // Cannot access allocas, va_args, or byval arguments from the caller.
   // Exception: alloca or byval arg may be passed to the callee as byval
   for (const auto &arg : args) {
     Pointer ptr(s.getMemory(), arg.val.value);
     // if the ptr is poison, it can be replaced by an alloca
-    s.addUB(arg.val.non_poison &&
+    s.addUB(accesses_mem.implies(arg.val.non_poison &&
       (ptr.isStackAllocated() || ptr.isByval()).implies(arg.byval != 0) &&
       true // TODO: check for !var_args
-    );
+    ));
   }
 
   if (type != TailCallInfo::MustTail)
