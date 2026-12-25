@@ -10,8 +10,6 @@
 #include "tools/transform.h"
 #include "util/parallel.h"
 #include "util/stopwatch.h"
-#include "util/version.h"
-#include "llvm/ADT/Any.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -22,7 +20,6 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <random>
 #include <signal.h>
 #include <sstream>
 #include <unistd.h>

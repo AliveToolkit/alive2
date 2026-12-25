@@ -5,7 +5,6 @@
 #include "llvm_util/utils.h"
 #include "ir/function.h"
 #include "ir/instr.h"
-#include "llvm/IR/Constants.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include <vector>
@@ -360,6 +359,7 @@ static bool implict_attrs_(llvm::LibFunc libfn, FnAttrs &attrs,
   case llvm::LibFunc_frexpf:
   case llvm::LibFunc_frexpl:
     attrs.set(FnAttrs::WillReturn);
+    attrs.mem.setCanOnlyWrite(MemoryAccess::Args);
     [[fallthrough]];
   case llvm::LibFunc_putc:
   case llvm::LibFunc_putc_unlocked:

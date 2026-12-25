@@ -1,4 +1,4 @@
-; TEST-ARGS: -src-unroll=2 -tgt-unroll=2
+; TEST-ARGS: -src-unroll=2 -tgt-unroll=2 -disable-undef-input
 ; https://bugs.llvm.org/show_bug.cgi?id=36437
 ; Bound the # of iterations to 2, because the problematic execution
 ; happens at the second iteration.

@@ -7,7 +7,6 @@
 #include "ir/type.h"
 #include "smt/expr.h"
 #include "smt/exprs.h"
-#include "smt/solver.h"
 #include "util/compiler.h"
 #include "util/config.h"
 #include <algorithm>
@@ -1028,6 +1027,7 @@ bool UnaryOp::propagatesPoison() const {
   case BSwap:
   case Ctpop:
   case FFS:
+  case OrcB:
     return true;
   case IsConstant: return false;
   }
@@ -1054,6 +1054,7 @@ void UnaryOp::print(ostream &os) const {
   case Ctpop:       str = "ctpop "; break;
   case IsConstant:  str = "is.constant "; break;
   case FFS:         str = "ffs "; break;
+  case OrcB:        str = "orc.b "; break;
   }
 
   os << getName() << " = " << str << *val;
@@ -1096,6 +1097,18 @@ StateValue UnaryOp::toSMT(State &s) const {
       return { v.cttz(expr::mkInt(-1, v)) + expr::mkUInt(1, v), expr(np) };
     };
     break;
+  case OrcB:
+    // each byte becomes 0xff if any of its bits is set, and 0 otherwise
+    fn = [](auto &v, auto np) -> StateValue {
+      expr res;
+      for (unsigned i = 0, bw = v.bits(); i < bw; i += 8) {
+        auto byte = v.extract(i + 7, i);
+        auto set = expr::mkIf(byte == 0, byte, expr::mkInt(-1, byte));
+        res = i ? set.concat(res) : std::move(set);
+      }
+      return { std::move(res), expr(np) };
+    };
+    break;
   }
 
   auto &v = s[*val];
@@ -1129,6 +1142,12 @@ expr UnaryOp::getTypeConstraints(const Function &f) const {
   case FFS:
     instrconstr &= getType().enforceIntOrVectorType();
     break;
+  case OrcB: {
+    auto sz = getType().sizeVar();
+    instrconstr &= getType().enforceIntType() &&
+                   sz.urem(expr::mkUInt(8, sz)) == 0;
+    break;
+  }
   case IsConstant:
     instrconstr = getType().enforceIntType(1);
     break;
@@ -4546,19 +4565,20 @@ StateValue Memset::toSMT(State &s) const {
 
   uint64_t n;
   expr vptr;
-  if (vbytes.isUInt(n) && n > 0) {
+  // if align > 1, ptr can't be poison even if bytes=0 as the address must be
+  // aligned regardless
+  if (align > 1 || (vbytes.isUInt(n) && n > 0)) {
     vptr = s.getWellDefinedPtr(*ptr);
   } else {
     auto &sv_ptr = s[*ptr];
     auto &sv_ptr2 = s[*ptr];
-    // can't be poison even if bytes=0 as address must be aligned regardless
-    s.addGuardableUB(expr(sv_ptr.non_poison));
-    // disallow undef ptrs
-    s.addGuardableUB((vbytes != 0).implies(sv_ptr.value == sv_ptr2.value));
+    // disallow poison & undef ptrs
+    s.addGuardableUB((vbytes != 0).implies(sv_ptr.non_poison &&
+                                           sv_ptr.value == sv_ptr2.value));
     vptr = sv_ptr.value;
   }
   check_can_store(s, vptr);
-  tci.check(s, *this, { vptr });
+  tci.check(s, *this, { vptr }, &vbytes);
 
   s.getMemory().memset(vptr, s[*val].zextOrTrunc(8), vbytes, align,
                        s.getUndefVars());
@@ -4620,7 +4640,7 @@ StateValue MemsetPattern::toSMT(State &s) const {
   auto &vbytes = s.getAndAddPoisonUB(*bytes, true).value;
   check_can_store(s, vptr);
   check_can_load(s, vpattern);
-  tci.check(s, *this, { vptr });
+  tci.check(s, *this, { vptr, vpattern }, &vbytes);
 
   s.getMemory().memset_pattern(vptr, vpattern, vbytes, pattern_length);
   return {};
@@ -4703,7 +4723,7 @@ StateValue Memcpy::toSMT(State &s) const {
 
   check_can_load(s, vsrc);
   check_can_store(s, vdst);
-  tci.check(s, *this, { vsrc, vdst });
+  tci.check(s, *this, { vsrc, vdst }, &vbytes);
 
   s.getMemory().memcpy(vdst, vsrc, vbytes, align_dst, align_src, move);
   return {};
@@ -4753,16 +4773,15 @@ void Memcmp::print(ostream &os) const {
 }
 
 StateValue Memcmp::toSMT(State &s) const {
-  auto &stptr1 = s[*ptr1];
-  auto &stptr2 = s[*ptr2];
-  auto &[vptr1, np1] = stptr1;
-  auto &[vptr2, np2] = stptr2;
+  auto &[vptr1, np1] = s[*ptr1];
+  auto &[vptr2, np2] = s[*ptr2];
   auto &vnum = s.getAndAddPoisonUB(*num).value;
   s.addGuardableUB((vnum != 0).implies(np1 && np2));
 
   check_can_load(s, vptr1);
   check_can_load(s, vptr2);
-  tci.check(s, *this, { stptr1, stptr2 });
+  // use vptr1/2 here as we already added guardable UB for np1/2
+  tci.check(s, *this, { vptr1, vptr2 }, &vnum);
 
   Pointer p1(s.getMemory(), vptr1), p2(s.getMemory(), vptr2);
   // memcmp can be optimized to load & icmps, and it requires this
@@ -5462,6 +5481,59 @@ expr VectorSplice::getTypeConstraints(const Function &f) const {
 unique_ptr<Instr> VectorSplice::dup(Function &f, const string &suffix) const {
   return make_unique<VectorSplice>(getType(), getName() + suffix,
                                    *v1, *v2, *offset, dir);
+}
+
+
+vector<Value*> VPMask::operands() const {
+  return { mask, evl };
+}
+
+bool VPMask::propagatesPoison() const {
+  return false;
+}
+
+bool VPMask::hasSideEffects() const {
+  return false;
+}
+
+void VPMask::rauw(const Value &what, Value &with) {
+  RAUW(mask);
+  RAUW(evl);
+}
+
+void VPMask::print(ostream &os) const {
+  os << getName() << " = vp.mask " << *mask << ", " << *evl;
+}
+
+StateValue VPMask::toSMT(State &s) const {
+  auto &m = s[*mask];
+  auto &len = s[*evl];
+  auto vty = getType().getAsAggregateType();
+  unsigned n = vty->numElementsConst();
+
+  // evl > n yields poison
+  expr len_np = len.non_poison && len.value.ule(n);
+
+  vector<StateValue> vals;
+  for (unsigned i = 0; i != n; ++i) {
+    auto lane = vty->extract(m, i);
+    expr enabled = len.value.ugt(i);
+    vals.emplace_back(expr::mkIf(enabled, lane.value, expr::mkUInt(0, 1)),
+                      len_np && enabled.implies(lane.non_poison));
+  }
+  return vty->aggregateVals(vals);
+}
+
+expr VPMask::getTypeConstraints(const Function &f) const {
+  return Value::getTypeConstraints() &&
+         getType().enforceVectorType() &&
+         getType().enforceIntOrVectorType(1) &&
+         getType() == mask->getType() &&
+         evl->getType().enforceIntType(32);
+}
+
+unique_ptr<Instr> VPMask::dup(Function &f, const string &suffix) const {
+  return make_unique<VPMask>(getType(), getName() + suffix, *mask, *evl);
 }
 
 

@@ -4,7 +4,6 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "ir/attrs.h"
-#include "ir/state_value.h"
 #include "smt/expr.h"
 #include "smt/exprs.h"
 #include <ostream>
