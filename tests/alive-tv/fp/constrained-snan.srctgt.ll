@@ -1,0 +1,55 @@
+; constrained operations quiet signaling NaNs
+
+define double @src_fadd() {
+  %r = call double @llvm.experimental.constrained.fadd.f64(double 0x7FF0000000000001, double 1.0, metadata !"round.tonearest", metadata !"fpexcept.ignore")
+  ret double %r
+}
+
+define double @tgt_fadd() {
+  ret double 0x7FF8000000000001
+}
+
+define double @src_sqrt() {
+  %r = call double @llvm.experimental.constrained.sqrt.f64(double 0x7FF0000000000001, metadata !"round.tonearest", metadata !"fpexcept.ignore")
+  ret double %r
+}
+
+define double @tgt_sqrt() {
+  ret double 0x7FF8000000000001
+}
+
+define double @src_fma() {
+  %r = call double @llvm.experimental.constrained.fma.f64(double 1.0, double 1.0, double 0x7FF0000000000001, metadata !"round.tonearest", metadata !"fpexcept.ignore")
+  ret double %r
+}
+
+define double @tgt_fma() {
+  ret double 0x7FF8000000000001
+}
+
+define double @src_minimum() {
+  %r = call double @llvm.experimental.constrained.minimum.f64(double 0x7FF0000000000001, double 1.0, metadata !"fpexcept.ignore")
+  ret double %r
+}
+
+define double @tgt_minimum() {
+  ret double 0x7FF8000000000001
+}
+
+define double @src_fpext() {
+  %r = call double @llvm.experimental.constrained.fpext.f64.f32(float 0x7FF4000000000000, metadata !"fpexcept.ignore")
+  ret double %r
+}
+
+define double @tgt_fpext() {
+  ret double 0x7FFC000000000000
+}
+
+define float @src_fptrunc() {
+  %r = call float @llvm.experimental.constrained.fptrunc.f32.f64(double 0x7FF4000000000000, metadata !"round.tonearest", metadata !"fpexcept.ignore")
+  ret float %r
+}
+
+define float @tgt_fptrunc() {
+  ret float 0x7FFC000000000000
+}
