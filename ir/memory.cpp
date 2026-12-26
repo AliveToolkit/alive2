@@ -1540,7 +1540,7 @@ void Memory::mkNonlocalValAxioms(const expr &block) const {
   if (has_fncall) {
     // initial memory cannot contain a pointer to fncall mem block.
     if (is_fncall_mem(upperbid)) {
-      upperbid--;
+      upperbid = get_fncallmem_bid() - 1;
     } else if (has_write_fncall && !num_inaccessiblememonly_fns) {
       assert(!state->isSource()); // target-only glb vars exist
       bid_cond = bid != get_fncallmem_bid();
