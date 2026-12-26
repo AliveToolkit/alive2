@@ -52,6 +52,10 @@ FpRoundingMode parse_rounding(llvm::Instruction &i) {
   }
 }
 
+bool is_constrained(llvm::Instruction &i) {
+  return isa<llvm::ConstrainedFPIntrinsic>(&i);
+}
+
 FpExceptionMode parse_exceptions(llvm::Instruction &i) {
   auto *fp = dyn_cast<llvm::ConstrainedFPIntrinsic>(&i);
   if (!fp || !fp->getExceptionBehavior().has_value())
@@ -1008,7 +1012,7 @@ public:
       }
       ret = make_unique<FpTernaryOp>(*ty, value_name(i), *a, *b, *c, op,
                                      parse_fmath(i), parse_rounding(i),
-                                     parse_exceptions(i));
+                                     parse_exceptions(i), is_constrained(i));
       break;
     }
     case llvm::Intrinsic::copysign:
@@ -1049,7 +1053,8 @@ public:
       default: UNREACHABLE();
       }
       ret = make_unique<FpBinOp>(*ty, value_name(i), *a, *b, op, parse_fmath(i),
-                                 parse_rounding(i), parse_exceptions(i));
+                                 parse_rounding(i), parse_exceptions(i),
+                                 is_constrained(i));
       break;
     }
     case llvm::Intrinsic::canonicalize:
@@ -1096,7 +1101,8 @@ public:
       default: UNREACHABLE();
       }
       ret = make_unique<FpUnaryOp>(*ty, value_name(i), *val, op, parse_fmath(i),
-                                   parse_rounding(i), parse_exceptions(i));
+                                   parse_rounding(i), parse_exceptions(i),
+                                   is_constrained(i));
       break;
     }
     case llvm::Intrinsic::frexp:
@@ -1154,7 +1160,8 @@ public:
       }
       ret = make_unique<FpConversionOp>(*ty, value_name(i), *val, op,
                                         parse_rounding(i), parse_exceptions(i),
-                                        FpConversionOp::None, parse_fmath(i));
+                                        FpConversionOp::None, parse_fmath(i),
+                                        is_constrained(i));
       break;
     }
     case llvm::Intrinsic::experimental_constrained_fcmp:
@@ -1165,7 +1172,8 @@ public:
       auto *fcmp = cast<llvm::ConstrainedFPCmpIntrinsic>(&i);
       auto cond = parse_fcmp_cond(fcmp->getPredicate());
       ret = make_unique<FCmp>(*ty, value_name(i), cond, *a, *b, FastMathFlags(),
-                              parse_exceptions(i), fcmp->isSignaling());
+                              parse_exceptions(i), fcmp->isSignaling(),
+                              is_constrained(i));
       break;
     }
     case llvm::Intrinsic::is_fpclass:

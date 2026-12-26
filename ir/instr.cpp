@@ -676,7 +676,10 @@ void FpBinOp::print(ostream &os) const {
   case FMinimumnum: str = "fminimumnum "; break;
   case CopySign: str = "copysign "; break;
   }
-  os << getName() << " = " << str << fmath << *lhs << ", " << rhs->getName();
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << str << fmath << *lhs << ", " << rhs->getName();
   if (!rm.isDefault())
     os << ", rounding=" << rm;
   if (!ex.ignore())
@@ -1012,7 +1015,7 @@ expr FpBinOp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FpBinOp::dup(Function &f, const string &suffix) const {
   return make_unique<FpBinOp>(getType(), getName()+suffix, *lhs, *rhs, op,
-                              fmath, rm, ex);
+                              fmath, rm, ex, constrained);
 }
 
 
@@ -1213,7 +1216,10 @@ void FpUnaryOp::print(ostream &os) const {
   case Sqrt:         str = "sqrt "; break;
   }
 
-  os << getName() << " = " << str << fmath << *val;
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << str << fmath << *val;
   if (!rm.isDefault())
     os << ", rounding=" << rm;
   if (!ex.ignore())
@@ -1287,7 +1293,7 @@ expr FpUnaryOp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FpUnaryOp::dup(Function &f, const string &suffix) const {
   return make_unique<FpUnaryOp>(getType(), getName() + suffix, *val, op, fmath,
-                                rm, ex);
+                                rm, ex, constrained);
 }
 
 
@@ -1707,7 +1713,10 @@ void FpTernaryOp::print(ostream &os) const {
   case MulAdd: str = "fmuladd "; break;
   }
 
-  os << getName() << " = " << str << fmath << *a << ", " << *b << ", " << *c;
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << str << fmath << *a << ", " << *b << ", " << *c;
   if (!rm.isDefault())
     os << ", rounding=" << rm;
   if (!ex.ignore())
@@ -1764,7 +1773,7 @@ expr FpTernaryOp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FpTernaryOp::dup(Function &f, const string &suffix) const {
   return make_unique<FpTernaryOp>(getType(), getName() + suffix, *a, *b, *c, op,
-                                  fmath, rm, ex);
+                                  fmath, rm, ex, constrained);
 }
 
 
@@ -2011,9 +2020,10 @@ unique_ptr<Instr> ConversionOp::dup(Function &f, const string &suffix) const {
 
 FpConversionOp::FpConversionOp(Type &type, std::string &&name, Value &val,
                                Op op, FpRoundingMode rm, FpExceptionMode ex,
-                               unsigned flags, FastMathFlags fmath)
+                               unsigned flags, FastMathFlags fmath,
+                               bool constrained)
     : Instr(type, std::move(name)), val(&val), op(op), rm(rm), ex(ex),
-      flags(flags), fmath(fmath) {
+      constrained(constrained), flags(flags), fmath(fmath) {
   switch (op) {
   case UIntToFP:
     assert((flags & NNEG) == flags);
@@ -2063,7 +2073,10 @@ void FpConversionOp::print(ostream &os) const {
   case LRound:       str = "lround "; break;
   }
 
-  os << getName() << " = " << str;
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << str;
   if (flags & NNEG)
     os << "nneg ";
   if (!fmath.isNone())
@@ -2247,7 +2260,7 @@ expr FpConversionOp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FpConversionOp::dup(Function &f, const string &suffix) const {
   return make_unique<FpConversionOp>(getType(), getName() + suffix, *val, op,
-                                     rm, ex, flags, fmath);
+                                     rm, ex, flags, fmath, constrained);
 }
 
 
@@ -3156,8 +3169,10 @@ void FCmp::print(ostream &os) const {
   case TRUE:  condtxt = "true "; break;
   case FALSE: condtxt = "false "; break;
   }
-  os << getName() << " = fcmp " << fmath << condtxt << *a << ", "
-     << b->getName();
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << "fcmp " << fmath << condtxt << *a << ", " << b->getName();
   if (signaling)
     os << ", signaling";
   if (!ex.ignore())
@@ -3215,7 +3230,7 @@ expr FCmp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FCmp::dup(Function &f, const string &suffix) const {
   return make_unique<FCmp>(getType(), getName() + suffix, cond, *a, *b, fmath,
-                           ex, signaling);
+                           ex, signaling, constrained);
 }
 
 
