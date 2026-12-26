@@ -884,18 +884,21 @@ static StateValue fm_poison(State &s, expr a, const expr &ap,
 
 static StateValue fp_minmax(State &s, FpBinOp::Op op, const StateValue &a,
                             const StateValue &b, const Type &ty,
-                            FastMathFlags fmath, FpRoundingMode rm) {
+                            FastMathFlags fmath, FpRoundingMode rm,
+                            bool constrained) {
   bool is_min = op == FpBinOp::FMinnum || op == FpBinOp::FMinimum ||
                 op == FpBinOp::FMinimumnum;
   bool propagate_nan = op == FpBinOp::FMinimum || op == FpBinOp::FMaximum;
-  bool nsz = fmath.flags & FastMathFlags::NSZ;
+  bool is_minmaxnum = op == FpBinOp::FMinnum || op == FpBinOp::FMaxnum;
+  bool ieee2008 = is_minmaxnum && constrained;
+  bool nsz = ieee2008 || (fmath.flags & FastMathFlags::NSZ);
   fmath.flags &= ~FastMathFlags::NSZ;
   const FloatType &fpty = *ty.getAsFloatType();
 
   // minnum/maxnum with an sNaN operand may non-deterministically return NaN
   // or the other operand.
   expr any_snan = false;
-  if (op == FpBinOp::FMinnum || op == FpBinOp::FMaxnum)
+  if (is_minmaxnum)
     any_snan = fpty.isNaN(a.value, true) || fpty.isNaN(b.value, true);
 
   auto fn = [&](const expr &x, const expr &y, const expr &rm) {
@@ -986,7 +989,7 @@ StateValue FpBinOp::toSMT(State &s) const {
   }
 
   auto scalar = [&](const auto &a, const auto &b, const Type &ty) {
-    return minmax ? fp_minmax(s, op, a, b, ty, fmath, rm)
+    return minmax ? fp_minmax(s, op, a, b, ty, fmath, rm, constrained)
                   : fm_poison(s, a.value, a.non_poison, b.value, b.non_poison,
                               fn, ty, fmath, rm, bitwise);
   };
@@ -1519,7 +1522,8 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
 
   StateValue res = vals[0];
   for (unsigned i = 1; i < elems; ++i)
-    res = fp_minmax(s, bop, res, vals[i], getType(), fmath, rm);
+    res = fp_minmax(s, bop, res, vals[i], getType(), fmath, rm,
+                    /*constrained=*/false);
 
   // reduction order is non-deterministic. Every step may quiet a signaling NaN
   // operand or return it unchanged, so a signaling NaN element lets any element
