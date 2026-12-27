@@ -676,7 +676,10 @@ void FpBinOp::print(ostream &os) const {
   case FMinimumnum: str = "fminimumnum "; break;
   case CopySign: str = "copysign "; break;
   }
-  os << getName() << " = " << str << fmath << *lhs << ", " << rhs->getName();
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << str << fmath << *lhs << ", " << rhs->getName();
   if (!rm.isDefault())
     os << ", rounding=" << rm;
   if (!ex.ignore())
@@ -763,7 +766,7 @@ static StateValue fm_poison(State &s, expr a, const expr &ap, expr b,
                             function<expr(const expr&, const expr&,
                                           const expr&, const expr&)> fn,
                             const Type &from_ty, FastMathFlags fmath,
-                            FpRoundingMode rm, bool bitwise,
+                            FpRoundingMode rm, bool constrained, bool bitwise,
                             bool flags_in_only = false,
                             const Type *to_ty = nullptr, int nary = 3) {
   AndExpr non_poison;
@@ -851,7 +854,8 @@ static StateValue fm_poison(State &s, expr a, const expr &ap, expr b,
                            s.getFn().getFnAttrs().getFPDenormal(ty).output,
                            std::move(val),
                            /*mandatory=*/false);
-    val = ty.fromFloat(s, val, fpty, nary, a, b, c);
+    // constrained operations never return a signaling NaN
+    val = ty.fromFloat(s, val, fpty, nary, a, b, c, constrained);
   }
 
   return { std::move(val), non_poison() };
@@ -862,40 +866,45 @@ static StateValue fm_poison(State &s, expr a, const expr &ap, expr b,
                             function<expr(const expr&, const expr&,
                                           const expr&)> fn,
                             const Type &ty, FastMathFlags fmath,
-                            FpRoundingMode rm, bool bitwise,
+                            FpRoundingMode rm, bool constrained, bool bitwise,
                             bool flags_in_only = false,
                             const Type *to_ty = nullptr) {
   return fm_poison(s, std::move(a), ap, std::move(b), bp, expr(), expr(),
                    [fn](auto &a, auto &b, auto &c, auto &rm) {
                     return fn(a, b, rm);
-                   }, ty, fmath, rm, bitwise, flags_in_only, to_ty, 2);
+                   }, ty, fmath, rm, constrained, bitwise, flags_in_only,
+                   to_ty, 2);
 }
 
 static StateValue fm_poison(State &s, expr a, const expr &ap,
                             function<expr(const expr&, const expr&)> fn,
                             const Type &ty, FastMathFlags fmath,
-                            FpRoundingMode rm, bool bitwise,
+                            FpRoundingMode rm, bool constrained, bool bitwise,
                             bool flags_in_only = false,
                             const Type *to_ty = nullptr) {
   return fm_poison(s, std::move(a), ap, expr(), expr(), expr(), expr(),
                    [fn](auto &a, auto &b, auto &c, auto &rm) {return fn(a, rm);},
-                   ty, fmath, rm, bitwise, flags_in_only, to_ty, 1);
+                   ty, fmath, rm, constrained, bitwise, flags_in_only, to_ty,
+                   1);
 }
 
 static StateValue fp_minmax(State &s, FpBinOp::Op op, const StateValue &a,
                             const StateValue &b, const Type &ty,
-                            FastMathFlags fmath, FpRoundingMode rm) {
+                            FastMathFlags fmath, FpRoundingMode rm,
+                            bool constrained) {
   bool is_min = op == FpBinOp::FMinnum || op == FpBinOp::FMinimum ||
                 op == FpBinOp::FMinimumnum;
   bool propagate_nan = op == FpBinOp::FMinimum || op == FpBinOp::FMaximum;
-  bool nsz = fmath.flags & FastMathFlags::NSZ;
+  bool is_minmaxnum = op == FpBinOp::FMinnum || op == FpBinOp::FMaxnum;
+  bool ieee2008 = is_minmaxnum && constrained;
+  bool nsz = ieee2008 || (fmath.flags & FastMathFlags::NSZ);
   fmath.flags &= ~FastMathFlags::NSZ;
   const FloatType &fpty = *ty.getAsFloatType();
 
   // minnum/maxnum with an sNaN operand may non-deterministically return NaN
   // or the other operand.
   expr any_snan = false;
-  if (op == FpBinOp::FMinnum || op == FpBinOp::FMaxnum)
+  if (is_minmaxnum)
     any_snan = fpty.isNaN(a.value, true) || fpty.isNaN(b.value, true);
 
   auto fn = [&](const expr &x, const expr &y, const expr &rm) {
@@ -918,11 +927,13 @@ static StateValue fp_minmax(State &s, FpBinOp::Op op, const StateValue &a,
 
     if (any_snan.isFalse())
       return res;
-    expr pick_snan = any_snan && s.getFreshNondetVar("snanminmax", true);
+    expr pick_snan = any_snan;
+    if (!ieee2008)
+      pick_snan &= s.getFreshNondetVar("snanminmax", true);
     return expr::mkIf(pick_snan, expr::mkNaN(x), res);
   };
   return fm_poison(s, a.value, a.non_poison, b.value, b.non_poison, fn, ty,
-                   fmath, rm, false);
+                   fmath, rm, constrained, false);
 }
 
 StateValue FpBinOp::toSMT(State &s) const {
@@ -986,9 +997,9 @@ StateValue FpBinOp::toSMT(State &s) const {
   }
 
   auto scalar = [&](const auto &a, const auto &b, const Type &ty) {
-    return minmax ? fp_minmax(s, op, a, b, ty, fmath, rm)
+    return minmax ? fp_minmax(s, op, a, b, ty, fmath, rm, constrained)
                   : fm_poison(s, a.value, a.non_poison, b.value, b.non_poison,
-                              fn, ty, fmath, rm, bitwise);
+                              fn, ty, fmath, rm, constrained, bitwise);
   };
 
   auto &a = s[*lhs];
@@ -1015,7 +1026,7 @@ expr FpBinOp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FpBinOp::dup(Function &f, const string &suffix) const {
   return make_unique<FpBinOp>(getType(), getName()+suffix, *lhs, *rhs, op,
-                              fmath, rm, ex);
+                              fmath, rm, ex, constrained);
 }
 
 
@@ -1216,7 +1227,10 @@ void FpUnaryOp::print(ostream &os) const {
   case Sqrt:         str = "sqrt "; break;
   }
 
-  os << getName() << " = " << str << fmath << *val;
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << str << fmath << *val;
   if (!rm.isDefault())
     os << ", rounding=" << rm;
   if (!ex.ignore())
@@ -1266,7 +1280,8 @@ StateValue FpUnaryOp::toSMT(State &s) const {
 
   auto scalar = [&](const StateValue &v, const Type &ty) {
     return
-      fm_poison(s, v.value, v.non_poison, fn, ty, fmath, rm, bitwise, false);
+      fm_poison(s, v.value, v.non_poison, fn, ty, fmath, rm, constrained,
+                bitwise, false);
   };
 
   auto &v = s[*val];
@@ -1290,7 +1305,7 @@ expr FpUnaryOp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FpUnaryOp::dup(Function &f, const string &suffix) const {
   return make_unique<FpUnaryOp>(getType(), getName() + suffix, *val, op, fmath,
-                                rm, ex);
+                                rm, ex, constrained);
 }
 
 
@@ -1344,7 +1359,8 @@ StateValue FpUnaryOpVerticalZip::toSMT(State &s) const {
       val2 = std::move(v2);
       return v1;
     };
-    auto v1 = fm_poison(s, v.value, v.non_poison, fn2, ty, {}, {}, false);
+    auto v1 = fm_poison(s, v.value, v.non_poison, fn2, ty, {}, {}, false,
+                        false);
     return make_pair(std::move(v1),
                      StateValue(std::move(val2), expr(v.non_poison) ));
   };
@@ -1516,7 +1532,8 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
 
   StateValue res = vals[0];
   for (unsigned i = 1; i < elems; ++i)
-    res = fp_minmax(s, bop, res, vals[i], getType(), fmath, rm);
+    res = fp_minmax(s, bop, res, vals[i], getType(), fmath, rm,
+                    /*constrained=*/false);
 
   // reduction order is non-deterministic. Every step may quiet a signaling NaN
   // operand or return it unchanged, so a signaling NaN element lets any element
@@ -1710,7 +1727,10 @@ void FpTernaryOp::print(ostream &os) const {
   case MulAdd: str = "fmuladd "; break;
   }
 
-  os << getName() << " = " << str << fmath << *a << ", " << *b << ", " << *c;
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << str << fmath << *a << ", " << *b << ", " << *c;
   if (!rm.isDefault())
     os << ", rounding=" << rm;
   if (!ex.ignore())
@@ -1737,7 +1757,8 @@ StateValue FpTernaryOp::toSMT(State &s) const {
   auto scalar = [&](const StateValue &a, const StateValue &b,
                     const StateValue &c, const Type &ty) {
     return fm_poison(s, a.value, a.non_poison, b.value, b.non_poison,
-                     c.value, c.non_poison, fn, ty, fmath, rm, false);
+                     c.value, c.non_poison, fn, ty, fmath, rm, constrained,
+                     false);
   };
 
   auto &av = s[*a];
@@ -1767,7 +1788,7 @@ expr FpTernaryOp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FpTernaryOp::dup(Function &f, const string &suffix) const {
   return make_unique<FpTernaryOp>(getType(), getName() + suffix, *a, *b, *c, op,
-                                  fmath, rm, ex);
+                                  fmath, rm, ex, constrained);
 }
 
 
@@ -2014,9 +2035,10 @@ unique_ptr<Instr> ConversionOp::dup(Function &f, const string &suffix) const {
 
 FpConversionOp::FpConversionOp(Type &type, std::string &&name, Value &val,
                                Op op, FpRoundingMode rm, FpExceptionMode ex,
-                               unsigned flags, FastMathFlags fmath)
+                               unsigned flags, FastMathFlags fmath,
+                               bool constrained)
     : Instr(type, std::move(name)), val(&val), op(op), rm(rm), ex(ex),
-      flags(flags), fmath(fmath) {
+      constrained(constrained), flags(flags), fmath(fmath) {
   switch (op) {
   case UIntToFP:
     assert((flags & NNEG) == flags);
@@ -2066,7 +2088,10 @@ void FpConversionOp::print(ostream &os) const {
   case LRound:       str = "lround "; break;
   }
 
-  os << getName() << " = " << str;
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << str;
   if (flags & NNEG)
     os << "nneg ";
   if (!fmath.isNone())
@@ -2171,7 +2196,7 @@ StateValue FpConversionOp::toSMT(State &s) const {
         return v.float2Float(to_type.getAsFloatType()->getDummyFloat(), rm);
       };
       return fm_poison(s, sv.value, sv.non_poison, fn, from_type, fmath, rm,
-                       false, false, &to_type);
+                       constrained, false, false, &to_type);
     };
     break;
   }
@@ -2192,8 +2217,7 @@ StateValue FpConversionOp::toSMT(State &s) const {
       AndExpr np;
       np.add(sv.non_poison);
 
-      StateValue ret = to_type.isFloatType() ? round_value(s, rm, np, fn_rm)
-                                             : fn(val, to_type, rm.toSMT());
+      StateValue ret = round_value(s, rm, np, fn_rm);
       np.add(std::move(ret.non_poison));
 
       return {to_type.isFloatType() ? to_type.getAsFloatType()->fromFloat(
@@ -2250,7 +2274,7 @@ expr FpConversionOp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FpConversionOp::dup(Function &f, const string &suffix) const {
   return make_unique<FpConversionOp>(getType(), getName() + suffix, *val, op,
-                                     rm, ex, flags, fmath);
+                                     rm, ex, flags, fmath, constrained);
 }
 
 
@@ -2303,7 +2327,8 @@ StateValue Select::toSMT(State &s) const {
     return fm_poison(s, expr::mkIf(cond, a.value, b.value),
                      c.non_poison &&
                        expr::mkIf(cond, a.non_poison, b.non_poison),
-                     identity, ty, fmath, {}, true, /*flags_out_only=*/true);
+                     identity, ty, fmath, {}, false, true,
+                     /*flags_out_only=*/true);
   };
   return rec(av, bv, cv, getType(), cond->getType());
 }
@@ -3161,8 +3186,10 @@ void FCmp::print(ostream &os) const {
   case TRUE:  condtxt = "true "; break;
   case FALSE: condtxt = "false "; break;
   }
-  os << getName() << " = fcmp " << fmath << condtxt << *a << ", "
-     << b->getName();
+  os << getName() << " = ";
+  if (constrained)
+    os << "constrained_";
+  os << "fcmp " << fmath << condtxt << *a << ", " << b->getName();
   if (signaling)
     os << ", signaling";
   if (!ex.ignore())
@@ -3195,7 +3222,7 @@ StateValue FCmp::toSMT(State &s) const {
       }
     };
     auto [val, np] = fm_poison(s, a.value, a.non_poison, b.value, b.non_poison,
-                               cmp, ty, fmath, {}, false, true);
+                               cmp, ty, fmath, {}, false, false, true);
     return { val.toBVBool(), std::move(np) };
   };
 
@@ -3220,7 +3247,7 @@ expr FCmp::getTypeConstraints(const Function &f) const {
 
 unique_ptr<Instr> FCmp::dup(Function &f, const string &suffix) const {
   return make_unique<FCmp>(getType(), getName() + suffix, cond, *a, *b, fmath,
-                           ex, signaling);
+                           ex, signaling, constrained);
 }
 
 
@@ -3369,7 +3396,7 @@ StateValue Phi::toSMT(State &s) const {
   StateValue sv = *std::move(ret)();
   auto identity = [](const expr &x, auto &rm) { return x; };
   return fm_poison(s, sv.value, sv.non_poison, identity, getType(), fmath, {},
-                   true, /*flags_out_only=*/true);
+                   false, true, /*flags_out_only=*/true);
 }
 
 expr Phi::getTypeConstraints(const Function &f) const {
