@@ -198,10 +198,12 @@ class Memory {
   smt::FunctionExpr non_local_blk_kind;
 
   std::vector<std::pair<unsigned, bool>> byval_blks; /// <bid, is_const>
+  std::vector<smt::expr> escaped_byval; // whether each of byval_blks escaped
   AliasSet escaped_local_blks;
   AliasSet observed_addrs;
 
   void escape_helper(const smt::expr &ptr, bool escapes);
+  void escapeByval(const smt::expr &ptr, const smt::expr &is_ptr);
 
   bool hasEscapedLocals() const {
     return escaped_local_blks.numMayAlias(true) > 0;

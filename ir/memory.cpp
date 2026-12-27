@@ -1690,6 +1690,7 @@ void Memory::syncWithSrc(const Memory &src) {
 void Memory::markByVal(unsigned bid, bool is_const) {
   assert(is_globalvar(bid, false));
   byval_blks.emplace_back(bid, is_const);
+  escaped_byval.emplace_back(false);
 }
 
 expr Memory::mkInput(const char *name, const ParamAttrs &attrs0) {
@@ -1804,14 +1805,17 @@ Memory::mkFnRet(const char *name0, const vector<PtrInput> &ptr_inputs,
   auto alias = escaped_local_blks;
   alias.setMayAliasUpTo(false, max_nonlocal_bid);
 
-  for (auto [byval_bid, is_const] : byval_blks) {
-    expr equals_input = false;
+  // can only return byval ptrs passed as argument or that have escaped before
+  for (unsigned i = 0, e = byval_blks.size(); i != e; ++i) {
+    auto byval_bid = byval_blks[i].first;
+    Pointer byval(*this, byval_bid, false);
+    expr may_return = escaped_byval[i];
     for (auto &in : ptr_inputs) {
-      equals_input |= in.val.non_poison &&
-                      Pointer(*this, in.val.value).getBid() == byval_bid;
+      may_return |= in.val.non_poison &&
+                    Pointer(*this, in.val.value).refersToBlock(byval);
     }
-    nonlocal &= equals_input || bid != byval_bid;
-    if (equals_input.isFalse())
+    nonlocal &= may_return || bid != byval_bid;
+    if (may_return.isFalse())
       alias.setNoAlias(false, byval_bid);
   }
   ptr_alias.emplace(p.getBid(), std::move(alias));
@@ -2044,7 +2048,7 @@ void Memory::setState(const Memory::CallState &st,
             Pointer ptr(*this, ptr_in.val.value);
             modifies |= cond &&
                         !ptr.isNull() &&
-                        ptr.getBid() == bid;
+                        ptr.refersToBlock(Pointer(*this, bid, false));
             ++arg_idx;
           }
         }
@@ -2846,6 +2850,11 @@ Memory::refined(const Memory &other, bool fncall,
           block_alias.setMayAlias(false, bid);
           continue;
         }
+        // physical pointers may refer to any block
+        if (!p.isLogical().isTrue()) {
+          block_alias.setMayAliasUpTo(false, mem->numCurrentNonLocals() - 1);
+          continue;
+        }
         block_alias.unionWith(
           mem->computeAliasing(p, min_read_sz_expr, min_read_sz, false));
       }
@@ -2934,11 +2943,13 @@ Memory::refined(const Memory &other, bool fncall,
 
   // restrict refinement check to set of request blocks
   if (set_ptrs) {
+    Pointer block(*this, ptr_bid, expr::mkUInt(0, bits_for_offset));
     OrExpr c;
     for (auto set : {set_ptrs, set_ptrs2}) {
       for (auto &it: *set) {
         auto &ptr = it.val;
-        c.add(ptr.non_poison && Pointer(*this, ptr.value).getBid() == ptr_bid);
+        c.add(ptr.non_poison &&
+              Pointer(*this, ptr.value).refersToBlock(block));
       }
     }
     ret = c().implies(ret);
@@ -3057,10 +3068,23 @@ void Memory::escapeLocalPtr(const expr &ptr, const expr &is_ptr) {
   if (is_ptr.isFalse())
     return;
 
+  escapeByval(ptr, is_ptr);
   escape_helper(ptr, true);
 }
 
+void Memory::escapeByval(const expr &ptr, const expr &is_ptr) {
+  for (unsigned i = 0, e = byval_blks.size(); i != e; ++i) {
+    auto &escaped = escaped_byval[i];
+    if (!escaped.isTrue())
+      escaped |= is_ptr &&
+                 Pointer(*this, ptr)
+                   .refersToBlock(Pointer(*this, byval_blks[i].first, false));
+  }
+}
+
 void Memory::observesAddr(const Pointer &ptr, bool escapes) {
+  if (escapes)
+    escapeByval(ptr(), true);
   escape_helper(ptr(), escapes);
 }
 
@@ -3107,6 +3131,11 @@ Memory Memory::mkIf(const expr &cond, Memory &&then, Memory &&els) {
     = FunctionExpr::mkIf(cond, then.non_local_blk_size, els.non_local_blk_size);
   ret.non_local_blk_align.add(els.non_local_blk_align);
   ret.non_local_blk_kind.add(els.non_local_blk_kind);
+  assert(then.byval_blks == els.byval_blks);
+  for (size_t i = 0, e = ret.escaped_byval.size(); i != e; ++i) {
+    ret.escaped_byval[i] = expr::mkIf(cond, then.escaped_byval[i],
+                                      els.escaped_byval[i]);
+  }
   ret.escaped_local_blks.unionWith(els.escaped_local_blks);
   ret.observed_addrs.unionWith(els.observed_addrs);
 

@@ -113,6 +113,8 @@ public:
 
   smt::expr isOfBlock(const Pointer &block, const smt::expr &bytes,
                       bool is_phy) const;
+  // Whether the pointer (logical or physical) refers to the given block
+  smt::expr refersToBlock(const Pointer &block) const;
   smt::expr isInboundsOf(const Pointer &block, const smt::expr &bytes,
                          bool is_phy) const;
   smt::expr isInbounds(bool strict, bool max_size = false) const;

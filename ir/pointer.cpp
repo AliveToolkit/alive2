@@ -425,6 +425,17 @@ expr Pointer::isOfBlock(const Pointer &block, const expr &bytes,
          addr.ult(block_addr + block_size.zextOrTrunc(bits_ptr_address));
 }
 
+expr Pointer::refersToBlock(const Pointer &block) const {
+  expr is_log = isLogical();
+  expr log    = getBid() == block.getBid();
+  if (is_log.isTrue())
+    return log;
+
+  // physical pointers don't have a bid; must compare the address
+  expr one = expr::mkUInt(1, block.blockSizeOffsetT());
+  return expr::mkIf(is_log, log, isOfBlock(block, one, true));
+}
+
 expr Pointer::isInboundsOf(const Pointer &block, const expr &bytes0,
                            bool is_phy) const {
   assert(block.getOffset().isZero());
