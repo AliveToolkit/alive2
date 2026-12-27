@@ -1,12 +1,12 @@
 ; TEST-ARGS: -tgt-is-asm
 
-define half @src1(half %0) {
+define half @src1(half %0) strictfp {
   %2 = call half @llvm.experimental.constrained.fadd.f16(half 0.000000e+00, half %0, metadata !"round.tonearest", metadata !"fpexcept.ignore")
   ret half %2
 }
 
-define half @tgt1(half %0) {
-  %a5_3 = fadd half %0, 0.000000e+00
+define half @tgt1(half %0) strictfp {
+  %a5_3 = call half @llvm.experimental.constrained.fadd.f16(half %0, half 0.000000e+00, metadata !"round.tonearest", metadata !"fpexcept.ignore")
   ret half %a5_3
 }
 

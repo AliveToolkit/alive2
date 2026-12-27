@@ -1,4 +1,5 @@
 ; https://bugs.llvm.org/show_bug.cgi?id=41949 with minor fixes
+; ERROR: Value mismatch
 target datalayout = "E"
 
 define i32 @src(ptr %p) {
