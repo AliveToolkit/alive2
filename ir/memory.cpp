@@ -130,7 +130,6 @@ static expr mk_block_if(const expr &cond, expr then, expr els) {
 
 
 static unsigned next_local_bid;
-static unsigned next_byval_idx;
 static unsigned next_const_bid;
 static unsigned next_global_bid;
 static unsigned next_ptr_input;
@@ -1758,7 +1757,6 @@ void Memory::resetGlobals() {
   next_const_bid  = has_null_block;
   next_global_bid = has_null_block + num_consts_src;
   next_local_bid = 0;
-  next_byval_idx = 0;
   next_ptr_input = 0;
 }
 
@@ -2794,6 +2792,40 @@ expr Memory::blockValRefined(const Pointer &src, const Memory &tgt,
   }
 }
 
+// Refinement formulas check an arbitrary byte, whose index is existentially
+// quantified after the universal variables (e.g., src's non-determinism).
+// Hence, the index of the mismatching byte is a function of those variables.
+// This function replaces idx in the formula with such a function & returns it.
+//
+// It's sufficient to use the variables that appear in the formula. These
+// already exist at this point, even if not all have been registered as
+// quantified yet: the caller is responsible for quantifying undef afterwards.
+// Tgt's memory may depend on the variables of its previous function calls.
+//
+// idx must be a fresh variable. If an index was shared between formulas, it
+// would have to witness the mismatches of all of them (e.g., when a tgt call is
+// compared against multiple src calls).
+static expr mk_idx_function(expr &formula, const expr &idx, const State &src,
+                            const State &tgt, const set<expr> &undef) {
+  auto &quant_vars  = src.getQuantVars();
+  auto &nondet_vars = src.getNondetVars();
+  auto &fn_vars     = tgt.getFnQuantVars();
+
+  vector<expr> qvars;
+  for (auto &var : formula.vars()) {
+    if (quant_vars.count(var) || nondet_vars.count(var) ||
+        fn_vars.count(var) || undef.count(var))
+      qvars.emplace_back(var);
+  }
+  if (qvars.empty())
+    return idx;
+
+  auto name = string(idx.fn_name()) + "_fn";
+  expr fn = expr::mkUF(name.c_str(), qvars, idx);
+  formula = formula.subst(idx, fn);
+  return fn;
+}
+
 expr Memory::bytesRefined(const Pointer &src0, Memory &other,
                           const Pointer &tgt0, const expr &bytes,
                           set<expr> &undef) {
@@ -2831,9 +2863,6 @@ expr Memory::bytesRefined(const Pointer &src0, Memory &other,
 
   // The size is either large or not constant. Instead of unrolling, check an
   // arbitrary byte.
-  // The index must be unique per comparison. Otherwise, when a tgt call is
-  // compared against multiple src calls, a single index would have to witness
-  // the mismatches of all of them.
   unsigned idx_bits = Pointer::bitsShortOffset();
   if (const_size)
     idx_bits = min(idx_bits, ilog2_ceil(n / bytesz, false));
@@ -2849,24 +2878,7 @@ expr Memory::bytesRefined(const Pointer &src0, Memory &other,
                     .implies(refines);
   }
 
-  // The index is existentially quantified after the universal variables, so it
-  // is a function of those. We only need the ones used in the formula, which
-  // already exist at this point, though those in undef are only registered in
-  // tgt's state by the caller. Tgt's memory may depend on the variables of its
-  // previous function calls.
-  auto &quant_vars  = state->getQuantVars();
-  auto &nondet_vars = state->getNondetVars();
-  auto &fn_vars     = other.state->getFnQuantVars();
-  vector<expr> qvars;
-  for (auto &var : refines.vars()) {
-    if (quant_vars.count(var) || nondet_vars.count(var) ||
-        fn_vars.count(var) || undef.count(var))
-      qvars.emplace_back(var);
-  }
-  if (!qvars.empty()) {
-    auto name = "#idx_byval_fn_" + to_string(next_byval_idx++);
-    refines = refines.subst(idx, expr::mkUF(name.c_str(), qvars, idx));
-  }
+  mk_idx_function(refines, idx, *state, *other.state, undef);
   return result(std::move(refines));
 }
 
@@ -2878,10 +2890,16 @@ Memory::refined(const Memory &other, bool fncall,
     return { true, Pointer(*this, expr()), {} };
 
   assert(!memory_unused());
-  auto qvars = state->getQuantVars();
-  qvars.insert(state->getNondetVars().begin(),
-               state->getNondetVars().end());
-  Pointer ptr(*this, "#idx_refinement", false, qvars);
+  auto mk_ptr = [&](const expr &idx) -> Pointer {
+    auto bid = idx.extract(idx.bits() - 1, bits_for_offset);
+    return { *this, Pointer::mkLongBid(bid, false),
+             idx.extract(bits_for_offset - 1, 0) };
+  };
+  expr idx
+    = expr::mkFreshVar("#idx_refinement",
+                       expr::mkUInt(0, Pointer::bitsShortBid()
+                                         + bits_for_offset));
+  Pointer ptr = mk_ptr(idx);
   expr ptr_bid = ptr.getBid();
   expr offset = ptr.getOffset();
   expr ret(true);
@@ -3001,6 +3019,8 @@ Memory::refined(const Memory &other, bool fncall,
   }
 
   // TODO: missing refinement of escaped local blocks!
+
+  ptr = mk_ptr(mk_idx_function(ret, idx, *state, *other.state, undef_vars));
 
   return { std::move(ret), std::move(ptr), std::move(undef_vars) };
 }

@@ -77,12 +77,10 @@ Pointer::Pointer(const Memory &m, const expr &bid, const expr &offset,
   assert(!bid.isValid() || !offset.isValid() || p.bits() == totalBits());
 }
 
-Pointer::Pointer(const Memory &m, const char *var_name,
-                 const ParamAttrs &attr, const set<expr> &fn_vars)
+Pointer::Pointer(const Memory &m, const char *var_name, const ParamAttrs &attr)
   : m(const_cast<Memory&>(m)) {
   auto ty = expr::mkUInt(0, bitsShortBid() + bits_for_offset);
-  vector<expr> vars(fn_vars.begin(), fn_vars.end());
-  p = expr::mkUF(var_name, vars, ty)
+  p = expr::mkVar(var_name, ty)
         .zext(hasLocalBit() + (1 + padding_logical()) * hasLogicalBit());
   if (bits_for_ptrattrs)
     p = p.concat(attr_to_bitvec(attr));
