@@ -602,8 +602,9 @@ static vector<Byte> valueToBytes(const StateValue &val, const Type &fromType,
     unsigned bitsize = bvval.bits();
     unsigned bytesize = divide_up(bitsize, bits_byte);
 
-    // There are no sub-byte accesses in assembly
-    if (mem.isAsmMode() && (bitsize % 8) != 0) {
+    // There are no sub-byte accesses in assembly, except in the initializers
+    // of globals, which are zero-extended like any other store.
+    if (mem.isAsmMode() && !s.isInitializationPhase() && (bitsize % 8) != 0) {
       s.addUB(expr(false));
     }
 
