@@ -2038,6 +2038,7 @@ void Memory::setState(const Memory::CallState &st,
         non_local_block_val[bid].undef.clear();
 
       if (!modifies.isFalse()) {
+        non_local_block_val[bid].type = DATA_ANY;
         auto &stores = stored_pointers[bid];
         stores.first.clear();
         stores.second = false;
@@ -2697,6 +2698,96 @@ expr Memory::blockValRefined(const Pointer &src, const Memory &tgt,
   }
 }
 
+// Refinement formulas check an arbitrary byte, whose index is existentially
+// quantified after the universal variables (e.g., src's non-determinism).
+// Hence, the index of the mismatching byte is a function of those variables.
+// This function replaces idx in the formula with such a function & returns it.
+//
+// It's sufficient to use the variables that appear in the formula. These
+// already exist at this point, even if not all have been registered as
+// quantified yet: the caller is responsible for quantifying undef afterwards.
+// Tgt's memory may depend on the variables of its previous function calls.
+//
+// idx must be a fresh variable. If an index was shared between formulas, it
+// would have to witness the mismatches of all of them (e.g., when a tgt call is
+// compared against multiple src calls).
+static expr mk_idx_function(expr &formula, const expr &idx, const State &src,
+                            const State &tgt, const set<expr> &undef) {
+  auto &quant_vars  = src.getQuantVars();
+  auto &nondet_vars = src.getNondetVars();
+  auto &fn_vars     = tgt.getFnQuantVars();
+
+  vector<expr> qvars;
+  for (auto &var : formula.vars()) {
+    if (quant_vars.count(var) || nondet_vars.count(var) ||
+        fn_vars.count(var) || undef.count(var))
+      qvars.emplace_back(var);
+  }
+  if (qvars.empty())
+    return idx;
+
+  auto name = string(idx.fn_name()) + "_fn";
+  expr fn = expr::mkUF(name.c_str(), qvars, idx);
+  formula = formula.subst(idx, fn);
+  return fn;
+}
+
+expr Memory::bytesRefined(const Pointer &src0, Memory &other,
+                          const Pointer &tgt0, const expr &bytes,
+                          set<expr> &undef) {
+  // This also converts the pointers to logical
+  Pointer src = src0, tgt = tgt0;
+  expr deref_src = src.isDereferenceable(bytes, 1, false, true).first();
+  expr deref_tgt = tgt.isDereferenceable(bytes, 1, false, true).first();
+
+  auto check = [&](const Pointer &src, const Pointer &tgt, unsigned bytes) {
+    auto bytes_src = [&] {
+      TmpValueChange tmp(next_local_bid, numLocals());
+      return load(src, bytes, undef, 1);
+    }();
+
+    set<expr> undef_tgt;
+    auto bytes_tgt = other.load(tgt, bytes, undef_tgt, 1);
+
+    AndExpr refines;
+    for (unsigned i = 0, e = bytes_src.size(); i != e; ++i) {
+      if (!bytes_src[i].byte.eq(bytes_tgt[i].byte))
+        refines.add(bytes_src[i].refined(bytes_tgt[i]));
+    }
+    return refines();
+  };
+
+  auto result = [&](expr &&refines) {
+    return deref_src.implies(deref_tgt && refines);
+  };
+
+  unsigned bytesz = bits_byte / 8;
+  uint64_t n;
+  bool const_size = bytes.isUInt(n);
+  if (const_size && n / bytesz <= 8)
+    return result(check(src, tgt, n));
+
+  // The size is either large or not constant. Instead of unrolling, check an
+  // arbitrary byte.
+  unsigned idx_bits = Pointer::bitsShortOffset();
+  if (const_size)
+    idx_bits = min(idx_bits, ilog2_ceil(n / bytesz, false));
+
+  expr idx = expr::mkFreshVar("#idx_byval", expr::mkUInt(0, idx_bits));
+  expr offset = idx.zextOrTrunc(Pointer::bitsShortOffset())
+                   .concat_zeros(Pointer::zeroBitsShortOffset());
+
+  expr refines = check(src + offset, tgt + offset, bytesz);
+  if (!const_size || !is_power2(n / bytesz)) {
+    unsigned bits = max(offset.bits(), bytes.bits());
+    refines = offset.zextOrTrunc(bits).ult(bytes.zextOrTrunc(bits))
+                    .implies(refines);
+  }
+
+  mk_idx_function(refines, idx, *state, *other.state, undef);
+  return result(std::move(refines));
+}
+
 tuple<expr, Pointer, set<expr>>
 Memory::refined(const Memory &other, bool fncall,
                 const vector<PtrInput> *set_ptrs,
@@ -2705,10 +2796,16 @@ Memory::refined(const Memory &other, bool fncall,
     return { true, Pointer(*this, expr()), {} };
 
   assert(!memory_unused());
-  auto qvars = state->getQuantVars();
-  qvars.insert(state->getNondetVars().begin(),
-               state->getNondetVars().end());
-  Pointer ptr(*this, "#idx_refinement", false, qvars);
+  auto mk_ptr = [&](const expr &idx) -> Pointer {
+    auto bid = idx.extract(idx.bits() - 1, bits_for_offset);
+    return { *this, Pointer::mkLongBid(bid, false),
+             idx.extract(bits_for_offset - 1, 0) };
+  };
+  expr idx
+    = expr::mkFreshVar("#idx_refinement",
+                       expr::mkUInt(0, Pointer::bitsShortBid()
+                                         + bits_for_offset));
+  Pointer ptr = mk_ptr(idx);
   expr ptr_bid = ptr.getBid();
   expr offset = ptr.getOffset();
   expr ret(true);
@@ -2828,6 +2925,8 @@ Memory::refined(const Memory &other, bool fncall,
   }
 
   // TODO: missing refinement of escaped local blocks!
+
+  ptr = mk_ptr(mk_idx_function(ret, idx, *state, *other.state, undef_vars));
 
   return { std::move(ret), std::move(ptr), std::move(undef_vars) };
 }

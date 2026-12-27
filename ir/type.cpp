@@ -444,7 +444,7 @@ expr FloatType::getFloat(const expr &v) const {
 
 expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
                           unsigned nary, const expr &a, const expr &b,
-                          const expr &c) const {
+                          const expr &c, bool quiets_nans) const {
   expr isnan = fp.isNaN();
   expr val = fp.float2BV();
 
@@ -461,7 +461,7 @@ expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
   // 1) preferred QNaN (1000..00)
   exprs.add(expr::mkUInt(1, 1).concat_zeros(fraction_bits-1), expr(true));
 
-  // 2) input NaN
+  // 2) input NaN (unless quiets_nans)
   // 3) quieted input NaN
   const FloatType *from_type = from_type0.getAsFloatType();
 
@@ -480,7 +480,7 @@ expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
     assert(!fraction.isValid() || fraction.bits() == fraction_bits);
 
     expr qnan = fraction.sign();
-    expr quieted = var.extract(0, 0);
+    expr quieted = quiets_nans ? expr::mkUInt(1, 1) : var.extract(0, 0);
     qnan = expr::mkIf(truncated_is_nan, qnan | quieted, expr::mkUInt(1, 1));
     exprs.add(qnan.concat(fraction.trunc(fraction_bits - 1)),
               from_type->getFloat(e).isNaN());

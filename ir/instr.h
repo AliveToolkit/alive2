@@ -79,17 +79,20 @@ private:
   FastMathFlags fmath;
   FpRoundingMode rm;
   FpExceptionMode ex;
+  bool constrained;
 
 public:
   FpBinOp(Type &type, std::string &&name, Value &lhs, Value &rhs, Op op,
-          FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex)
+          FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex,
+          bool constrained = false)
   : Instr(type, std::move(name)), lhs(&lhs), rhs(&rhs), op(op), fmath(fmath),
-    rm(rm), ex(ex) {}
+    rm(rm), ex(ex), constrained(constrained) {}
 
   Op getOp() const { return op; }
   FastMathFlags getFastMathFlags() const { return fmath; }
   FpRoundingMode getRoundingMode() const { return rm; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
   bool hasSideEffects() const override;
@@ -143,18 +146,21 @@ private:
   FastMathFlags fmath;
   FpRoundingMode rm;
   FpExceptionMode ex;
+  bool constrained;
 
 public:
   FpUnaryOp(Type &type, std::string &&name, Value &val, Op op,
-            FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex)
+            FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex,
+            bool constrained = false)
     : Instr(type, std::move(name)), val(&val), op(op), fmath(fmath), rm(rm),
-      ex(ex) {}
+      ex(ex), constrained(constrained) {}
 
   Op getOp() const { return op; }
   Value& getValue() const { return *val; }
   FastMathFlags getFastMathFlags() const { return fmath; }
   FpRoundingMode getRoundingMode() const { return rm; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
   bool hasSideEffects() const override;
@@ -296,17 +302,20 @@ private:
   FastMathFlags fmath;
   FpRoundingMode rm;
   FpExceptionMode ex;
+  bool constrained;
 
 public:
   FpTernaryOp(Type &type, std::string &&name, Value &a, Value &b, Value &c,
-              Op op, FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex)
+              Op op, FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex,
+              bool constrained = false)
     : Instr(type, std::move(name)), a(&a), b(&b), c(&c), op(op), fmath(fmath),
-      rm(rm), ex(ex) {}
+      rm(rm), ex(ex), constrained(constrained) {}
 
   Op getOp() const { return op; }
   FastMathFlags getFastMathFlags() const { return fmath; }
   FpRoundingMode getRoundingMode() const { return rm; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
   bool hasSideEffects() const override;
@@ -384,17 +393,19 @@ private:
   Op op;
   FpRoundingMode rm;
   FpExceptionMode ex;
+  bool constrained;
   unsigned flags;
   FastMathFlags fmath;
 
 public:
   FpConversionOp(Type &type, std::string &&name, Value &val, Op op,
                  FpRoundingMode rm, FpExceptionMode ex, unsigned flags,
-                 FastMathFlags fmath);
+                 FastMathFlags fmath, bool constrained = false);
 
   Op getOp() const { return op; }
   FpRoundingMode getRoundingMode() const { return rm; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   unsigned getFlags() const { return flags; }
   FastMathFlags getFastMathFlags() const {
     return fmath;
@@ -531,17 +542,20 @@ private:
   Cond cond;
   FastMathFlags fmath;
   FpExceptionMode ex;
+  bool constrained;
   bool signaling;
 
 public:
   FCmp(Type &type, std::string &&name, Cond cond, Value &a, Value &b,
-       FastMathFlags fmath, FpExceptionMode ex, bool signaling)
+       FastMathFlags fmath, FpExceptionMode ex, bool signaling,
+       bool constrained = false)
     : Instr(type, std::move(name)), a(&a), b(&b), cond(cond), fmath(fmath),
-      ex(ex), signaling(signaling) {}
+      ex(ex), constrained(constrained), signaling(signaling) {}
 
   Cond getCond() const { return cond; }
   FastMathFlags getFastMathFlags() const { return fmath; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   bool isSignaling() const { return signaling; }
 
   std::vector<Value*> operands() const override;
@@ -739,6 +753,9 @@ public:
     // If zero, this instruction does not read/write bytes.
     // Otherwise, bytes of a memory can be widened to this size.
     unsigned byteSize = 0;
+
+    // Whether bytes of (potentially) different blocks are compared
+    bool comparesBytes = false;
 
     bool doesMemAccess() const { return byteSize; }
 

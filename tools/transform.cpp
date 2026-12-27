@@ -1094,6 +1094,7 @@ static void calculateAndInitConstants(Transform &t) {
   uint64_t loc_tgt_alloc_aligned_size = 0;
   unsigned min_vect_elem_sz = 0;
   bool does_mem_access = false;
+  bool compares_bytes = false;
 
   auto update_min_vect_sz = [&](const Type &ty) {
     auto elemsz = minVectorElemSize(ty);
@@ -1198,6 +1199,7 @@ static void calculateAndInitConstants(Transform &t) {
         does_int_store       |= info.doesIntStore;
         does_ptr_load        |= info.doesPtrLoad;
         does_ptr_store       |= info.doesPtrStore;
+        compares_bytes       |= info.comparesBytes;
         does_mem_access      |= info.doesMemAccess();
         observes_addresses   |= info.observesAddresses;
         min_access_size       = gcd_opt(min_access_size, info.byteSize);
@@ -1219,6 +1221,26 @@ static void calculateAndInitConstants(Transform &t) {
                               ic->getPtrCmpMode() == ICmp::INTEGRAL;
       } else if (auto *assume = dynamic_cast<const Assume*>(&i)) {
         observes_addresses |= assume->getKind() == Assume::Align;
+      }
+    }
+  }
+
+  // Indirect calls may target functions with byval arguments, even if the call
+  // itself doesn't have the attribute
+  if (has_indirect_fncalls) {
+    for (auto fn : { &t.src, &t.tgt }) {
+      for (auto &decl : fn->getFnDecls()) {
+        for (auto &[_, attrs] : decl.inputs) {
+          if (!attrs.has(ParamAttrs::ByVal))
+            continue;
+          max_access_size = max(max_access_size, attrs.getDerefBytes());
+          if (!decl.attrs.mem.canRead(MemoryAccess::Args))
+            continue;
+          if (auto sz = attrs.getByValByteSize()) {
+            min_access_size = gcd_opt(min_access_size, sz);
+            does_mem_access = compares_bytes = true;
+          }
+        }
       }
     }
   }
@@ -1260,6 +1282,14 @@ static void calculateAndInitConstants(Transform &t) {
   if ((has_ptr2int || does_mem_access) && num_nonlocals == 0) {
     ++num_nonlocals_src;
     ++num_nonlocals;
+  }
+
+  // Byte refinement skips the values of types that are never stored, as it
+  // assumes the bytes are from the same block. Disable that optimization if
+  // bytes of different blocks may be compared.
+  if (compares_bytes) {
+    does_int_store |= does_int_load;
+    does_ptr_store |= does_ptr_load;
   }
 
   // ensure bytes contain something
