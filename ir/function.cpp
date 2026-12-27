@@ -4,8 +4,10 @@
 #include "ir/function.h"
 #include "ir/instr.h"
 #include "util/errors.h"
+#include "util/hash.h"
 #include "util/sort.h"
 #include "util/unionfind.h"
+#include <algorithm>
 #include <fstream>
 #include <set>
 #include <unordered_set>
@@ -15,6 +17,14 @@ using namespace util;
 using namespace std;
 
 namespace IR {
+
+void BasicBlock::setInstrs(std::vector<std::unique_ptr<Instr>> &&instrs) {
+  m_instrs = std::move(instrs);
+}
+
+std::unique_ptr<Instr>& BasicBlock::getInstr(size_t index) {
+  return m_instrs.at(index);
+}
 
 expr BasicBlock::getTypeConstraints(const Function &f) const {
   expr t(true);
@@ -32,9 +42,9 @@ void BasicBlock::fixupTypes(const Model &m) {
 
 void BasicBlock::addInstr(unique_ptr<Instr> &&i, bool push_front) {
   if (push_front)
-    m_instrs.emplace(m_instrs.begin(), move(i));
+    m_instrs.emplace(m_instrs.begin(), std::move(i));
   else
-    m_instrs.emplace_back(move(i));
+    m_instrs.emplace_back(std::move(i));
 }
 
 void BasicBlock::addInstrAt(unique_ptr<Instr> &&i, const Instr *other,
@@ -44,19 +54,27 @@ void BasicBlock::addInstrAt(unique_ptr<Instr> &&i, const Instr *other,
     if (I->get() == other) {
       if (!before)
         ++I;
-      m_instrs.emplace(I, move(i));
+      m_instrs.emplace(I, std::move(i));
       break;
     }
   }
 }
 
-void BasicBlock::delInstr(Instr *i) {
+void BasicBlock::delInstr(const Instr *i) {
   for (auto I = m_instrs.begin(), E = m_instrs.end(); I != E; ++I) {
     if (I->get() == i) {
       m_instrs.erase(I);
       return;
     }
   }
+}
+
+void BasicBlock::popInstr() {
+  m_instrs.pop_back();
+}
+
+void BasicBlock::addExitBlock(BasicBlock* bb) {
+    exit_blocks.emplace(bb);
 }
 
 vector<Phi*> BasicBlock::phis() const {
@@ -83,10 +101,11 @@ void BasicBlock::replaceTargetWith(const BasicBlock *from,
   }
 }
 
-unique_ptr<BasicBlock> BasicBlock::dup(const string &suffix) const {
+unique_ptr<BasicBlock>
+BasicBlock::dup(Function &f, const string &suffix) const {
   auto newbb = make_unique<BasicBlock>(name + suffix);
   for (auto &i : instrs()) {
-    newbb->addInstr(i.dup(suffix));
+    newbb->addInstr(i.dup(f, suffix));
   }
   return newbb;
 }
@@ -99,7 +118,7 @@ void BasicBlock::rauw(const Value &what, Value &with) {
 
 ostream& operator<<(ostream &os, const BasicBlock &bb) {
   if (!bb.name.empty())
-    os << bb.name << ":\n";
+    os << string_view(bb.name).substr(1) << ":\n";
   for (auto &i : bb.instrs()) {
     os << "  ";
     i.print(os);
@@ -110,6 +129,34 @@ ostream& operator<<(ostream &os, const BasicBlock &bb) {
 
 
 BasicBlock Function::sink_bb("#sink");
+
+unsigned Function::FnDecl::hash() const {
+  GenHash hash;
+
+  function<void(const Type&)> hash_ty = [&](const Type &ty) {
+    if (ty.isPtrType()) {
+      hash.add((uint8_t)0x42);
+    } else if (dynamic_cast<const VoidType*>(&ty)) {
+      hash.add((uint8_t)0xEF);
+    } else if (auto agg = ty.getAsAggregateType()) {
+      hash.add((uint8_t)0x11);
+      for (unsigned i = 0, e = agg->numElementsConst(); i != e; ++i) {
+        if (!agg->isPadding(i))
+          hash_ty(agg->getChild(i));
+      }
+    } else {
+      uint8_t data[2] = { uint8_t(0x33+ty.isFloatType()), (uint8_t)ty.bits() };
+      hash.add(data, sizeof(data));
+    }
+  };
+
+  for (auto &[ty, attrs] : inputs) {
+    hash_ty(*ty);
+  }
+  hash_ty(*output);
+  hash.add(is_varargs * 32);
+  return hash();
+}
 
 expr Function::getTypeConstraints() const {
   expr t(true);
@@ -124,6 +171,11 @@ expr Function::getTypeConstraints() const {
   return t;
 }
 
+void Function::rauw(const Value &what, Value &with) {
+  for (auto bb : getBBs())
+    bb->rauw(what, with);
+}
+
 void Function::fixupTypes(const Model &m) {
   for (auto bb : getBBs()) {
     bb->fixupTypes(m);
@@ -132,6 +184,14 @@ void Function::fixupTypes(const Model &m) {
     for (auto &v : l) {
       const_cast<Value&>(v).fixupTypes(m);
     }
+  }
+}
+
+BasicBlock& Function::getEntryBB() {
+  if (BB_order[0]->getName() == "#init") {
+    return *BB_order[1];
+  } else {
+    return *BB_order[0];
   }
 }
 
@@ -161,8 +221,30 @@ const BasicBlock& Function::bbOf(const Instr &i) const {
   UNREACHABLE();
 }
 
+BasicBlock& Function::insertBBAfter(string_view name, const BasicBlock &bb) {
+  auto p = BBs.try_emplace(string(name), name);
+  if (p.second) {
+    auto I = find(BB_order.begin(), BB_order.end(), &bb);
+    assert(I != BB_order.end());
+    BB_order.insert(next(I), &p.first->second);
+  }
+  return p.first->second;
+}
+
 void Function::removeBB(BasicBlock &BB) {
   assert(BB.getName() != "#sink");
+
+  aggregates.erase(
+    remove_if(aggregates.begin(), aggregates.end(),
+      [&](const auto &agg) {
+        for (auto *v : agg->getVals())
+          for (auto &i : BB.instrs())
+            if (v == &i)
+              return true;
+        return false;
+      }),
+    aggregates.end());
+
   BBs.erase(BB.getName());
 
   for (auto I = BB_order.begin(), E = BB_order.end(); I != E; ++I) {
@@ -174,7 +256,15 @@ void Function::removeBB(BasicBlock &BB) {
 }
 
 void Function::addConstant(unique_ptr<Value> &&c) {
-  constants.emplace_back(move(c));
+  constants.emplace_back(std::move(c));
+}
+
+Value* Function::getGlobalVar(string_view name) const {
+  for (auto &c : constants) {
+    if (c->getName() == name)
+      return c.get();
+  }
+  return nullptr;
 }
 
 vector<GlobalVariable *> Function::getGlobalVars() const {
@@ -188,28 +278,32 @@ vector<GlobalVariable *> Function::getGlobalVars() const {
 
 vector<string_view> Function::getGlobalVarNames() const {
   vector<string_view> gvnames;
-  auto gvs = getGlobalVars();
-  transform(gvs.begin(), gvs.end(), back_inserter(gvnames),
-            [](auto &itm) { return string_view(itm->getName()).substr(1); });
+  ranges::transform(
+    getGlobalVars(), back_inserter(gvnames),
+    [](auto &itm) { return string_view(itm->getName()).substr(1); });
   return gvnames;
 }
 
 void Function::addPredicate(unique_ptr<Predicate> &&p) {
-  predicates.emplace_back(move(p));
+  predicates.emplace_back(std::move(p));
 }
 
 void Function::addUndef(unique_ptr<UndefValue> &&u) {
-  undefs.emplace_back(move(u));
+  undefs.emplace_back(std::move(u));
 }
 
 void Function::addAggregate(unique_ptr<AggregateValue> &&a) {
-  aggregates.emplace_back(move(a));
+  aggregates.emplace_back(std::move(a));
 }
 
 void Function::addInput(unique_ptr<Value> &&i) {
   assert(dynamic_cast<Input *>(i.get()) ||
          dynamic_cast<ConstantInput*>(i.get()));
-  inputs.emplace_back(move(i));
+  inputs.emplace_back(std::move(i));
+}
+
+void Function::replaceInput(std::unique_ptr<Value> &&c, unsigned idx) {
+  inputs[idx] = std::move(c);
 }
 
 bool Function::hasReturn() const {
@@ -220,7 +314,7 @@ bool Function::hasReturn() const {
   return false;
 }
 
-void Function::syncDataWithSrc(const Function &src) {
+void Function::syncDataWithSrc(Function &src) {
   auto IS = src.inputs.begin(), ES = src.inputs.end();
   auto IT = inputs.begin(), ET = inputs.end();
 
@@ -235,12 +329,27 @@ void Function::syncDataWithSrc(const Function &src) {
   if (IS != ES || IT != ET)
     throw AliveException("Source and target have different number of args",
                          false);
+
+  // copy function decls that are called indirectly
+  auto copy_fns = [](const auto &src, auto &dst) {
+    for (auto &c : src.getConstants()) {
+      auto *gv = dynamic_cast<const GlobalVariable*>(&c);
+      if (gv && gv->isArbitrarySize() && !dst.getGlobalVar(gv->getName()))
+        dst.addConstant(make_unique<GlobalVariable>(*gv));
+    }
+  };
+  copy_fns(src, *this);
+  copy_fns(*this, src);
+
+  for (auto &decl : fn_decls) {
+    src.addFnDecl(FnDecl(decl));
+  }
 }
 
 Function::instr_iterator::
 instr_iterator(vector<BasicBlock*>::const_iterator &&BBI,
                vector<BasicBlock*>::const_iterator &&BBE)
-  : BBI(move(BBI)), BBE(move(BBE)) {
+  : BBI(std::move(BBI)), BBE(std::move(BBE)) {
   next_bb();
 }
 
@@ -260,25 +369,39 @@ void Function::instr_iterator::operator++(void) {
   next_bb();
 }
 
+static void add_users(Function::UsersTy &users, Value *i, BasicBlock *bb,
+                      Value *val) {
+  if (auto *agg = dynamic_cast<AggregateValue*>(val)) {
+    for (auto elem : agg->getVals()) {
+      add_users(users, val, bb, elem);
+    }
+  }
+  if (i != val)
+    users[val].emplace(i, bb);
+}
+
+void Function::addFnDecl(FnDecl &&decl) {
+  if (find_if(fn_decls.begin(), fn_decls.end(),
+      [&](auto &d) { return d.name == decl.name; }) != fn_decls.end())
+    return;
+  fn_decls.emplace_back(std::move(decl));
+}
+
 Function::UsersTy Function::getUsers() const {
   UsersTy users;
   for (auto *bb : getBBs()) {
     for (auto &i : bb->instrs()) {
       for (auto op : i.operands()) {
-        users[op].emplace(const_cast<Instr*>(&i), bb);
+        add_users(users, const_cast<Instr*>(&i), bb, op);
       }
     }
   }
   for (auto &agg : aggregates) {
-    for (auto val : agg->getVals()) {
-      users[val].emplace(agg.get(), nullptr);
-    }
+    add_users(users, agg.get(), nullptr, agg.get());
   }
   for (auto &c : constants) {
     if (auto agg = dynamic_cast<AggregateValue*>(c.get())) {
-      for (auto val : agg->getVals()) {
-        users[val].emplace(agg, nullptr);
-      }
+      add_users(users, agg, nullptr, agg);
     }
   }
   return users;
@@ -332,6 +455,17 @@ static vector<BasicBlock*> top_sort(const vector<BasicBlock*> &bbs) {
       if (dst_I != bb_map.end())
         edges[i].emplace(dst_I->second);
     }
+
+    // If `bb` is a loop header, we need to go through its exit block
+    // in order to account for some transitive dependencies we may have
+    // missed due to compression of its inner loops.
+    // If there are no inner loops, this is redundant and if `bb` is not
+    // a loop header, the set of its exit blocks is empty. 
+    for (auto &dst : bb->getExitBlocks()) {
+      auto dst_I = bb_map.find(dst);
+      if (dst_I != bb_map.end())
+        edges[i].emplace(dst_I->second);
+    }
     ++i;
   }
 
@@ -349,6 +483,39 @@ void Function::topSort() {
   BB_order = top_sort(BB_order);
 }
 
+static void
+rauw_op(const unordered_map<const Value*,
+                            vector<pair<BasicBlock*, Value*>>> &vmap,
+        const unordered_set<const Value *> &phis_from_orig_bb,
+        Value *i, Value *op) {
+  auto it = vmap.find(op);
+  if (it != vmap.end()) {
+    // consider this case:
+    //   loop:
+    //     %op = phi ...
+    //     %k  = phi [%op, %loop], ...
+    //
+    // In iteration i, %k should point to iteration (i-1)'s %k.
+    // If is_phi_to_phi is true, %op is the phi in this block.
+    bool is_phi_to_phi = dynamic_cast<const Phi *>(i) &&
+                         phis_from_orig_bb.count(op);
+    if (is_phi_to_phi) {
+      if (it->second.size() >= 2) {
+        i->rauw(*op, *it->second[it->second.size()-2].second);
+      }
+    } else {
+      i->rauw(*op, *it->second.back().second);
+    }
+    return;
+  }
+
+  if (auto *agg = dynamic_cast<AggregateValue*>(op)) {
+    for (auto &v : agg->getVals()) {
+      rauw_op(vmap, phis_from_orig_bb, op, v);
+    }
+  }
+}
+
 static BasicBlock&
 cloneBB(Function &F, const BasicBlock &BB, const char *suffix,
         const unordered_map<const BasicBlock*, vector<BasicBlock*>> &bbmap,
@@ -361,31 +528,13 @@ cloneBB(Function &F, const BasicBlock &BB, const char *suffix,
     if (dynamic_cast<const Phi *>(&i))
       phis_from_orig_bb.insert(&i);
 
-    auto d = i.dup(suffix);
+    auto d = i.dup(F, suffix);
     for (auto &op : d->operands()) {
-      auto it = vmap.find(op);
-      if (it != vmap.end()) {
-        // consider this case:
-        //   loop:
-        //     %op = phi ...
-        //     %k  = phi [%op, %loop], ...
-        //
-        // In iteration i, %k should point to iteration (i-1)'s %k.
-        // If is_phi_to_phi is true, %op is the phi in this block.
-        bool is_phi_to_phi = dynamic_cast<const Phi *>(&i) &&
-                             phis_from_orig_bb.count(op);
-        if (is_phi_to_phi) {
-          if (it->second.size() >= 2) {
-            d->rauw(*op, *it->second[it->second.size()-2].second);
-          }
-        } else {
-          d->rauw(*op, *it->second.back().second);
-        }
-      }
+      rauw_op(vmap, phis_from_orig_bb, d.get(), op);
     }
     if (!i.isVoid())
       vmap[&i].emplace_back(&newbb, d.get());
-    newbb.addInstr(move(d));
+    newbb.addInstr(std::move(d));
   }
 
   for (auto *phi : newbb.phis()) {
@@ -459,10 +608,6 @@ void Function::unroll(unsigned k) {
   // computed bottom-up during the post-order traversal below
   unordered_map<BasicBlock*, vector<BasicBlock*>> loop_nodes;
 
-  // grab all value users before duplication so the list is shorter
-  auto users = getUsers();
-  auto phi_preds = getPhiPredecessors(*this);
-
   // traverse each loop tree in post-order
   while (!worklist.empty()) {
     auto [header, height, flag] = worklist.back();
@@ -495,6 +640,12 @@ void Function::unroll(unsigned k) {
       }
     }
 
+    // Grab value users before duplicating the current loop so the list stays
+    // shorter. This must be refreshed per loop because unrolling an inner loop
+    // can introduce phis that outer-loop exits now use.
+    auto users = getUsers();
+    auto phi_preds = getPhiPredecessors(*this);
+
     // map: original BB -> {BB} U copies-of-BB
     unordered_map<const BasicBlock*, vector<BasicBlock*>> bbmap;
     for (auto *bb : loop_bbs) {
@@ -505,8 +656,9 @@ void Function::unroll(unsigned k) {
     set<pair<BasicBlock*, BasicBlock*>> exit_edges;
     for (auto *bb : loop_bbs) {
       for (auto &dst : bb->targets()) {
-        if (!bbmap.count(&dst)) {
+        if (&dst != &sink && !bbmap.count(&dst)) {
           exit_edges.emplace(bb, const_cast<BasicBlock*>(&dst));
+          header->addExitBlock(const_cast<BasicBlock*>(&dst));
         }
       }
     }
@@ -628,9 +780,9 @@ void Function::unroll(unsigned k) {
           auto &newphi = new_phis[make_pair(dst, val)];
           if (!newphi) {
             auto name = val->getName() + "#phi#" + to_string(phi_counter++);
-            auto phi = make_unique<Phi>(val->getType(), move(name));
+            auto phi = make_unique<Phi>(val->getType(), std::move(name));
             newphi = phi.get();
-            dst->addInstr(move(phi), true);
+            dst->addInstr(std::move(phi), true);
           }
 
           // we may have multiple edges from the loop into this BB
@@ -649,16 +801,14 @@ void Function::unroll(unsigned k) {
             }
           }
 
-          auto *i = dynamic_cast<Instr*>(user);
-          assert(i);
-          if (auto phi = dynamic_cast<Phi*>(i)) {
+          if (auto phi = dynamic_cast<Phi*>(user)) {
             for (auto &[pv, pred] : phi->getValues()) {
               if (pv == val && dom_tree.dominates(dst, &getBB(pred))){
                 phi->replace(pred, *newphi);
               }
             }
-          } else {
-            i->rauw(*val, *newphi);
+          } else if (dynamic_cast<Instr*>(user)) {
+            user->rauw(*val, *newphi);
             added_phis.emplace(dst, newphi);
             if (!first_added_phi)
               first_added_phi = newphi;
@@ -674,7 +824,7 @@ void Function::unroll(unsigned k) {
           auto size_alloc
             = make_unique<IntConst>(i32, Memory::getStoreByteSize(type));
           auto *size = size_alloc.get();
-          addConstant(move(size_alloc));
+          addConstant(std::move(size_alloc));
 
           unsigned align = 16;
           auto name = val->getName() + "#ptr#" + to_string(phi_counter++);
@@ -696,9 +846,9 @@ void Function::unroll(unsigned k) {
             = make_unique<Load>(type, name + "#load", *alloca.get(), align);
           auto *i = static_cast<Instr*>(user);
           i->rauw(*first_added_phi, *load.get());
-          user_bb->addInstrAt(move(load), i, true);
+          user_bb->addInstrAt(std::move(load), i, true);
 
-          getFirstBB().addInstr(move(alloca), true);
+          getFirstBB().addInstr(std::move(alloca), true);
         }
       }
     }
@@ -724,6 +874,24 @@ void Function::unroll(unsigned k) {
 }
 
 void Function::print(ostream &os, bool print_header) const {
+  if (!fn_decls.empty()) {
+    for (auto &decl : fn_decls) {
+      os << "declare " << *decl.output << ' ' << decl.name << '(';
+      bool first = true;
+      for (auto &input : decl.inputs) {
+        if (!first)
+          os << ", ";
+        os << input.second << *input.first;
+        first = false;
+      }
+      if (decl.is_varargs) {
+        os << (first ? "..." : ", ...");
+      }
+      os << ')' << decl.attrs << '\n';
+    }
+    os << '\n';
+  }
+
   {
     const auto &gvars = getGlobalVars();
     if (!gvars.empty()) {
@@ -806,7 +974,7 @@ void CFG::edge_iterator::next() {
 
 CFG::edge_iterator::edge_iterator(vector<BasicBlock*>::iterator &&it,
                                   vector<BasicBlock*>::iterator &&end)
-  : bbi(move(it)), bbe(move(end)) {
+  : bbi(std::move(it)), bbe(std::move(end)) {
   next();
 }
 
@@ -848,6 +1016,7 @@ void CFG::printDot(ostream &os) const {
 // traverse the cfg in reverse postorder to build dominators.
 void DomTree::buildDominators(const CFG &cfg) {
   // initialization
+  // +1 for the sink BB
   unsigned i = f.getBBs().size() + 1;
   for (auto &b : f.getBBs()) {
     doms.emplace(b, *b).first->second.order = --i;
@@ -936,7 +1105,8 @@ void DomTree::printDot(ostream &os) const {
 
 
 void LoopAnalysis::getDepthFirstSpanningTree() {
-  unsigned bb_count = f.getBBs().size();
+  // +1 to account for the sink BB
+  unsigned bb_count = f.getBBs().size() + 1;
   node.resize(bb_count, nullptr);
   last.resize(bb_count, -1u);
 
@@ -960,7 +1130,7 @@ void LoopAnalysis::getDepthFirstSpanningTree() {
   }
 }
 
-// Implemention of Tarjan-Havlak algorithm.
+// Implementation of Tarjan-Havlak algorithm.
 //
 // Irreducible loops are partially supported.
 //
@@ -968,7 +1138,8 @@ void LoopAnalysis::getDepthFirstSpanningTree() {
 // Havlak, P. (1997). Nesting of reducible and irreducible loops.
 void LoopAnalysis::run() {
   getDepthFirstSpanningTree();
-  unsigned bb_count = f.getBBs().size();
+  // +1 to account for the sink BB
+  unsigned bb_count = f.getBBs().size() + 1;
 
   auto isAncestor = [this](unsigned w, unsigned v) -> bool {
     return w <= v && v <= last[w];
@@ -979,7 +1150,11 @@ void LoopAnalysis::run() {
   type.resize(bb_count, NodeType::nonheader);
 
   for (auto [src, dst, instr] : cfg) {
-    unsigned v = number.at(&src), w = number.at(&dst);
+    auto vi = number.find(&src), wi = number.find(&dst);
+    if (vi == number.end() || wi == number.end())
+      continue;
+
+    unsigned v = vi->second, w = wi->second;
     if (isAncestor(w, v))
       backPreds[w].insert(v);
     else
@@ -1026,9 +1201,16 @@ void LoopAnalysis::run() {
   // Construct the loop forest (0 or more loop trees)
   for (unsigned i = 0; i < bb_count; ++i) {
     auto h = header[i];
+    // Give every loop header a key of its own. A header only ever acquires one
+    // as a side effect of a body block naming it as parent, so a loop whose
+    // body is just the header itself (a self loop) would otherwise be absent
+    // from the forest and consumers walking it top-down would not see a loop
+    // there at all.
+    if (type[i] != nonheader)
+      (void)forest[node[i]];
+
     if (h == 0 && type[i] != nonheader) {
       roots.emplace_back(node[i]);
-      (void)forest[node[i]];
     }
     else if (h != 0 || type[i] != nonheader) {
       parent.emplace(node[i], node[h]);
@@ -1063,5 +1245,4 @@ void LoopAnalysis::printDot(ostream &os) const {
   os << "}\n";
 }
 
-} 
-
+}

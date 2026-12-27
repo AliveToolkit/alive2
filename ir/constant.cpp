@@ -4,7 +4,14 @@
 #include "ir/constant.h"
 #include "smt/expr.h"
 #include "util/compiler.h"
+#include "util/config.h"
 #include <cassert>
+#include <charconv>
+#include <cmath>
+// TODO: remove cstring when migrated to std::bit_cast
+#include <cstring>
+#include <iomanip>
+#include <sstream>
 
 using namespace smt;
 using namespace std;
@@ -21,7 +28,7 @@ IntConst::IntConst(Type &type, int64_t val)
   : Constant(type, to_string(val)), val(val) {}
 
 IntConst::IntConst(Type &type, string &&val)
-  : Constant(type, string(val)), val(move(val)) {}
+  : Constant(type, string(val)), val(std::move(val)) {}
 
 StateValue IntConst::toSMT(State &s) const {
   if (auto v = get_if<int64_t>(&val))
@@ -39,12 +46,64 @@ expr IntConst::getTypeConstraints() const {
          getType().sizeVar().uge(min_bits);
 }
 
+StateValue VScaleConst::toSMT(State &s) const {
+  unsigned bw = bits();
+  uint64_t v = config::vscale_value;
+  // poison if vscale doesn't fit in the result type
+  if (bw < 64 && (v >> bw) != 0)
+    return { expr::mkUInt(0, bw), false };
+  return { expr::mkUInt(v, bw), true };
+}
 
-FloatConst::FloatConst(Type &type, double val)
-  : Constant(type, to_string(val)), val(val) {}
+expr VScaleConst::getTypeConstraints() const {
+  return Value::getTypeConstraints() && getType().enforceIntType();
+}
+
+template <typename TI, typename TO>
+static TO mbit_cast(TI bits) {
+  // FIXME: Apple's clang doesn't have std::bit_cast nor does gcc 10
+  TO fp;
+  assert(sizeof(fp) == sizeof(bits));
+  memcpy(&fp, &bits, sizeof(fp));
+  return fp;
+}
+
+static string to_hex(Type &type, const string &val) {
+  uint64_t num = strtoull(val.c_str(), nullptr, 10);
+  ostringstream os;
+  os << "0x" << hex << setfill('0') << setw(type.bits()/4) << num;
+  return std::move(os).str();
+}
+
+template <typename TI, typename TO>
+static string bits_to_float(Type &type, const string &val) {
+  uint64_t num = strtoull(val.c_str(), nullptr, 10);
+  TO fp = mbit_cast<TI, TO>(num);
+  auto fpclass = fpclassify(fp);
+  if (fpclass == FP_NAN || fpclass == FP_SUBNORMAL)
+    return to_hex(type, val);
+  char buf[64];
+  auto [ptr, ec] = to_chars(buf, buf + sizeof(buf), fp,
+                            chars_format::scientific);
+  *ptr = '\0';
+  return buf;
+}
+
+static string int_to_readable_float(Type &type, const string &val) {
+  switch (type.getAsFloatType()->getFpType()) {
+  case FloatType::Float:   return bits_to_float<unsigned, float>(type, val);
+  case FloatType::Double:  return bits_to_float<uint64_t, double>(type, val);
+  case FloatType::Quad:    return val;
+  case FloatType::Half:
+  case FloatType::BFloat:  return to_hex(type, val);
+  case FloatType::Unknown: UNREACHABLE();
+  }
+  UNREACHABLE();
+}
 
 FloatConst::FloatConst(Type &type, string val, bool bit_value)
-  : Constant(type, string(val)), val(move(val)), bit_value(bit_value) {}
+  : Constant(type, bit_value ? int_to_readable_float(type, val) : val),
+  val(std::move(val)), bit_value(bit_value) {}
 
 expr FloatConst::getTypeConstraints() const {
   return Value::getTypeConstraints() &&
@@ -52,26 +111,14 @@ expr FloatConst::getTypeConstraints() const {
 }
 
 StateValue FloatConst::toSMT(State &s) const {
-  if (auto n = get_if<string>(&val)) {
-    if (!bit_value)
-      return { expr::mkNumber(n->c_str(), getType().getDummyValue(true).value),
-               true };
-    return { expr::mkNumber(n->c_str(), expr::mkUInt(0, getType().bits()))
-               .BV2float(getType().getDummyValue(true).value),
+  if (bit_value)
+    return { expr::mkNumber(val.c_str(), expr::mkUInt(0, getType().bits())),
              true };
-  }
 
-  expr e;
-  double v = get<double>(val);
-  switch (getType().getAsFloatType()->getFpType()) {
-  case FloatType::Half:    e = expr::mkHalf((float)v); break;
-  case FloatType::Float:   e = expr::mkFloat((float)v); break;
-  case FloatType::Double:  e = expr::mkDouble(v); break;
-  case FloatType::BFloat:  e = expr::mkBFloat((float)v); break;
-  case FloatType::Quad:
-  case FloatType::Unknown: UNREACHABLE();
-  }
-  return { move(e), true };
+  return { expr::mkNumber(val.c_str(),
+                          getType().getAsFloatType()->getDummyFloat())
+             .float2BV(),
+           true };
 }
 
 
@@ -100,7 +147,7 @@ ConstantBinOp::ConstantBinOp(Type &type, Constant &lhs, Constant &rhs, Op op)
   str += opname;
   str += rhs.getName();
   str += ')';
-  this->setName(move(str));
+  this->setName(std::move(str));
 }
 
 static void div_ub(const expr &a, const expr &b, State &s, bool sign) {
@@ -126,7 +173,7 @@ StateValue ConstantBinOp::toSMT(State &s) const {
     div_ub(a, b, s, false);
     break;
   }
-  return { move(val), ap && bp };
+  return { std::move(val), ap && bp };
 }
 
 expr ConstantBinOp::getTypeConstraints() const {
@@ -138,7 +185,7 @@ expr ConstantBinOp::getTypeConstraints() const {
 
 
 ConstantFn::ConstantFn(Type &type, string_view name, vector<Value*> &&args)
-  : Constant(type, ""), args(move(args)) {
+  : Constant(type, ""), args(std::move(args)) {
   unsigned num_args;
   if (name == "log2") {
     fn = LOG2;
@@ -165,7 +212,7 @@ ConstantFn::ConstantFn(Type &type, string_view name, vector<Value*> &&args)
     str += arg->getName();
   }
   str += ')';
-  this->setName(move(str));
+  this->setName(std::move(str));
 }
 
 StateValue ConstantFn::toSMT(State &s) const {
@@ -179,7 +226,7 @@ StateValue ConstantFn::toSMT(State &s) const {
     r = args[0]->bits();
     break;
   }
-  return { move(r), true };
+  return { std::move(r), true };
 }
 
 expr ConstantFn::getTypeConstraints() const {

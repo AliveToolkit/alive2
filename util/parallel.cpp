@@ -4,9 +4,8 @@
 #include "util/parallel.h"
 #include "util/compiler.h"
 #include <cassert>
-#include <fcntl.h>
-#include <fstream>
-#include <regex>
+#include <cstring>
+#include <cstdlib>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
@@ -179,16 +178,21 @@ static ssize_t safe_write(int fd, const void *void_buf, size_t count) {
  */
 void parallel::finishChild(bool is_timeout) {
   ensureChild();
+  /*
+   * return the token before performing writes that may block. this
+   * results in a short-term load violation but also it prevents a
+   * deadlock
+   */
+  putToken();
   if (is_timeout) {
     const char *msg = "ERROR: Timeout asynchronous\n\n";
-    safe_write(fd_to_parent, msg, strlen(msg));
+    safe_write(fd_to_parent, msg, std::strlen(msg));
   } else {
     childProcess &me = children.back();
-    auto data = move(me.output).str();
+    auto data = std::move(me.output).str();
     auto size = data.size();
     ENSURE(safe_write(me.pipe[1], data.c_str(), size) == (ssize_t)size);
   }
-  putToken();
 }
 
 void parallel::finishParent() {
@@ -207,14 +211,12 @@ void parallel::finishParent() {
 bool parallel::emitOutput() {
   ensureParent();
   std::string line;
-  std::regex rgx("^include\\(([0-9]+)\\)$");
   while (getline(parent_ss, line)) {
-    std::smatch sm;
-    if (std::regex_match(line, sm, rgx)) {
-      assert(sm.size() == 2);
-      int index = std::stoi(*std::next(sm.begin()));
+    if (line.starts_with("include(")) {
+      auto index = strtol(string_view(line).substr(sizeof("include(")-1).data(),
+                          nullptr, 10);
       if (children[index].eof) {
-        out_file << move(children[index].output).str();
+        out_file << std::move(children[index].output).str();
         stringstream().swap(children[index].output); // free the RAM
       } else {
         /*
@@ -228,12 +230,11 @@ bool parallel::emitOutput() {
         stringstream new_ss;
         new_ss << line << '\n';
         auto cur = parent_ss.tellg();
-        new_ss << move(parent_ss).str().substr(cur);
-        parent_ss.swap(new_ss);
+        new_ss << string_view(std::move(parent_ss).str()).substr(cur);
+        parent_ss = std::move(new_ss);
         return false;
       }
     } else {
-      assert(line.rfind("include(", 0) == std::string::npos);
       out_file << line << '\n';
     }
   }

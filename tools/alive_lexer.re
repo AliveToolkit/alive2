@@ -49,7 +49,7 @@ const char *const token_name[] = {
 };
 
 static void error(string &&str) {
-  throw LexException("[Lex] " + move(str), yylineno);
+  throw LexException("[Lex] " + std::move(str), yylineno);
 }
 
 static void COPY_STR(unsigned off = 0) {
@@ -103,6 +103,11 @@ space+ {
 "i" [1-9][0-9]* {
   yylval.num = strtoull((char*)YYTEXT+1, nullptr, 10);
   return INT_TYPE;
+}
+
+"<vscale" space* "x" space* @tag1 [1-9][0-9]* space* "x" {
+  yylval.num = strtoull((char*)tag1, nullptr, 10);
+  return SCALABLE_VECTOR_TYPE_PREFIX;
 }
 
 "<" space* @tag1 [1-9][0-9]* space* "x" {
@@ -223,20 +228,23 @@ space+ {
 "uge" { return UGE; }
 "ugt" { return UGT; }
 "call" { return CALL; }
-"noread" { return NOREAD; }
-"nowrite" { return NOWRITE; }
 "noreturn" { return NORETURN; }
 "willreturn" { return WILLRETURN; }
 "freeze" { return FREEZE; }
-"malloc" { return MALLOC; }
-"free" { return FREE; }
 "fshl" { return FSHL; }
 "fshr" { return FSHR; }
+"smul_fix" { return SMULFIX; }
+"umul_fix" { return UMULFIX; }
+"smul_fix_sat" { return SMULFIXSAT; }
+"umul_fix_sat" { return UMULFIXSAT; }
 "fma" { return FMA; }
-"fmax" { return FMAX; }
-"fmin" { return FMIN; }
+"fmaxnum" { return FMAXNUM; }
+"fminnum" { return FMINNUM; }
 "fmaximum" { return FMAXIMUM; }
 "fminimum" { return FMINIMUM; }
+"fmaximumnum" { return FMAXIMUMNUM; }
+"fminimumnum" { return FMINIMUMNUM; }
+"frexp" { return FREXP; }
 "extractelement" { return EXTRACTELEMENT; }
 "insertelement" { return INSERTELEMENT; }
 "shufflevector" { return SHUFFLEVECTOR; }
@@ -264,6 +272,12 @@ space+ {
 "reduce_smin" { return REDUCE_SMIN; }
 "reduce_umax" { return REDUCE_UMAX; }
 "reduce_umin" { return REDUCE_UMIN; }
+"reduce_fmaximumnum" { return REDUCE_FMAXIMUMNUM; }
+"reduce_fminimumnum" { return REDUCE_FMINIMUMNUM; }
+"reduce_fmaximum" { return REDUCE_FMAXIMUM; }
+"reduce_fminimum" { return REDUCE_FMINIMUM; }
+"reduce_fmax" { return REDUCE_FMAX; }
+"reduce_fmin" { return REDUCE_FMIN; }
 "fabs" { return FABS; }
 "fadd" { return FADD; }
 "fsub" { return FSUB; }
@@ -277,6 +291,13 @@ space+ {
 "smin" { return SMIN; }
 "smax" { return SMAX; }
 "abs" { return ABS; }
+"ucmp" { return UCMP; }
+"scmp" { return SCMP; }
+"clmul" { return CLMUL; }
+"pext" { return PEXT; }
+"pdep" { return PDEP; }
+"umulh" { return UMULH; }
+"smulh" { return SMULH; }
 "oeq" { return OEQ; }
 "ogt" { return OGT; }
 "oge" { return OGE; }
@@ -301,8 +322,12 @@ space+ {
 "ninf" { return NINF; }
 "nsz" { return NSZ; }
 "assume" { return ASSUME; }
-"assume_non_poison" { return ASSUME_NON_POISON; }
 "unreachable" { return UNREACH; }
+"memory" { return MEMORY; }
+"read" { return READ; }
+"readwrite" { return READ; }
+"write" { return WRITE; }
+"none" { return NONE; }
 
 [a-zA-Z][a-zA-Z0-9]* {
   COPY_STR();

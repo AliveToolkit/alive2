@@ -20,8 +20,10 @@ typedef struct _Z3_sort* Z3_sort;
 
 namespace smt {
 
+class AndExpr;
+
 class expr {
-  uintptr_t ptr;
+  uintptr_t ptr = 0;
 
   expr(Z3_ast ast) noexcept;
   bool isZ3Ast() const;
@@ -61,9 +63,9 @@ class expr {
   bool isTernaryOp(expr &a, expr &b, expr &c, int z3op) const;
 
 public:
-  expr() : ptr(0) {}
+  expr() = default;
 
-  expr(expr &&other) noexcept : ptr(0) {
+  expr(expr &&other) noexcept {
     std::swap(ptr, other.ptr);
   }
 
@@ -87,8 +89,10 @@ public:
   static expr mkQuad(double n);
   static expr mkNaN(const expr &type);
   static expr mkNumber(const char *n, const expr &type);
+  static expr mkQVar(unsigned n, const expr &type);
+  static expr mkQVar(unsigned n, unsigned bits);
   static expr mkVar(const char *name, const expr &type);
-  static expr mkVar(const char *name, unsigned bits);
+  static expr mkVar(const char *name, unsigned bits, bool fresh = false);
   static expr mkBoolVar(const char *name);
   static expr mkHalfVar(const char *name);
   static expr mkBFloatVar(const char *name);
@@ -111,8 +115,10 @@ public:
 
   bool isConst() const;
   bool isVar() const;
+  bool isQVar() const;
   bool isBV() const;
   bool isBool() const;
+  bool isFloat() const;
   bool isTrue() const;
   bool isFalse() const;
   bool isZero() const;
@@ -125,6 +131,7 @@ public:
   unsigned bits() const;
   bool isUInt(uint64_t &n) const;
   bool isInt(int64_t &n) const;
+  bool isSameTypeOf(const expr &other) const;
 
   bool isEq(expr &lhs, expr &rhs) const;
   bool isSLE(expr &lhs, expr &rhs) const;
@@ -133,6 +140,7 @@ public:
   bool isConcat(expr &a, expr &b) const;
   bool isExtract(expr &e, unsigned &high, unsigned &low) const;
   bool isSignExt(expr &val) const;
+  bool isAShr(expr &a, expr &b) const;
   bool isAnd(expr &a, expr &b) const;
   bool isNot(expr &neg) const;
   bool isAdd(expr &a, expr &b) const;
@@ -141,12 +149,16 @@ public:
   bool isConstArray(expr &val) const;
   bool isStore(expr &array, expr &idx, expr &val) const;
   bool isLoad(expr &array, expr &idx) const;
+  bool isLambda(expr &body) const;
+  expr lambdaIdxType() const;
 
   bool isFPAdd(expr &rounding, expr &lhs, expr &rhs) const;
   bool isFPSub(expr &rounding, expr &lhs, expr &rhs) const;
   bool isFPMul(expr &rounding, expr &lhs, expr &rhs) const;
   bool isFPDiv(expr &rounding, expr &lhs, expr &rhs) const;
   bool isFPNeg(expr &neg) const;
+  bool isFAbs(expr &val) const;
+  bool isIsFPZero() const;
   bool isNaNCheck(expr &fp) const;
   bool isfloat2BV(expr &fp) const;
 
@@ -172,6 +184,7 @@ public:
 
   expr add_no_soverflow(const expr &rhs) const;
   expr add_no_uoverflow(const expr &rhs) const;
+  expr add_no_usoverflow(const expr &rhs) const;
   expr sub_no_soverflow(const expr &rhs) const;
   expr sub_no_uoverflow(const expr &rhs) const;
   expr mul_no_soverflow(const expr &rhs) const;
@@ -185,18 +198,28 @@ public:
 
   static expr fshl(const expr &a, const expr &b, const expr &c);
   static expr fshr(const expr &a, const expr &b, const expr &c);
+  static expr smul_fix(const expr &a, const expr &b, const expr &c);
+  static expr smul_fix_no_soverflow(const expr &a, const expr &b, const expr &c);
+  static expr umul_fix(const expr &a, const expr &b, const expr &c);
+  static expr umul_fix_no_uoverflow(const expr &a, const expr &b, const expr &c);
+  static expr smul_fix_sat(const expr &a, const expr &b, const expr &c);
+  static expr umul_fix_sat(const expr &a, const expr &b, const expr &c);
 
   expr shl_no_soverflow(const expr &rhs) const;
   expr shl_no_uoverflow(const expr &rhs) const;
   expr ashr_exact(const expr &rhs) const;
   expr lshr_exact(const expr &rhs) const;
 
+  expr isPowerOf2() const;
   expr log2(unsigned bw_output) const;
   expr bswap() const;
   expr bitreverse() const;
   expr cttz(const expr &val_zero) const;
   expr ctlz() const;
   expr ctpop() const;
+  expr clmul(const expr &rhs) const;
+  expr pext(const expr &mask) const;
+  expr pdep(const expr &mask) const;
 
   expr umin(const expr &rhs) const;
   expr umax(const expr &rhs) const;
@@ -205,27 +228,40 @@ public:
 
   expr abs() const;
 
+  expr round_up(const expr &power_of_two) const;
+  expr round_up_bits(const expr &nbits) const;
+  expr round_up_bits_no_overflow(const expr &nbits) const;
+
   expr isNaN() const;
   expr isInf() const;
   expr isFPZero() const;
   expr isFPNegative() const;
   expr isFPNegZero() const;
+  expr isFPNormal() const;
+  expr isFPSubNormal() const;
 
-  expr fadd(const expr &rhs) const;
-  expr fsub(const expr &rhs) const;
-  expr fmul(const expr &rhs) const;
-  expr fdiv(const expr &rhs) const;
+  static expr rne();
+  static expr rna();
+  static expr rtp();
+  static expr rtn();
+  static expr rtz();
+
+  expr fadd(const expr &rhs, const expr &rm) const;
+  expr fsub(const expr &rhs, const expr &rm) const;
+  expr fmul(const expr &rhs, const expr &rm) const;
+  expr fdiv(const expr &rhs, const expr &rm) const;
+  expr frem(const expr &rhs) const;
   expr fabs() const;
   expr fneg() const;
-  expr sqrt() const;
+  expr copysign(const expr &sign) const;
+  expr sqrt(const expr &rm) const;
+  std::pair<expr, expr> frexp() const;
 
-  static expr fma(const expr &a, const expr &b, const expr &c);
+  static expr fma(const expr &a, const expr &b, const expr &c, const expr &rm);
 
   expr ceil() const;
   expr floor() const;
-  expr roundna() const;
-  expr roundne() const;
-  expr roundtz() const;
+  expr round(const expr &rm) const;
 
   expr foeq(const expr &rhs) const;
   expr fogt(const expr &rhs) const;
@@ -259,6 +295,7 @@ public:
   void operator&=(const expr &rhs);
   void operator|=(const expr &rhs);
 
+  static expr mk_and(const std::vector<expr> &vals);
   static expr mk_and(const std::set<expr> &vals);
   static expr mk_or(const std::set<expr> &vals);
 
@@ -275,7 +312,9 @@ public:
   expr sgt(const expr &rhs) const;
 
   expr ule(uint64_t rhs) const;
+  expr ule_extend(uint64_t rhs) const;
   expr ult(uint64_t rhs) const;
+  expr ult_extend(uint64_t rhs) const;
   expr uge(uint64_t rhs) const;
   expr ugt(uint64_t rhs) const;
   expr sle(int64_t rhs) const;
@@ -292,17 +331,18 @@ public:
   expr concat(const expr &rhs) const;
   expr concat_zeros(unsigned bits) const;
   expr extract(unsigned high, unsigned low, unsigned depth = 3) const;
+  expr sign() const;
 
   expr toBVBool() const;
   expr float2BV() const;
   expr float2Real() const;
   expr BV2float(const expr &type) const;
-  expr float2Float(const expr &type) const;
+  expr float2Float(const expr &type, const expr &rm) const;
 
-  expr fp2sint(unsigned bits) const;
-  expr fp2uint(unsigned bits) const;
-  expr sint2fp(const expr &type) const;
-  expr uint2fp(const expr &type) const;
+  expr fp2sint(unsigned bits, const expr &rm) const;
+  expr fp2uint(unsigned bits, const expr &rm) const;
+  expr sint2fp(const expr &type, const expr &rm) const;
+  expr uint2fp(const expr &type, const expr &rm) const;
 
   // we don't expose SMT expr types, so range must be passed as a dummy value
   // of the desired type
@@ -317,32 +357,45 @@ public:
   static expr mkConstArray(const expr &domain, const expr &value);
 
   expr store(const expr &idx, const expr &val) const;
-  expr load(const expr &idx) const;
+  expr load(const expr &idx, uint64_t max_idx = UINT64_MAX) const;
 
   static expr mkIf(const expr &cond, const expr &then, const expr &els);
   static expr mkForAll(const std::set<expr> &vars, expr &&val);
-  static expr mkLambda(const expr &var, const expr &val);
+  static expr mkForAll(unsigned num_vars, const expr *vars, const char **names,
+                       expr &&val);
+  static expr mkLambda(const expr &var, const char *var_name, const expr &val);
 
   expr simplify() const;
   expr simplifyNoTimeout() const;
 
+  expr foldTopLevel() const;
+
   // replace v1 -> v2
   expr subst(const std::vector<std::pair<expr, expr>> &repls) const;
+  expr subst_simplify(const std::vector<std::pair<expr, expr>> &repls) const;
   expr subst(const expr &from, const expr &to) const;
 
-  // replace quantified variables in increasing index order
-  expr subst(const std::vector<expr> &repls) const;
+  // replace the 1st quantified variable
+  expr subst_var(const expr &repl) const;
+
+  // turn all expressions in 'constraints' into true
+  expr propagate(const AndExpr &constraints) const;
 
   std::set<expr> vars() const;
   static std::set<expr> vars(const std::vector<const expr*> &exprs);
 
   std::set<expr> leafs(unsigned max = 64) const;
 
+  std::set<expr> get_apps_of(const char *fn_name, const char *prefix) const;
+
   void printUnsigned(std::ostream &os) const;
   void printSigned(std::ostream &os) const;
   void printHexadecimal(std::ostream &os) const;
-  std::string numeral_string() const;
-  std::string fn_name() const; // empty if not a function
+  // WARNING: these are temporary strings; don't store them
+  std::string_view numeral_string() const;
+  std::string_view fn_name() const; // empty if not a function
+
+  unsigned getFnNumArgs() const;
   expr getFnArg(unsigned i) const;
   friend std::ostream &operator<<(std::ostream &os, const expr &e);
 
@@ -360,20 +413,23 @@ public:
   static bool allValid() { return true; }
 
   friend class Solver;
+  friend class FnModel;
   friend class Model;
 };
 
 
 #define mkIf_fold(c, a, b) \
-  mkIf_fold_fn(c, [&]() { return a; }, [&]() { return b; })
+  mkIf_fold_fn<std::remove_cvref_t<decltype(a)>>( \
+      c, [&]() -> decltype(auto) { return a; }, \
+      [&]() -> decltype(auto) { return b; })
 
-template <typename T1, typename T2>
-static expr mkIf_fold_fn(const expr &cond, T1 &&a, T2 &&b) {
+template <typename RetTy, typename T1, typename T2>
+static inline RetTy mkIf_fold_fn(const expr &cond, T1 &&a, T2 &&b) {
   if (cond.isTrue())
     return a();
   if (cond.isFalse())
     return b();
-  return expr::mkIf(cond, a(), b());
+  return RetTy::mkIf(cond, a(), b());
 }
 
 }

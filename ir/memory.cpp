@@ -2,38 +2,48 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "ir/memory.h"
+#include "ir/function.h"
 #include "ir/globals.h"
 #include "ir/state.h"
 #include "ir/value.h"
 #include "smt/solver.h"
 #include "util/compiler.h"
+#include "util/config.h"
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <numeric>
 #include <string>
+
+#define MAX_STORED_PTRS_SET 3
 
 using namespace IR;
 using namespace smt;
 using namespace std;
 using namespace util;
 
-  // Non-local block ids (assuming that no block is optimized out):
-  // 1. null block: has_null_block
-  // 2. global vars in source:
-  //      + num_consts_src    (constant globals)
-  //      + num_globals_src   (all globals incl constant)
-  // 3. pointer argument inputs:
-  //      has_null_block + num_globals_src + num_ptrinputs
-  // 4. nonlocal blocks returned by loads/calls:
-  //      has_null_block + num_globals_src + num_ptrinputs + 1 -> ...
-  // 5. a block reserved for encoding the memory touched by calls:
-  //      num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall
-  // 6. 1 block per inaccessiblememonly
-  //      + num_inaccessiblememonly_fns ~ num_nonlocals_src - 1
-  // 7. constant global vars in target only:
-  //      num_nonlocals_src ~ num_nonlocals - 1
-  //            (constant globals in target only)
+// Non-local block ids (assuming that no block is optimized out):
+// 1. null block: has_null_block
+// 2. global vars in source:
+//      + num_consts_src    (constant globals)
+//      + num_globals_src   (all globals incl constant)
+// 3. pointer argument inputs:
+//      has_null_block + num_globals_src + num_ptrinputs
+// 4. nonlocal blocks returned by loads/calls:
+//      has_null_block + num_globals_src + num_ptrinputs -> ...
+// 5. a block reserved for encoding the memory touched by calls:
+//      num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall
+// 6. 1 block per inaccessiblememonly
+//      + num_inaccessiblememonly_fns ~ num_nonlocals_src - 1
+// 7. constant global vars in target only:
+//      num_nonlocals_src ~ num_nonlocals - 1
+//            (constant globals in target only)
 
 //--- Functions for non-local block analysis based on bid ---//
+
+static bool skip_null() {
+  return has_null_block && !null_is_dereferenceable;
+}
 
 // If include_tgt is true, return true if bid is a global var existing in target
 // only as well
@@ -43,12 +53,13 @@ static bool is_globalvar(unsigned bid, bool include_tgt) {
   return srcglb || (include_tgt && tgtglb);
 }
 
-static bool is_constglb(unsigned bid) {
+static bool is_constglb(unsigned bid, bool src_only = false) {
   if (has_null_block <= bid && bid < num_consts_src + has_null_block) {
     // src constglb
     assert(is_globalvar(bid, false));
     return true;
-  } else if (num_nonlocals_src <= bid && bid < num_nonlocals) {
+  }
+  if (!src_only && num_nonlocals_src <= bid && bid < num_nonlocals) {
     // tgt constglb
     assert(!is_globalvar(bid, false) &&
             is_globalvar(bid, true));
@@ -60,14 +71,14 @@ static bool is_constglb(unsigned bid) {
 // Return true if bid is the nonlocal block used to encode function calls' side
 // effects
 static unsigned get_fncallmem_bid() {
-  assert(has_write_fncall);
-  return num_nonlocals_src - num_inaccessiblememonly_fns - 1;
+  assert(has_write_fncall || num_inaccessiblememonly_fns > 0);
+  return num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall;
 }
 
 static bool is_fncall_mem(unsigned bid) {
-  if (!has_write_fncall)
+  if (!has_write_fncall && num_inaccessiblememonly_fns == 0)
     return false;
-  return bid == get_fncallmem_bid();
+  return bid >= get_fncallmem_bid() && bid < num_nonlocals_src;
 }
 
 static void ensure_non_fncallmem(const Pointer &p) {
@@ -88,41 +99,72 @@ static bool always_alive(unsigned bid) {
 }
 
 // bid: nonlocal block id
-static bool always_noread(unsigned bid) {
-  return bid < has_null_block || is_fncall_mem(bid);
+static bool always_noread(unsigned bid, bool is_fncall_accessible = false) {
+  return (!null_is_dereferenceable && bid < has_null_block) ||
+         (!is_fncall_accessible && is_fncall_mem(bid));
 }
 
 // bid: nonlocal block id
-static bool always_nowrite(unsigned bid) {
-  return always_noread(bid) || is_constglb(bid);
+static bool always_nowrite(unsigned bid, bool src_only = false,
+                           bool is_fncall_accessible = false) {
+  return always_noread(bid, is_fncall_accessible) || is_constglb(bid, src_only);
+}
+
+static expr mk_block_if(const expr &cond, expr then, expr els) {
+  if (cond.isTrue())
+    return then;
+  if (cond.isFalse())
+    return els;
+
+  bool is_bv1 = then.isBV();
+  bool is_bv2 = els.isBV();
+  if (is_bv1 != is_bv2) {
+    expr offset = expr::mkUInt(0, Pointer::bitsShortOffset());
+    if (is_bv1)
+      then = expr::mkConstArray(offset, then);
+    else
+      els  = expr::mkConstArray(offset, els);
+  }
+  return expr::mkIf(cond, then, els);
 }
 
 
 static unsigned next_local_bid;
+static unsigned next_const_bid;
 static unsigned next_global_bid;
 static unsigned next_ptr_input;
 
+
+static bool does_int_mem_access() {
+  return does_int_load || does_int_store;
+}
+
+static bool does_ptr_mem_access() {
+  return does_ptr_load || does_ptr_store;
+}
+
 static bool byte_has_ptr_bit() {
-  return does_int_mem_access && does_ptr_mem_access;
+  return does_int_mem_access() && does_ptr_mem_access();
 }
 
 static unsigned bits_ptr_byte_offset() {
-  assert(!does_ptr_mem_access || bits_byte <= bits_program_pointer);
-  return bits_byte < bits_program_pointer ? 3 : 0;
+  if (bits_byte >= bits_program_pointer)
+    return 0;
+  return std::countr_zero(bits_program_pointer / bits_byte);
 }
 
 static unsigned padding_ptr_byte() {
-  return Byte::bitsByte() - does_int_mem_access - 1 - Pointer::totalBits()
+  return Byte::bitsByte() - byte_has_ptr_bit() - 1 - Pointer::totalBits()
                           - bits_ptr_byte_offset();
 }
 
 static unsigned padding_nonptr_byte() {
   return
-    Byte::bitsByte() - does_ptr_mem_access - bits_byte - bits_poison_per_byte;
+    Byte::bitsByte() - byte_has_ptr_bit() - bits_byte - bits_poison_per_byte;
 }
 
 static expr concat_if(const expr &ifvalid, expr &&e) {
-  return ifvalid.isValid() ? ifvalid.concat(e) : move(e);
+  return ifvalid.isValid() ? ifvalid.concat(e) : std::move(e);
 }
 
 static string local_name(const State *s, const char *name) {
@@ -132,6 +174,11 @@ static string local_name(const State *s, const char *name) {
 static bool align_ge_size(const expr &align, const expr &size) {
   uint64_t algn, sz;
   return align.isUInt(algn) && size.isUInt(sz) && (1ull << algn) >= sz;
+}
+
+static bool align_gt_size(const expr &align, const expr &size) {
+  uint64_t algn, sz;
+  return align.isUInt(algn) && size.isUInt(sz) && (1ull << algn) > sz;
 }
 
 // Assumes that both begin + len don't overflow
@@ -165,10 +212,10 @@ static void store_bv(Pointer &p, const expr &val, expr &local,
     if (!bw)
       return expr();
     auto bid = bid0.zextOrTrunc(bw);
-    auto one = expr::mkUInt(1, bw) << bid;
+    auto one = expr::mkUInt(1, var) << bid;
     auto full = expr::mkInt(-1, bid);
-    auto mask = (full << (bid + expr::mkUInt(1, bw))) |
-                full.lshr(expr::mkUInt(bw, bw) - bid);
+    auto mask = (full << (bid + expr::mkUInt(1, var))) |
+                full.lshr(expr::mkUInt(bw, var) - bid);
     return expr::mkIf(val, var | one, var & mask);
   };
 
@@ -179,7 +226,7 @@ static void store_bv(Pointer &p, const expr &val, expr &local,
 
 namespace IR {
 
-Byte::Byte(const Memory &m, expr &&byterepr) : m(m), p(move(byterepr)) {
+Byte::Byte(const Memory &m, expr &&byterepr) : m(m), p(std::move(byterepr)) {
   assert(!p.isValid() || p.bits() == bitsByte());
 }
 
@@ -188,7 +235,7 @@ Byte::Byte(const Memory &m, const StateValue &ptr, unsigned i) : m(m) {
   assert(bits_program_pointer <= 64 && bits_program_pointer % 8 == 0);
   assert(i == 0 || bits_ptr_byte_offset() > 0);
 
-  if (!does_ptr_mem_access) {
+  if (!does_ptr_mem_access()) {
     p = expr::mkUInt(0, bitsByte());
     return;
   }
@@ -210,7 +257,7 @@ Byte::Byte(const Memory &m, const StateValue &v) : m(m) {
   assert(!v.isValid() || v.non_poison.isBool() ||
          v.non_poison.bits() == bits_poison_per_byte);
 
-  if (!does_int_mem_access) {
+  if (!does_int_mem_access()) {
     p = expr::mkUInt(0, bitsByte());
     return;
   }
@@ -222,7 +269,8 @@ Byte::Byte(const Memory &m, const StateValue &v) : m(m) {
                            expr::mkInt(-1, bits_poison_per_byte),
                            expr::mkUInt(0, bits_poison_per_byte))
               : v.non_poison;
-  p = concat_if(p, np.concat(v.value).concat_zeros(padding_nonptr_byte()));
+  p = concat_if(p, np.concat(v.value));
+  p = p.concat_zeros(padding_nonptr_byte());
   assert(!p.isValid() || p.bits() == bitsByte());
 }
 
@@ -231,19 +279,14 @@ Byte Byte::mkPoisonByte(const Memory &m) {
 }
 
 expr Byte::isPtr() const {
-  if (!does_ptr_mem_access)
-    return false;
-  if (!does_int_mem_access)
-    return true;
-  auto bit = p.bits() - 1;
-  return p.extract(bit, bit) == 1;
+  if (!byte_has_ptr_bit())
+    return does_ptr_mem_access();
+  return p.sign() == 1;
 }
 
 expr Byte::ptrNonpoison() const {
-  if (!does_ptr_mem_access)
-    return true;
   auto bit = p.bits() - 1 - byte_has_ptr_bit();
-  return p.extract(bit, bit) == 1;
+  return isAsmMode() ? expr(true) : p.extract(bit, bit) == 1;
 }
 
 Pointer Byte::ptr() const {
@@ -251,7 +294,7 @@ Pointer Byte::ptr() const {
 }
 
 expr Byte::ptrValue() const {
-  if (!does_ptr_mem_access)
+  if (!does_ptr_mem_access())
     return expr::mkUInt(0, Pointer::totalBits());
 
   auto start = bits_ptr_byte_offset() + padding_ptr_byte();
@@ -259,7 +302,7 @@ expr Byte::ptrValue() const {
 }
 
 expr Byte::ptrByteoffset() const {
-  if (!does_ptr_mem_access)
+  if (!does_ptr_mem_access())
     return expr::mkUInt(0, bits_ptr_byte_offset());
   if (bits_ptr_byte_offset() == 0)
     return expr::mkUInt(0, 1);
@@ -269,87 +312,192 @@ expr Byte::ptrByteoffset() const {
 }
 
 expr Byte::nonptrNonpoison() const {
-  if (!does_int_mem_access)
-    return expr::mkUInt(0, bits_poison_per_byte);
+  if (!does_int_mem_access())
+    return expr::mkUInt(0, 1);
+  if (isAsmMode())
+    return expr::mkInt(-1, bits_poison_per_byte);
+
   unsigned start = padding_nonptr_byte() + bits_byte;
   return p.extract(start + bits_poison_per_byte - 1, start);
 }
 
+expr Byte::boolNonptrNonpoison() const {
+  expr np = nonptrNonpoison();
+  return np == expr::mkInt(-1, np);
+}
+
 expr Byte::nonptrValue() const {
-  if (!does_int_mem_access)
+  if (!does_int_mem_access())
     return expr::mkUInt(0, bits_byte);
   unsigned start = padding_nonptr_byte();
   return p.extract(start + bits_byte - 1, start);
 }
 
 expr Byte::isPoison() const {
+  if (!does_int_mem_access())
+    return does_ptr_mem_access() ? !ptrNonpoison() : true;
+  if (isAsmMode())
+    return false;
+
   expr np = nonptrNonpoison();
   if (byte_has_ptr_bit() && bits_poison_per_byte == 1) {
     assert(!np.isValid() || ptrNonpoison().eq(np == 1));
-    return np == 0;
+    return np != 1;
   }
   return expr::mkIf(isPtr(), !ptrNonpoison(), np != expr::mkInt(-1, np));
+}
+
+expr Byte::nonPoison() const {
+  if (isAsmMode())
+    return expr::mkInt(-1, bits_poison_per_byte);
+  if (!does_int_mem_access())
+    return ptrNonpoison();
+
+  expr np = nonptrNonpoison();
+  if (byte_has_ptr_bit() && bits_poison_per_byte == 1) {
+    assert(!np.isValid() || ptrNonpoison().eq(np == 1));
+    return np;
+  }
+  return expr::mkIf(isPtr(),
+                    expr::mkIf(ptrNonpoison(), expr::mkInt(-1, np),
+                                               expr::mkUInt(0, np)),
+                    np);
 }
 
 expr Byte::isZero() const {
   return expr::mkIf(isPtr(), ptr().isNull(), nonptrValue() == 0);
 }
 
-expr Byte::refined(const Byte &other) const {
-  if (eq(other))
-    return true;
+bool Byte::isAsmMode() const {
+  return m.isAsmMode();
+}
 
-  // refinement if offset had non-ptr value
+expr Byte::castPtrToInt() const {
+  auto offset = ptrByteoffset().zextOrTrunc(bits_ptr_address);
+       offset = offset * expr::mkUInt(bits_byte, offset);
+  return ptr().getAddress().lshr(offset).zextOrTrunc(bits_byte);
+}
+
+expr Byte::forceCastToInt() const {
+  return mkIf_fold(isPtr(), castPtrToInt(), nonptrValue());
+}
+
+expr TypedByte::isPtr() const {
+  return (type & DATA_PTR) ? byte.isPtr() : expr(false);
+}
+
+expr TypedByte::forceCastToInt() const {
+  switch (type) {
+  case DATA_NONE: return expr::mkUInt(0, bits_byte);
+  case DATA_INT:  return nonptrValue();
+  case DATA_PTR:  return castPtrToInt();
+  case DATA_ANY:  return byte.forceCastToInt();
+  }
+}
+
+expr TypedByte::nonPoison() const {
+  if (isAsmMode())
+    return expr::mkInt(-1, bits_poison_per_byte);
+
+  switch (type) {
+  case DATA_NONE: return expr::mkUInt(0, bits_poison_per_byte);
+  case DATA_INT:  return nonptrNonpoison();
+  case DATA_ANY:  return byte.nonPoison();
+  case DATA_PTR:  {
+    auto np = ptrNonpoison();
+    if (!does_int_mem_access())
+      return np;
+
+    auto zero = expr::mkUInt(0, bits_poison_per_byte);
+    return expr::mkIf(np, expr::mkInt(-1, zero), zero);
+  }
+  }
+}
+
+expr TypedByte::isPoison() const {
+  switch (type) {
+  case DATA_NONE: return expr(!isAsmMode());
+  case DATA_PTR:  return !ptrNonpoison();
+  case DATA_ANY:  return byte.isPoison();
+  case DATA_INT: {
+    auto np = nonptrNonpoison();
+    return np != expr::mkInt(-1, np);
+  }
+  }
+}
+
+expr TypedByte::refined(const TypedByte &other) const {
+  bool asm_mode = other.isAsmMode();
+  expr is_ptr = isPtr();
+  expr is_ptr2 = other.isPtr();
+
+  // allow int -> ptr type punning
   expr v1 = nonptrValue();
-  expr v2 = other.nonptrValue();
+  expr v2 = other.forceCastToInt();
   expr np1 = nonptrNonpoison();
-  expr np2 = other.nonptrNonpoison();
+  expr np2 = other.nonPoison();
 
-  expr int_cnstr;
-  if (bits_poison_per_byte == bits_byte) {
-    int_cnstr = (np2 & np1) == np1 && (v1 & np1) == (v2 & np1);
-  }
-  else if (bits_poison_per_byte > 1) {
-    assert((bits_byte % bits_poison_per_byte) == 0);
-    unsigned bits_val = bits_byte / bits_poison_per_byte;
-    int_cnstr = true;
-    for (unsigned i = 0; i < bits_poison_per_byte; ++i) {
-      expr ev1 = v1.extract((i+1) * bits_val - 1, i * bits_val);
-      expr ev2 = v2.extract((i+1) * bits_val - 1, i * bits_val);
-      expr enp1 = np1.extract(i, i);
-      expr enp2 = np2.extract(i, i);
-      int_cnstr
-        &= enp1 == 0 || ((enp1.eq(enp2) ? true : enp2 == 1) && ev1 == ev2);
+  // int byte
+  expr int_cnstr = true;
+
+  if (does_int_store) {
+    if (bits_poison_per_byte == bits_byte) {
+      int_cnstr &= (np2 & np1) == np1 && (v1 & np1) == (v2 & np1);
     }
-  } else {
-    assert(!np1.isValid() || np1.bits() == 1);
-    int_cnstr = np1 == 0 || ((np1.eq(np2) ? true : np2 == 1) && v1 == v2);
+    else if (bits_poison_per_byte > 1) {
+      assert((bits_byte % bits_poison_per_byte) == 0);
+      unsigned bits_val = bits_byte / bits_poison_per_byte;
+      for (unsigned i = 0; i < bits_poison_per_byte; ++i) {
+        expr ev1 = v1.extract((i+1) * bits_val - 1, i * bits_val);
+        expr ev2 = v2.extract((i+1) * bits_val - 1, i * bits_val);
+        expr enp1 = np1.extract(i, i);
+        expr enp2 = np2.extract(i, i);
+        int_cnstr
+          &= enp1 == 0 || ((enp1.eq(enp2) ? true : enp2 == 1) && ev1 == ev2);
+      }
+    } else {
+      assert(!np1.isValid() || np1.bits() == 1);
+      int_cnstr &= np1 == 0 || ((np1.eq(np2) ? true : np2 == 1) && v1 == v2);
+    }
   }
+
+  expr ptr_cnstr;
 
   // fast path: if we didn't do any ptr store, then all ptrs in memory were
   // already there and don't need checking
-  expr is_ptr = isPtr();
-  expr is_ptr2 = other.isPtr();
-  expr ptr_cnstr;
-  if (!does_ptr_store || is_ptr.isFalse() || is_ptr2.isFalse()) {
-    ptr_cnstr = *this == other;
+  if (!does_ptr_store || is_ptr.isFalse()) {
+    ptr_cnstr = true;
+  } else if (!does_int_store) {
+    ptr_cnstr = ptrNonpoison().implies(
+                  other.ptrNonpoison() &&
+                  ptrByteoffset() == other.ptrByteoffset() &&
+                  ptr().refined(other.ptr()));
   } else {
-    ptr_cnstr = !ptrNonpoison() ||
-                  (other.ptrNonpoison() &&
-                   ptrByteoffset() == other.ptrByteoffset() &&
-                   ptr().refined(other.ptr()));
+    auto other_int = other.nonptrValue();
+    ptr_cnstr = ptrNonpoison().implies(
+                  expr::mkIf(is_ptr2,
+                    other.ptrNonpoison() &&
+                    ptrByteoffset() == other.ptrByteoffset() &&
+                    ptr().refined(other.ptr()),
+
+                    // allow a ptr without provenance to be replaced with an
+                    // integer
+                    other.boolNonptrNonpoison() &&
+                    (asm_mode ? castPtrToInt() == other_int
+                              : (ptr().isLogical()
+                                      .implies(ptr().getBid() == 0) &&
+                                  ptr().getAddress()
+                                      .zextOrTrunc(other_int.bits()) ==
+                                          other_int)
+                    )));
   }
-  return expr::mkIf(is_ptr == is_ptr2,
-                    expr::mkIf(is_ptr, ptr_cnstr, int_cnstr),
-                    // allow null ptr <-> zero
-                    isPoison() ||
-                      (isZero() && !other.isPoison() && other.isZero()));
+  return expr::mkIf(is_ptr, ptr_cnstr, int_cnstr);
 }
 
 unsigned Byte::bitsByte() {
-  unsigned ptr_bits = does_ptr_mem_access *
+  unsigned ptr_bits = does_ptr_mem_access() *
                         (1 + Pointer::totalBits() + bits_ptr_byte_offset());
-  unsigned int_bits = does_int_mem_access * (bits_byte + bits_poison_per_byte);
+  unsigned int_bits = does_int_mem_access() * (bits_byte + bits_poison_per_byte);
   // allow at least 1 bit if there's no memory access
   return max(1u, byte_has_ptr_bit() + max(ptr_bits, int_bits));
 }
@@ -358,17 +506,18 @@ ostream& operator<<(ostream &os, const Byte &byte) {
   if (byte.isPtr().isTrue()) {
     if (byte.ptrNonpoison().isTrue()) {
       os << byte.ptr() << ", byte offset=";
-      byte.ptrByteoffset().printSigned(os);
+      byte.ptrByteoffset().printUnsigned(os);
     } else {
       os << "poison";
     }
   } else {
     auto np = byte.nonptrNonpoison();
     auto val = byte.nonptrValue();
+    if (np.isZero())
+      return os << "poison";
+
     if (np.isAllOnes()) {
       val.printHexadecimal(os);
-    } else if (np.isZero()) {
-      os << "poison";
     } else {
       os << "#b";
       for (unsigned i = 0; i < bits_poison_per_byte; ++i) {
@@ -382,12 +531,29 @@ ostream& operator<<(ostream &os, const Byte &byte) {
   return os;
 }
 
+unsigned Memory::bitsAlignmentInfo() {
+  return ilog2_ceil(bits_size_t, false);
+}
+
 bool Memory::observesAddresses() {
-  return observes_addresses;
+  return true; //observes_addresses;
+}
+
+static bool isFnReturnValue(const expr &e) {
+  expr arr, idx;
+  if (e.isLoad(arr, idx))
+    return isFnReturnValue(arr);
+
+  expr val;
+  unsigned hi, lo;
+  if (e.isExtract(val, hi, lo))
+    return isFnReturnValue(val);
+
+  return e.fn_name().starts_with("#fnret_");
 }
 
 int Memory::isInitialMemBlock(const expr &e, bool match_any_init) {
-  string name;
+  string_view name;
   expr load, blk, idx;
   unsigned hi, lo;
   if (e.isExtract(load, hi, lo) && load.isLoad(blk, idx))
@@ -395,55 +561,68 @@ int Memory::isInitialMemBlock(const expr &e, bool match_any_init) {
   else
     name = e.fn_name();
 
-  if (string_view(name).substr(0, 9) == "init_mem_")
+  if (name.starts_with("init_mem_"))
     return 1;
 
-  return match_any_init && string_view(name).substr(0, 8) == "blk_val!" ? 2 : 0;
+  return match_any_init && name.starts_with("blk_val!") ? 2 : 0;
 }
+
+bool Memory::isInitialMemoryOrLoad(const expr &e, bool match_any_init) {
+  expr arr, idx;
+  if (e.isLoad(arr, idx))
+    return isInitialMemoryOrLoad(arr, match_any_init);
+
+  expr val;
+  unsigned hi, lo;
+  if (e.isExtract(val, hi, lo))
+    return isInitialMemoryOrLoad(val, match_any_init);
+
+  return isInitialMemBlock(e, match_any_init) != 0;
 }
-
-static void pad(StateValue &v, unsigned amount, State &s) {
-  if (amount == 0)
-    return;
-
-  expr ty = expr::mkUInt(0, amount);
-  auto pad = [&](expr &v) {
-    expr var = expr::mkFreshVar("padding", ty);
-    v = var.concat(v);
-    s.addQuantVar(var);
-  };
-
-  pad(v.value);
-  if (!v.non_poison.isBool())
-    pad(v.non_poison);
 }
 
 static vector<Byte> valueToBytes(const StateValue &val, const Type &fromType,
-                                 const Memory &mem, State *s) {
+                                 const Memory &mem, State &s) {
   vector<Byte> bytes;
   if (fromType.isPtrType()) {
     Pointer p(mem, val.value);
     unsigned bytesize = bits_program_pointer / bits_byte;
 
     // constant global can't store pointers that alias with local blocks
-    if (s->isInitializationPhase() && !p.isLocal().isFalse()) {
+    if (s.isInitializationPhase() && !p.isLocal().isFalse()) {
       expr bid  = expr::mkUInt(0, 1).concat(p.getShortBid());
-      expr off  = p.getOffset();
-      expr attr = p.getAttrs();
-      p.~Pointer();
-      new (&p) Pointer(mem, bid, off, attr);
+      p = Pointer(mem, bid, p.getOffset(), p.getAttrs());
     }
 
     for (unsigned i = 0; i < bytesize; ++i)
       bytes.emplace_back(mem, StateValue(expr(p()), expr(val.non_poison)), i);
   } else {
     assert(!fromType.isAggregateType() || isNonPtrVector(fromType));
-    StateValue bvval = fromType.toInt(*s, val);
+    StateValue bvval = fromType.toInt(s, val);
     unsigned bitsize = bvval.bits();
     unsigned bytesize = divide_up(bitsize, bits_byte);
 
-    pad(bvval, bytesize * bits_byte - bitsize, *s);
+    // There are no sub-byte accesses in assembly, except in the initializers
+    // of globals, which are zero-extended like any other store.
+    if (mem.isAsmMode() && !s.isInitializationPhase() && (bitsize % 8) != 0) {
+      s.addUB(expr(false));
+    }
+
     unsigned np_mul = bits_poison_per_byte;
+
+    // Zero-extend non-byte-sized values. The padding is poison if all value
+    // bits in the last byte are poison.
+    if (unsigned pad_bits = bytesize * bits_byte - bitsize) {
+      bvval.value = bvval.value.zext(pad_bits);
+
+      unsigned np_bits = bvval.non_poison.bits();
+      if (unsigned np_pad = bytesize * np_mul - np_bits) {
+        expr last_np
+          = bvval.non_poison.extract(np_bits - 1, (bytesize - 1) * np_mul);
+        bvval.non_poison = (last_np != 0).toBVBool().sext(np_pad - 1)
+                             .concat(bvval.non_poison);
+      }
+    }
 
     for (unsigned i = 0; i < bytesize; ++i) {
       StateValue data {
@@ -456,52 +635,61 @@ static vector<Byte> valueToBytes(const StateValue &val, const Type &fromType,
   return bytes;
 }
 
-static StateValue bytesToValue(const Memory &m, const vector<Byte> &bytes,
+static StateValue bytesToValue(const Memory &m, const vector<TypedByte> &bytes,
                                const Type &toType) {
   assert(!bytes.empty());
 
+  auto ub_pre = [&](expr &&e) -> expr {
+    if (config::disallow_ub_exploitation) {
+      m.getState().addPre(std::move(e));
+      return true;
+    }
+    return std::move(e);
+  };
+
+  bool is_asm = m.isAsmMode();
+
   if (toType.isPtrType()) {
     assert(bytes.size() == bits_program_pointer / bits_byte);
-    expr loaded_ptr, is_ptr;
+    expr loaded_ptr, all_are_ptr;
     // The result is not poison if all of these hold:
     // (1) There's no poison byte, and they are all pointer bytes
     // (2) All of the bytes have the same information
     // (3) Byte offsets should be correct
-    // A zero integer byte is considered as a null pointer byte with any byte
-    // offset.
+    // Integers are converted to pointers without provenance
     expr non_poison = true;
+    expr byte_offset_np = true;
+    expr int_cast_offset;
 
     for (unsigned i = 0, e = bytes.size(); i < e; ++i) {
       auto &b = bytes[i];
       expr ptr_value = b.ptrValue();
+      expr int_value = b.forceCastToInt();
       expr b_is_ptr  = b.isPtr();
 
       if (i == 0) {
-        loaded_ptr = ptr_value;
-        is_ptr     = move(b_is_ptr);
+        loaded_ptr      = ptr_value;
+        all_are_ptr     = std::move(b_is_ptr);
+        int_cast_offset = std::move(int_value);
       } else {
-        non_poison &= is_ptr == b_is_ptr;
+        all_are_ptr    &= b_is_ptr;
+        int_cast_offset = int_value.concat(int_cast_offset);
       }
-      non_poison &=
-        expr::mkIf(is_ptr,
-                   b.ptrByteoffset() == i && ptr_value == loaded_ptr,
-                   b.nonptrValue() == 0);
-      non_poison &= !b.isPoison();
+
+      byte_offset_np &= b.ptrByteoffset() == i && ptr_value == loaded_ptr;
+      non_poison     &= !b.isPoison();
     }
 
-    // if bits of loaded ptr are a subset of the non-ptr value,
-    // we know they must be zero otherwise the value is poison.
-    // Therefore we obtain a null pointer for free.
-    expr _, value;
-    unsigned low, high, low2, high2;
-    if (loaded_ptr.isExtract(_, high, low) &&
-        bytes[0].nonptrValue().isExtract(_, high2, low2) &&
-        high2 >= high && low2 <= low) {
-      value = move(loaded_ptr);
-    } else {
-      value = expr::mkIf(is_ptr, loaded_ptr, Pointer::mkNullPointer(m)());
-    }
-    return { move(value), move(non_poison) };
+    non_poison &= ub_pre(all_are_ptr.implies(byte_offset_np));
+
+    if (is_asm)
+      non_poison = true;
+
+    Pointer auto_cast(m, expr::mkUInt(0, bits_for_bid),
+                      int_cast_offset.zextOrTrunc(bits_for_offset));
+
+    return { expr::mkIf(all_are_ptr, loaded_ptr, auto_cast()),
+             std::move(non_poison) };
 
   } else {
     assert(!toType.isAggregateType() || isNonPtrVector(toType));
@@ -513,12 +701,27 @@ static StateValue bytesToValue(const Memory &m, const vector<Byte> &bytes,
     IntType ibyteTy("", bits_byte);
 
     for (auto &b: bytes) {
-      StateValue v(b.nonptrValue(),
-                   ibyteTy.combine_poison(!b.isPtr(), b.nonptrNonpoison()));
-      val = first ? move(v) : v.concat(val);
+      expr value = b.forceCastToInt();
+      expr np = b.nonPoison();
+      if (np.isBool())
+        np = np.toBVBool().sext(bits_poison_per_byte - 1);
+
+      // the value bits of the last byte are poison if the padding is not zero
+      unsigned leftover_bits = bitsize % bits_byte;
+      if (leftover_bits && !is_asm && &b == &bytes.back()) {
+        expr pad    = value.extract(bits_byte - 1, leftover_bits);
+        expr pad_np = np.extract(bits_poison_per_byte - 1,
+                                 leftover_bits * bits_poison_per_byte /
+                                   bits_byte);
+        np = ibyteTy.combine_poison(pad == 0 &&
+                                      pad_np == expr::mkInt(-1, pad_np), np);
+      }
+
+      StateValue v(std::move(value), std::move(np));
+      val = first ? std::move(v) : v.concat(val);
       first = false;
     }
-    return toType.fromInt(val.trunc(bitsize, toType.np_bits()));
+    return toType.fromInt(val.trunc(bitsize, toType.np_bits(true)));
   }
 }
 
@@ -526,6 +729,10 @@ namespace IR {
 
 Memory::AliasSet::AliasSet(const Memory &m)
   : local(m.numLocals(), false), non_local(m.numNonlocals(), false) {}
+
+Memory::AliasSet::AliasSet(const Memory &m1, const Memory &m2)
+  : local(max(m1.numLocals(), m2.numLocals()), false),
+    non_local(max(m1.numNonlocals(), m2.numNonlocals()), false) {}
 
 size_t Memory::AliasSet::size(bool islocal) const {
   return (islocal ? local : non_local).size();
@@ -539,7 +746,7 @@ int Memory::AliasSet::isFullUpToAlias(bool islocal) const {
       break;
   }
   for (unsigned i2 = i, e = v.size(); i2 != e; ++i2) {
-    if (v[i])
+    if (v[i2])
       return -1;
   }
   return i - 1;
@@ -583,8 +790,8 @@ void Memory::AliasSet::setNoAlias(bool islocal, unsigned bid) {
 
 void Memory::AliasSet::intersectWith(const AliasSet &other) {
   auto intersect = [](auto &a, const auto &b) {
-    auto I2 = b.begin();
-    for (auto I = a.begin(), E = a.end(); I != E; ++I, ++I2) {
+    auto I2 = b.begin(), E2 = b.end();
+    for (auto I = a.begin(), E = a.end(); I != E && I2 != E2; ++I, ++I2) {
       *I = *I && *I2;
     }
   };
@@ -594,8 +801,8 @@ void Memory::AliasSet::intersectWith(const AliasSet &other) {
 
 void Memory::AliasSet::unionWith(const AliasSet &other) {
   auto unionfn = [](auto &a, const auto &b) {
-    auto I2 = b.begin();
-    for (auto I = a.begin(), E = a.end(); I != E; ++I, ++I2) {
+    auto I2 = b.begin(), E2 = b.end();
+    for (auto I = a.begin(), E = a.end(); I != E && I2 != E2; ++I, ++I2) {
       *I = *I || *I2;
     }
   };
@@ -688,11 +895,7 @@ weak_ordering Memory::MemBlock::operator<=>(const MemBlock &rhs) const {
 static set<Pointer> all_leaf_ptrs(const Memory &m, const expr &ptr) {
   set<Pointer> ptrs;
   for (auto &ptr_val : ptr.leafs()) {
-    Pointer p(m, ptr_val);
-    auto offset = p.getOffset();
-    for (auto &bid : p.getBid().leafs()) {
-      ptrs.emplace(m, bid, offset);
-    }
+    ptrs.emplace(m, ptr_val);
   }
   return ptrs;
 }
@@ -700,18 +903,26 @@ static set<Pointer> all_leaf_ptrs(const Memory &m, const expr &ptr) {
 static set<expr> extract_possible_local_bids(Memory &m, const expr &eptr) {
   set<expr> ret;
   for (auto &ptr : all_leaf_ptrs(m, eptr)) {
-    if (!ptr.isLocal().isFalse())
+    if (!ptr.isLocal().isFalse() && !ptr.isLogical().isFalse())
       ret.emplace(ptr.getShortBid());
   }
   return ret;
 }
 
+static unsigned max_program_nonlocal_bid() {
+  return num_nonlocals_src-1 - num_inaccessiblememonly_fns - has_write_fncall;
+}
+
 unsigned Memory::nextNonlocalBid() {
-  unsigned next
-    = min(next_nonlocal_bid++,
-          num_nonlocals_src-1 - num_inaccessiblememonly_fns - has_write_fncall);
+  unsigned next = min(next_nonlocal_bid++, max_program_nonlocal_bid());
   assert(!is_fncall_mem(next));
   return next;
+}
+
+unsigned Memory::numCurrentNonLocals() const {
+  unsigned bids = min(next_nonlocal_bid, max_program_nonlocal_bid());
+  assert(!is_fncall_mem(bids));
+  return bids + 1;
 }
 
 unsigned Memory::numLocals() const {
@@ -723,13 +934,18 @@ unsigned Memory::numNonlocals() const {
 }
 
 expr Memory::isBlockAlive(const expr &bid, bool local) const {
+  uint64_t bid_n;
+  if (!local && bid.isUInt(bid_n) && always_alive(bid_n))
+    return true;
+
   return
     load_bv(local ? local_block_liveness : non_local_block_liveness, bid) &&
-      (!local && has_null_block ? bid != 0 : true);
+      (!local && has_null_block && !null_is_dereferenceable ? bid != 0 : true);
 }
 
-bool Memory::mayalias(bool local, unsigned bid0, const expr &offset0,
-                      unsigned bytes, uint64_t align, bool write) const {
+bool Memory::mayalias(const Pointer &p, bool local, unsigned bid0,
+                      const expr &offset0, const expr &bytes, uint64_t align,
+                      bool write) const {
   if (local && bid0 >= next_local_bid)
     return false;
 
@@ -739,49 +955,79 @@ bool Memory::mayalias(bool local, unsigned bid0, const expr &offset0,
     if ( write && always_nowrite(bid0)) return false;
   }
 
-  if (offset0.isNegative().isTrue())
+  if (state->isUndef(offset0))
     return false;
 
-  assert(!isUndef(offset0));
-
-  expr bid = expr::mkUInt(bid0, Pointer::bitsShortBid());
-  if (auto algn = (local ? local_blk_align : non_local_blk_align).lookup(bid)) {
-    int64_t offset = 0;
-    uint64_t blk_align;
-    if (algn->isUInt(blk_align) &&
-        align > (1ull << blk_align) &&
-        (!observesAddresses() || offset0.isInt(offset)))
-      return false;
-  }
-
-  if (auto sz = (local ? local_blk_size : non_local_blk_size).lookup(bid)) {
-    expr offset = offset0.sextOrTrunc(bits_size_t);
-    if (offset.uge(*sz).isTrue() || (*sz - offset).ult(bytes).isTrue())
-      return false;
-  } else if (local) // allocated in another branch
+  if (p.blockSize().ult(bytes).isTrue())
     return false;
 
-  if (local || !always_alive(bid0)) {
-    if ((local ? local_block_liveness : non_local_block_liveness)
-          .extract(bid0, bid0).isZero())
-      return false;
+  //expr offset = offset0.sextOrTrunc(bits_size_t);
+
+#if 0
+    // Never hits in practice
+    // FIXME: this is for logical pointers
+    if (auto blk_align0
+          = (local ? local_blk_align : non_local_blk_align).lookup(bid)) {
+      int64_t off;
+      uint64_t blk_align;
+      if (offset0.isInt(off) && off > 0 &&
+          blk_align0->isUInt(blk_align) &&
+          ((uint64_t)off % align) % (1ull << blk_align) != 0)
+        return false;
+    }
+#endif
+
+  expr bid = p.getShortBid();
+
+  if (local && !observed_addrs.mayAlias(true, bid0)) {
+    // block align must be >= access align if the address hasn't been observed
+    if (auto blk_align0 = local_blk_align.lookup(bid)) {
+      uint64_t blk_align;
+      if (blk_align0->isUInt(blk_align) &&
+          (1ull << blk_align) < align)
+        return false;
+    }
   }
+
+#if 0
+    // Never hits in practice
+    // FIXME: this is for logical pointers
+    if (!isAsmMode()) {
+      if (offset.uge(*sz).isTrue() ||
+          (*sz - offset).ult(bytes).isTrue())
+        return false;
+    }
+#endif
+
+  if (local && !local_blk_size.lookup(bid)) // allocated in another branch
+    return false;
+
+  if (isBlockAlive(bid, local).isFalse())
+    return false;
 
   return true;
 }
 
-Memory::AliasSet Memory::computeAliasing(const Pointer &ptr, unsigned bytes,
-                                         uint64_t align, bool write) const {
-  assert(bytes % (bits_byte/8) == 0);
+static bool isDerivedFromLoad(const expr &e) {
+  expr val, val2, _;
+  unsigned h, l;
+  if (e.isExtract(val, h, l))
+    return isDerivedFromLoad(val);
+  if (e.isIf(_, val, val2))
+    return isDerivedFromLoad(val) && isDerivedFromLoad(val2);
+  return e.isLoad(_, _);
+}
 
+Memory::AliasSet Memory::computeAliasing(const Pointer &ptr, const expr &bytes,
+                                         uint64_t align, bool write) const {
   AliasSet aliasing(*this);
-  auto sz_local = aliasing.size(true);
+  auto sz_local    = min(next_local_bid, (unsigned)aliasing.size(true));
   auto sz_nonlocal = aliasing.size(false);
 
-  auto check_alias = [&](AliasSet &alias, bool local, unsigned bid,
-                         const expr &offset) {
+  auto check_alias = [&](const Pointer &p, AliasSet &alias, bool local,
+                         unsigned bid, const expr &offset) {
     if (!alias.mayAlias(local, bid) &&
-        mayalias(local, bid, offset, bytes, align, write))
+        mayalias(p, local, bid, offset, bytes, align, write))
       alias.setMayAlias(local, bid);
   };
 
@@ -795,27 +1041,39 @@ Memory::AliasSet Memory::computeAliasing(const Pointer &ptr, unsigned bytes,
     AliasSet this_alias = aliasing;
     auto is_local = p.isLocal();
     auto shortbid = p.getShortBid();
-    expr offset = p.getOffset();
+    expr offset   = p.getOffset();
     uint64_t bid;
-    if (shortbid.isUInt(bid)) {
+    if (shortbid.isUInt(bid) &&
+        (!isAsmMode() || state->isImplied(p.isInbounds(true), true))) {
       if (!is_local.isFalse() && bid < sz_local)
-        check_alias(this_alias, true, bid, offset);
+        check_alias(p, this_alias, true, bid, offset);
       if (!is_local.isTrue() && bid < sz_nonlocal)
-        check_alias(this_alias, false, bid, offset);
+        check_alias(p, this_alias, false, bid, offset);
       goto end;
     }
+
+    {
+    bool is_init_memory     = isInitialMemoryOrLoad(shortbid, false);
+    bool is_from_fn_or_load = !is_init_memory &&
+                              (isInitialMemoryOrLoad(shortbid, true) ||
+                               isFnReturnValue(shortbid) ||
+                               isDerivedFromLoad(shortbid));
 
     for (auto local : { true, false }) {
       if ((local && is_local.isFalse()) || (!local && is_local.isTrue()))
         continue;
-
-      unsigned i = 0;
-      if (!local)
-        i = has_null_block + write * num_consts_src;
-
-      for (unsigned e = local ? sz_local : sz_nonlocal; i < e; ++i) {
-        check_alias(this_alias, local, i, offset);
+      for (unsigned i = 0, e = local ? sz_local : sz_nonlocal; i < e; ++i) {
+        // initial memory doesn't have local ptrs stored
+        if (local && is_init_memory)
+          continue;
+        // functions and memory loads can only return escaped ptrs
+        if (local &&
+            is_from_fn_or_load &&
+            !escaped_local_blks.mayAlias(true, i))
+          continue;
+        check_alias(Pointer(*this, i, local), this_alias, local, i, offset);
       }
+    }
     }
 
 end:
@@ -837,15 +1095,19 @@ end:
   return aliasing;
 }
 
-template <typename Fn>
-void Memory::access(const Pointer &ptr, unsigned bytes, uint64_t align,
-                    bool write, Fn &fn) {
+void Memory::access(const Pointer &ptr, const expr &bytes, uint64_t align,
+                    bool write, const
+                      function<void(MemBlock&, const Pointer&, unsigned, bool,
+                                    expr&&)> &fn) {
+  assert(!ptr.isLogical().isFalse());
   auto aliasing = computeAliasing(ptr, bytes, align, write);
   unsigned has_local = aliasing.numMayAlias(true);
   unsigned has_nonlocal = aliasing.numMayAlias(false);
   bool has_both = has_local && has_nonlocal;
   bool is_singleton = has_local + has_nonlocal == 1;
 
+  expr addr = ptr.getAddress();
+  expr offset = ptr.getOffset();
   expr is_local = ptr.isLocal();
   expr bid = has_both ? ptr.getBid() : ptr.getShortBid();
   expr one = expr::mkUInt(1, 1);
@@ -853,66 +1115,91 @@ void Memory::access(const Pointer &ptr, unsigned bytes, uint64_t align,
   auto sz_local = aliasing.size(true);
   auto sz_nonlocal = aliasing.size(false);
 
+#define call_fn(block, local, cond_log)                                        \
+    fn(block, Pointer(*this, i, local) + offset, i, local,                     \
+       is_singleton ? expr(true) : (cond_log));
+
   for (unsigned i = 0; i < sz_local; ++i) {
-    if (aliasing.mayAlias(true, i)) {
-      auto n = expr::mkUInt(i, Pointer::bitsShortBid());
-      fn(local_block_val[i], i, true,
-         is_singleton ? true
-                      : (has_local == 1
-                           ? is_local
-                           : bid == (has_both ? one.concat(n) : n)));
-    }
+    if (!aliasing.mayAlias(true, i))
+      continue;
+
+    auto n = expr::mkUInt(i, Pointer::bitsShortBid());
+    call_fn(local_block_val[i], true,
+            has_local == 1 ? is_local : (bid == (has_both ? one.concat(n) : n)))
   }
 
   for (unsigned i = 0; i < sz_nonlocal; ++i) {
-    if (aliasing.mayAlias(false, i)) {
-      // A nonlocal block for encoding fn calls' side effects cannot be
-      // accessed.
-      // If aliasing info says it can, either imprecise analysis or incorrect
-      // block id encoding is happening.
-      assert(!is_fncall_mem(i));
-      fn(non_local_block_val[i], i, false,
-         is_singleton ? true : (has_nonlocal == 1 ? !is_local : bid == i));
-    }
+    if (!aliasing.mayAlias(false, i))
+      continue;
+
+    // A nonlocal block for encoding fn calls' side effects cannot be
+    // accessed.
+    // If aliasing info says it can, either imprecise analysis or incorrect
+    // block id encoding is happening.
+    assert(!is_fncall_mem(i));
+
+    call_fn(non_local_block_val[i], false,
+            has_nonlocal == 1 ? !is_local : bid == i)
   }
 }
 
-vector<Byte> Memory::load(const Pointer &ptr, unsigned bytes, set<expr> &undef,
-                          uint64_t align, bool left2right, DataType type) {
+static expr raw_load(const expr &block, const expr &offset,
+                     uint64_t max_idx = UINT64_MAX) {
+  return block.isBV() ? block : block.load(offset, max_idx);
+}
+
+static expr mk_store(expr mem, const expr &offset, const expr &val) {
+  if (mem.isBV())
+    mem = expr::mkConstArray(offset, mem);
+  return mem.store(offset, val);
+}
+
+TypedByte Memory::raw_load(bool local, unsigned bid, const expr &offset) const {
+  auto &block = (local ? local_block_val : non_local_block_val)[bid];
+  return { Byte(*this, ::raw_load(block.val, offset)), DataType(block.type) };
+}
+
+vector<TypedByte>
+Memory::load(const Pointer &ptr, unsigned bytes, set<expr> &undef,
+             uint64_t align, bool left2right) {
   if (bytes == 0)
     return {};
 
   unsigned bytesz = (bits_byte / 8);
   unsigned loaded_bytes = bytes / bytesz;
-  vector<DisjointExpr<expr>> loaded;
-  loaded.resize(loaded_bytes, Byte::mkPoisonByte(*this)());
+  vector<std::pair<DisjointExpr<expr>, unsigned>> loaded;
+  expr poison = Byte::mkPoisonByte(*this)();
+  loaded.resize(loaded_bytes, {poison, DATA_NONE});
 
-  expr offset = ptr.getShortOffset();
-  unsigned off_bits = Pointer::bitsShortOffset();
+  auto fn = [&](MemBlock &blk, const Pointer &ptr, unsigned bid, bool local,
+                expr &&cond) {
+      uint64_t blk_size = UINT64_MAX;
+      bool single_load  = ptr.blockSize().isUInt(blk_size) && blk_size == bytes;
+      auto offset       = ptr.getShortOffset();
+      expr blk_offset   = single_load ? expr::mkUInt(0, offset) : offset;
 
-  auto fn = [&](const MemBlock &blk, unsigned bid, bool local, expr &&cond) {
-    bool is_poison = (type & blk.type) == DATA_NONE;
     for (unsigned i = 0; i < loaded_bytes; ++i) {
       unsigned idx = left2right ? i : (loaded_bytes - i - 1);
-      expr off = offset + expr::mkUInt(idx, off_bits);
-      loaded[i].add(is_poison ? Byte::mkPoisonByte(*this)()
-                              : blk.val.load(off), cond);
-      if (!is_poison)
-        undef.insert(blk.undef.begin(), blk.undef.end());
+      assert(idx < blk_size);
+      uint64_t max_idx = blk_size - bytes + idx;
+      expr off = blk_offset + expr::mkUInt(idx, offset);
+      loaded[i].first.add(::raw_load(blk.val, off, max_idx), cond);
+      loaded[i].second |= blk.type;
     }
+    undef.insert(blk.undef.begin(), blk.undef.end());
   };
 
-  access(ptr, bytes, align, false, fn);
+  access(ptr, expr::mkUInt(bytes, bits_size_t), align, false, fn);
 
-  vector<Byte> ret;
-  for (auto &disj : loaded) {
-    ret.emplace_back(*this, *disj());
+  vector<TypedByte> ret;
+  for (auto &[disj, type] : loaded) {
+    ret.emplace_back(Byte(*this, *std::move(disj)()), DataType(type));
   }
   return ret;
 }
 
-Memory::DataType Memory::data_type(const vector<pair<unsigned, expr>> &data,
-                                   bool full_store) const {
+DataType Memory::data_type(const vector<pair<unsigned, expr>> &data,
+                           bool full_store) const {
   unsigned ty = DATA_NONE;
   unsigned num_int_zeros = 0;
   for (auto &[idx, val] : data) {
@@ -938,35 +1225,41 @@ Memory::DataType Memory::data_type(const vector<pair<unsigned, expr>> &data,
 
 void Memory::store(const Pointer &ptr,
                    const vector<pair<unsigned, expr>> &data,
-                   const set<expr> &undef, uint64_t align) {
+                   const set<expr> &undef, uint64_t align,
+                   DataType orig_type) {
   if (data.empty())
     return;
 
   for (auto &[offset, val] : data) {
     Byte byte(*this, expr(val));
-    // TODO: check impact of !byte.isPtr().isFalse()
-    if (byte.isPtr().isTrue())
-      escapeLocalPtr(byte.ptrValue());
+    escapeLocalPtr(byte.ptrValue(), byte.isPtr() && byte.ptrNonpoison());
   }
 
   unsigned bytes = data.size() * (bits_byte/8);
-  expr offset = ptr.getShortOffset();
-  unsigned off_bits = Pointer::bitsShortOffset();
 
-  auto stored_ty = data_type(data, false);
-  auto stored_ty_full = data_type(data, true);
+  auto stored_ty      = DataType(data_type(data, false) & orig_type);
+  auto stored_ty_full = DataType(data_type(data, true) & orig_type);
 
-  auto fn = [&](MemBlock &blk, unsigned bid, bool local, expr &&cond) {
+  auto fn = [&](MemBlock &blk, const Pointer &ptr, unsigned bid, bool local,
+                expr &&cond) {
     auto mem = blk.val;
 
     uint64_t blk_size;
-    bool full_write = false;
+    bool full_write = ptr.blockSize().isUInt(blk_size) && blk_size == bytes;
+
     // optimization: if fully rewriting the block, don't bother with the old
     // contents. Pick a value as the default one.
-    if (Pointer(*this, bid, local).blockSize().isUInt(blk_size) &&
-        blk_size == bytes) {
-      mem = expr::mkConstArray(offset, data[0].second);
-      full_write = true;
+    // If we are initializing const globals, the size may be larger than the
+    // init because the size is rounded up to the alignment.
+    // The remaining bytes are poison.
+    if (full_write || state->isInitializationPhase()) {
+      // optimization: if the access size == byte size, then we don't store
+      // data as arrays, but simply as a BV
+      if (data.size() == 1) {
+        mem = data[0].second;
+      } else {
+        mem = full_write ? data[0].second : Byte::mkPoisonByte(*this)();
+      }
       if (cond.isTrue()) {
         blk.undef.clear();
         blk.type = stored_ty_full;
@@ -977,64 +1270,156 @@ void Memory::store(const Pointer &ptr,
       blk.type |= stored_ty;
     }
 
+    expr offset = ptr.getShortOffset();
+
     for (auto &[idx, val] : data) {
+      expr off
+        = offset + expr::mkUInt(idx >> Pointer::zeroBitsShortOffset(), offset);
+      if (!local)
+        record_stored_pointer(bid, off);
+
       if (full_write && val.eq(data[0].second))
         continue;
-      expr off
-       = offset + expr::mkUInt(idx >> Pointer::zeroBitsShortOffset(), off_bits);
-      mem = mem.store(off, val);
+      mem = mk_store(std::move(mem), off, val);
     }
-    blk.val = expr::mkIf(cond, mem, blk.val);
+    blk.val = mk_block_if(cond, std::move(mem), std::move(blk.val));
     blk.undef.insert(undef.begin(), undef.end());
   };
 
-  access(ptr, bytes, align, !state->isInitializationPhase(), fn);
+  access(ptr, expr::mkUInt(bytes, bits_size_t), align,
+         !state->isInitializationPhase(), fn);
 }
 
 void Memory::storeLambda(const Pointer &ptr, const expr &offset,
-                         const expr &bytes, const expr &val,
-                         const set<expr> &undef, uint64_t align) {
+                         const expr &bytes,
+                         const vector<pair<unsigned, expr>> &data,
+                         const set<expr> &undef, uint64_t align,
+                         bool full_write, DataType orig_type) {
   assert(!state->isInitializationPhase());
-  // offset in [ptr, ptr+sz)
-  auto offset_cond = offset.uge(ptr.getShortOffset()) &&
-                     offset.ult((ptr + bytes).getShortOffset());
 
-  bool val_no_offset = !val.vars().count(offset);
-  auto stored_ty = data_type({{ 0, val }}, false);
+  bool val_no_offset = data.size() == 1 && !data[0].second.vars().count(offset);
+  auto stored_ty = DataType(data_type(data, false) & orig_type);
 
-  auto fn = [&](MemBlock &blk, unsigned bid, bool local, expr &&cond) {
+  expr val = data.back().second;
+  expr mod = expr::mkUInt(data.size(), offset);
+  for (auto I = next(data.rbegin()), E = data.rend(); I != E; ++I) {
+    val = expr::mkIf(offset.urem(mod) == I->first, I->second, val);
+  }
+
+  auto fn = [&](MemBlock &blk, const Pointer &ptr, unsigned bid, bool local,
+                expr &&cond) {
+    auto orig_val = ::raw_load(blk.val, offset);
+
     // optimization: full rewrite
-    if (bytes.eq(Pointer(*this, bid, local).blockSize())) {
+    if (full_write || bytes.eq(ptr.blockSize())) {
       blk.val = val_no_offset
-        ? expr::mkIf(cond, expr::mkConstArray(offset, val), blk.val)
-        : expr::mkLambda(offset, expr::mkIf(cond, val, blk.val.load(offset)));
+        ? mk_block_if(cond, val, std::move(blk.val))
+        : expr::mkLambda(offset, "#offset",
+                         mk_block_if(cond, val, std::move(orig_val)));
+
       if (cond.isTrue()) {
         blk.undef.clear();
         blk.type = stored_ty;
       }
     } else {
-      blk.val = expr::mkLambda(offset, expr::mkIf(cond && offset_cond, val,
-                                                  blk.val.load(offset)));
+      // offset in [ptr, ptr+sz)
+      auto offset_cond = offset.uge(ptr.getShortOffset()) &&
+                         offset.ult((ptr + bytes).getShortOffset());
+
+      blk.val
+        = expr::mkLambda(offset, "#offset",
+                         mk_block_if(cond && offset_cond, val,
+                                     std::move(orig_val)));
     }
+    // const array -> BV
+    blk.val.isConstArray(blk.val);
+
+    if (!local) {
+      auto &set = stored_pointers[bid];
+      set.first.clear();
+      set.second = true;
+    }
+
     blk.type |= stored_ty;
     blk.undef.insert(undef.begin(), undef.end());
   };
 
-  uint64_t size = bits_byte / 8;
-  bytes.isUInt(size);
+  access(ptr, bytes.zextOrTrunc(bits_size_t), align, true, fn);
+}
 
-  access(ptr, size, align, true, fn);
+
+expr Memory::hasStored(const Pointer &p, const expr &bytes) const {
+  assert(has_initializes_attr);
+
+  unsigned bytes_per_byte = bits_byte / 8;
+  expr bid = p.getShortBid();
+  expr offset = p.getShortOffset();
+  uint64_t bytes_i;
+  if (bytes.isUInt(bytes_i) && (bytes_i / bytes_per_byte) <= 8) {
+    expr ret = true;
+    for (uint64_t off = 0; off < (bytes_i / bytes_per_byte); ++off) {
+      expr off_expr = expr::mkUInt(off, offset);
+      ret &= has_stored_arg.load(bid.concat(offset + off_expr));
+    }
+    return ret;
+  } else {
+    expr var = expr::mkFreshVar("#off", offset);
+    state->addQuantVar(var);
+    expr bytes_div = bytes.zextOrTrunc(offset.bits())
+                          .udiv(expr::mkUInt(bytes_per_byte, offset));
+    return (var.uge(offset) && var.ult(offset + bytes_div))
+             .implies(has_stored_arg.load(bid.concat(var)));
+  }
+}
+
+void Memory::record_store(const Pointer &p, const expr &bytes) {
+  assert(has_initializes_attr);
+
+  auto is_local = p.isLocal();
+  if (is_local.isTrue())
+    return;
+
+  unsigned bytes_per_byte = bits_byte / 8;
+  expr bid = p.getShortBid();
+  expr offset = p.getShortOffset();
+  uint64_t bytes_i;
+  if (bytes.isUInt(bytes_i) && (bytes_i / bytes_per_byte) <= 8) {
+    for (uint64_t off = 0; off < (bytes_i / bytes_per_byte); ++off) {
+      expr off_expr = expr::mkUInt(off, offset);
+      has_stored_arg
+        = expr::mkIf(is_local,
+                     has_stored_arg,
+                     has_stored_arg.store(bid.concat(offset + off_expr), true));
+    }
+  } else {
+    expr var     = expr::mkQVar(0, bid.concat(offset));
+    expr var_bid = var.extract(var.bits()-1, offset.bits());
+    expr var_off = var.trunc(offset.bits());
+
+    expr bytes_div = bytes.zextOrTrunc(offset.bits())
+                          .udiv(expr::mkUInt(bytes_per_byte, offset));
+    has_stored_arg
+      = expr::mkIf(is_local,
+                   has_stored_arg,
+                   expr::mkLambda(var, "#bid_off",
+                     (bid == var_bid &&
+                      var_off.uge(offset) &&
+                      var_off.ult(offset + bytes_div)) ||
+                     has_stored_arg.load(var)));
+  }
 }
 
 static bool memory_unused() {
   return num_locals_src == 0 && num_locals_tgt == 0 && num_nonlocals == 0;
 }
 
-static expr mk_block_val_array(unsigned bid) {
+expr Memory::mk_block_val_array(unsigned bid) const {
   auto str = "init_mem_" + to_string(bid);
-  return expr::mkArray(str.c_str(),
-                       expr::mkUInt(0, Pointer::bitsShortOffset()),
-                       expr::mkUInt(0, Byte::bitsByte()));
+  return Pointer(*this, bid, false).isBlkSingleByte()
+    ? expr::mkVar(str.c_str(), Byte::bitsByte())
+    : expr::mkArray(str.c_str(),
+                    expr::mkUInt(0, Pointer::bitsShortOffset()),
+                    expr::mkUInt(0, Byte::bitsByte()));
 }
 
 static expr mk_liveness_array() {
@@ -1046,65 +1431,75 @@ static expr mk_liveness_array() {
   return expr::mkInt(-1, num_nonlocals);
 }
 
-void Memory::mkNonlocalValAxioms(bool skip_consts) {
-  if (!does_ptr_mem_access)
+void Memory::mkNonlocalValAxioms(const expr &block) const {
+  expr offset = expr::mkQVar(0, Pointer::bitsShortOffset());
+  const char *name = "#axoff";
+  TypedByte byte(Byte(*this, ::raw_load(block, offset)), DATA_ANY);
+
+  // Users may request the initial memory to be non-poisonous
+  if ((config::disable_poison_input && state->isSource()) &&
+      (does_int_mem_access() || does_ptr_mem_access())) {
+    state->addAxiom(expr::mkForAll(1, &offset, &name, !byte.isPoison()));
+  }
+
+  if (!does_ptr_mem_access())
     return;
 
-  expr offset
-    = expr::mkFreshVar("#off", expr::mkUInt(0, Pointer::bitsShortOffset()));
+  Pointer loadedptr = byte.ptr();
+  expr bid = loadedptr.getShortBid();
 
-  for (unsigned i = has_null_block + skip_consts * num_consts_src,
-       e = numNonlocals(); i != e; ++i) {
-    Byte byte(*this, non_local_block_val[i].val.load(offset));
-    Pointer loadedptr = byte.ptr();
-    expr bid = loadedptr.getShortBid();
-
-    unsigned upperbid = numNonlocals() - 1;
-    expr bid_cond(true);
-    if (has_fncall) {
-      // initial memory cannot contain a pointer to fncall mem block.
-      if (is_fncall_mem(upperbid)) {
-        upperbid--;
-      } else if (has_write_fncall && !num_inaccessiblememonly_fns) {
-        assert(!state->isSource()); // target-only glb vars exist
-        bid_cond = bid != get_fncallmem_bid();
-      } else if (num_inaccessiblememonly_fns) {
-        bid_cond = bid.ult(num_nonlocals_src - num_inaccessiblememonly_fns
-                                             - has_write_fncall);
-        if (upperbid > num_nonlocals_src)
-          bid_cond |= bid.ugt(num_nonlocals_src - 1);
-      }
+  unsigned upperbid = numNonlocals() - 1;
+  expr bid_cond(true);
+  if (has_fncall) {
+    // initial memory cannot contain a pointer to fncall mem block.
+    if (is_fncall_mem(upperbid)) {
+      upperbid = get_fncallmem_bid() - 1;
+    } else if (has_write_fncall && !num_inaccessiblememonly_fns) {
+      assert(!state->isSource()); // target-only glb vars exist
+      bid_cond = bid != get_fncallmem_bid();
+    } else if (num_inaccessiblememonly_fns) {
+      bid_cond = bid.ult(num_nonlocals_src - num_inaccessiblememonly_fns
+                                            - has_write_fncall);
+      if (upperbid > num_nonlocals_src)
+        bid_cond |= bid.ugt(num_nonlocals_src - 1);
     }
-    bid_cond &= bid.ule(upperbid);
-
-    state->addAxiom(
-      expr::mkForAll({ offset },
-        byte.isPtr().implies(!loadedptr.isLocal(false) &&
-                             !loadedptr.isNocapture(false) &&
-                             move(bid_cond))));
   }
+  bid_cond &= bid.ule(upperbid);
+
+  state->addAxiom(
+    expr::mkForAll(1, &offset, &name,
+      byte.isPtr().implies(!loadedptr.isLocal(false) &&
+                           !loadedptr.isNocapture(false) &&
+                           bid_cond)));
 }
 
-Memory::Memory(State &state) : state(&state), escaped_local_blks(*this) {
+bool Memory::isAsmMode() const {
+  return state->getFn().has(FnAttrs::Asm);
+}
+
+Memory::Memory(State &state)
+  : state(&state), escaped_local_blks(*this), observed_addrs(*this) {
   if (memory_unused())
     return;
 
+  // The block numbering doesn't need the extra bid (fn call blocks are at the
+  // end), but the bounds that load() & mkFnRet() put on fresh pointers are too
+  // tight without it, e.g., when a load yields more than one fresh pointer.
   next_nonlocal_bid
     = has_null_block + num_globals_src + num_ptrinputs + has_fncall;
 
-  if (has_null_block)
+  if (skip_null())
     non_local_block_val.emplace_back();
 
   // TODO: should skip initialization of fully initialized constants
-  for (unsigned bid = has_null_block, e = numNonlocals(); bid != e; ++bid) {
+  for (unsigned bid = skip_null(), e = numNonlocals(); bid != e; ++bid) {
     non_local_block_val.emplace_back(mk_block_val_array(bid));
+
+    Pointer ptr(*this, bid, false);
+    non_local_blk_size.add(ptr.getShortBid(), ptr.blockSize());
   }
 
   non_local_block_liveness = mk_liveness_array();
-
-  // Non-local blocks cannot initially contain pointers to local blocks
-  // and no-capture pointers.
-  mkNonlocalValAxioms(false);
 
   // initialize all local blocks as non-pointer, poison value
   // This is okay because loading a pointer as non-pointer is also poison.
@@ -1112,15 +1507,35 @@ Memory::Memory(State &state) : state(&state), escaped_local_blks(*this) {
     auto poison_array
       = expr::mkConstArray(expr::mkUInt(0, Pointer::bitsShortOffset()),
                            Byte::mkPoisonByte(*this)());
-    local_block_val.resize(numLocals(), { move(poison_array), DATA_NONE });
+    local_block_val.resize(numLocals(), {std::move(poison_array), DATA_NONE});
 
     // all local blocks are dead in the beginning
     local_block_liveness = expr::mkUInt(0, numLocals());
   }
 
+  // no argument has been written to at entry
+  if (has_initializes_attr) {
+    unsigned bits = Pointer::bitsShortBid() + Pointer::bitsShortOffset();
+    has_stored_arg = expr::mkConstArray(expr::mkUInt(0, bits), false);
+  }
+
+  stored_pointers.resize(numNonlocals());
+
   // Initialize a memory block for null pointer.
-  if (has_null_block)
-    alloc(expr::mkUInt(0, bits_size_t), bits_byte / 8, GLOBAL, false, false, 0);
+  if (skip_null()) {
+    auto zero = expr::mkUInt(0, bits_size_t);
+    alloc(&zero, bits_byte / 8, GLOBAL, false, false, 0);
+  }
+}
+
+Memory Memory::dupNoRead() const {
+  Memory ret(*state);
+  // minimal state to allow fn calls to compare input fn ptrs that can't be read
+  ret.local_blk_addr = local_blk_addr;
+  ret.local_blk_align = local_blk_align;
+  ret.local_blk_size = local_blk_size;
+  ret.local_blk_kind = local_blk_kind;
+  return ret;
 }
 
 void Memory::mkAxioms(const Memory &tgt) const {
@@ -1128,18 +1543,29 @@ void Memory::mkAxioms(const Memory &tgt) const {
   if (memory_unused())
     return;
 
+  // Non-local blocks cannot initially contain pointers to local blocks
+  // and no-capture pointers.
+  for (unsigned i = skip_null(), e = numNonlocals(); i != e; ++i) {
+    mkNonlocalValAxioms(mk_block_val_array(i));
+  }
+
   auto skip_bid = [&](unsigned bid) {
-    if (is_globalvar(bid, true))
-      return false;
-    if (is_fncall_mem(bid))
+    if (bid == 0 && has_null_block)
       return true;
+    if (is_globalvar(bid, true) || is_fncall_mem(bid))
+      return false;
     return bid >= tgt.next_nonlocal_bid;
   };
 
   // transformation can increase alignment
-  expr align = expr::mkUInt(ilog2(heap_block_alignment), 6);
+  expr align = expr::mkUInt(ilog2(heap_block_alignment), bitsAlignmentInfo());
 
-  for (unsigned bid = has_null_block; bid < num_nonlocals_src; ++bid) {
+  if (null_is_dereferenceable && has_null_block) {
+    state->addAxiom(Pointer::mkNullPointer(*this).blockAlignment() == 0);
+    state->addAxiom(Pointer::mkNullPointer(tgt).blockAlignment() == 0);
+  }
+
+  for (unsigned bid = 0; bid < num_nonlocals_src; ++bid) {
     if (skip_bid(bid))
       continue;
     Pointer p(*this, bid, false);
@@ -1149,13 +1575,13 @@ void Memory::mkAxioms(const Memory &tgt) const {
     state->addAxiom(
       p.isHeapAllocated().implies(p_align == align && q_align == align));
     if (!p_align.isConst() || !q_align.isConst())
-      state->addAxiom(p_align.ule(q_align));
+      state->addAxiom(p_align == q_align);
   }
-  for (unsigned bid = num_nonlocals_src; bid < num_nonlocals; ++bid) {
-    if (skip_bid(bid))
-      continue;
-    Pointer q(tgt, bid, false);
-    state->addAxiom(q.isHeapAllocated().implies(q.blockAlignment() == align));
+
+  for (unsigned bid = skip_null(); bid < num_nonlocals_src; ++bid) {
+    Pointer p(*this, bid, false);
+    state->addAxiom(p.getAllocType().ult(Pointer::NUM_ALLOC_TYPES));
+    state->addAxiom(p.blockSize().ule(p.blockMaxSize()));
   }
 
   if (!observesAddresses())
@@ -1164,45 +1590,88 @@ void Memory::mkAxioms(const Memory &tgt) const {
   if (has_null_block)
     state->addAxiom(Pointer::mkNullPointer(*this).getAddress(false) == 0);
 
+  const unsigned max_quadratic_disjoint = 75;
+
   // Non-local blocks are disjoint.
-  // Ignore null pointer block
-  for (unsigned bid = has_null_block; bid < num_nonlocals; ++bid) {
+  auto zero = expr::mkUInt(0, bits_ptr_address);
+  auto one  = expr::mkUInt(1, zero);
+  for (unsigned bid = 0; bid < num_nonlocals; ++bid) {
     if (skip_bid(bid))
       continue;
 
-    Pointer p1(*this, bid, false);
+    // because tgt's align >= src's align, it's sufficient to have these
+    // constraints for tgt.
+    Pointer p1(tgt, bid, false);
     auto addr  = p1.getAddress();
-    auto sz    = p1.blockSize().zextOrTrunc(bits_ptr_address);
+    auto sz    = p1.blockMaxSize().zextOrTrunc(bits_ptr_address);
     auto align = p1.blockAlignment();
 
-    state->addAxiom(addr != 0);
+    // limit max alignment so that aligning block size doesn't overflow
+    state->addAxiom(align.ule_extend(bits_ptr_address-1));
 
-    // Ensure block ptr doesn't overflow
-    // Note: the aligned case is handled in alloc()
-    if (!align_ge_size(align, sz)) {
-      auto msb_bit = bits_ptr_address - 1;
+    state->addAxiom(addr != zero);
+
+    // address must be properly aligned
+    auto align_bytes = one << align.zextOrTrunc(bits_ptr_address);
+    state->addAxiom((addr & (align_bytes - one)) == zero);
+
+    if (align_gt_size(align, sz)) {
+      // if address is aligned and size < alignment, then it can't overflow
+    } else if (align_ge_size(align, sz)) {
+      // if size == alignment, addr+size can overflow only if addr == last
+      auto last = zero - align_bytes;
+      state->addAxiom(
+        Pointer::hasLocalBit()
+         ? addr.ult(
+             expr::mkUInt(0, 1).concat(last.extract(bits_ptr_address-2, 0)))
+         : addr != last);
+    } else {
       state->addAxiom(
         Pointer::hasLocalBit()
           // don't spill to local addr section
-          ? (addr + sz).extract(msb_bit, msb_bit) == 0
+          ? (addr + sz).sign() == 0
           : addr.add_no_uoverflow(sz));
     }
+
+    if (num_nonlocals > max_quadratic_disjoint)
+      continue;
 
     // disjointness constraint
     for (unsigned bid2 = bid + 1; bid2 < num_nonlocals; ++bid2) {
       if (skip_bid(bid2))
         continue;
-      Pointer p2(*this, bid2, false);
+      Pointer p2(tgt, bid2, false);
       state->addAxiom(disjoint(addr, sz, align, p2.getAddress(),
-                               p2.blockSize().zextOrTrunc(bits_ptr_address),
+                               p2.blockMaxSize().zextOrTrunc(bits_ptr_address),
                                p2.blockAlignment()));
     }
+  }
+
+  // tame down quadratic explosion in disjointness constraint with a quantifier.
+  if (num_nonlocals > max_quadratic_disjoint) {
+    auto bid_ty = expr::mkUInt(0, Pointer::bitsShortBid());
+    expr bid1 = expr::mkQVar(0, bid_ty);
+    expr bid2 = expr::mkQVar(1, bid_ty);
+    expr offset = expr::mkUInt(0, bits_for_offset);
+    Pointer p1(tgt, Pointer::mkLongBid(bid1, false), offset);
+    Pointer p2(tgt, Pointer::mkLongBid(bid2, false), offset);
+    expr vars[] = {bid1, bid2};
+    const char *names[] = {"#bid1", "#bid2"};
+    state->addAxiom(
+      expr::mkForAll(2, vars, names,
+        bid1 == bid2 ||
+        disjoint(p1.getAddress(),
+                 p1.blockMaxSize().zextOrTrunc(bits_ptr_address),
+                 p1.blockAlignment(),
+                 p2.getAddress(),
+                 p2.blockMaxSize().zextOrTrunc(bits_ptr_address),
+                 p2.blockAlignment())));
   }
 }
 
 void Memory::resetGlobals() {
-  Pointer::resetGlobals();
-  next_global_bid = has_null_block;
+  next_const_bid  = has_null_block;
+  next_global_bid = has_null_block + num_consts_src;
   next_local_bid = 0;
   next_ptr_input = 0;
 }
@@ -1210,60 +1679,61 @@ void Memory::resetGlobals() {
 void Memory::syncWithSrc(const Memory &src) {
   assert(src.state->isSource() && !state->isSource());
   resetGlobals();
-  // The bid of tgt global starts with num_nonlocals_src
+  next_const_bid  = num_nonlocals_src; // tgt consts start after all src vars
+  // tgt can only have new const globals, but it allocates input ptrs
   next_global_bid = num_nonlocals_src;
   next_nonlocal_bid = src.next_nonlocal_bid;
+  ptr_alias = src.ptr_alias;
   // TODO: copy alias info for fn return ptrs from src?
 }
 
-void Memory::markByVal(unsigned bid) {
+void Memory::markByVal(unsigned bid, bool is_const) {
   assert(is_globalvar(bid, false));
-  byval_blks.emplace_back(bid);
+  byval_blks.emplace_back(bid, is_const);
+  escaped_byval.emplace_back(false);
 }
 
-expr Memory::mkInput(const char *name, const ParamAttrs &attrs) {
+expr Memory::mkInput(const char *name, const ParamAttrs &attrs0) {
   unsigned max_bid = has_null_block + num_globals_src + next_ptr_input++;
   assert(max_bid < num_nonlocals_src);
-  Pointer p(*this, name, false, false, false, attrs);
+
+  // FIXME: doesn't consider physical ptrs
+  // consider how to do POR?
+
+  auto attrs = attrs0;
+  attrs.set(ParamAttrs::IsArg);
+  Pointer p(*this, name, attrs);
   auto bid = p.getShortBid();
 
   state->addAxiom(bid.ule(max_bid));
+  state->addAxiom(!Pointer(*this, max_bid, false).isStackAllocated(false));
 
   AliasSet alias(*this);
   alias.setMayAliasUpTo(false, max_bid);
 
-  for (auto byval_bid : byval_blks) {
+  for (auto [byval_bid, is_const] : byval_blks) {
     state->addAxiom(bid != byval_bid);
     alias.setNoAlias(false, byval_bid);
   }
-  ptr_alias.emplace(p.getBid(), move(alias));
+  ptr_alias.emplace(p.getBid(), std::move(alias));
 
-  return p.release();
+  return std::move(p).release();
 }
 
-pair<expr, expr> Memory::mkUndefInput(const ParamAttrs &attrs) const {
-  bool nonnull = attrs.has(ParamAttrs::NonNull);
-  unsigned log_offset = ilog2_ceil(bits_for_offset, false);
-  unsigned bits_undef = bits_for_offset + nonnull * log_offset;
-  expr undef = expr::mkFreshVar("undef", expr::mkUInt(0, bits_undef));
-  expr offset = undef;
+pair<expr, expr> Memory::mkUndefInput(const ParamAttrs &attrs0) {
+  unsigned bits = bits_for_offset + bits_for_bid - Pointer::hasLocalBit();
+  expr undef = expr::mkFreshVar("undef", expr::mkUInt(0, bits));
 
-  if (nonnull) {
-    expr var = undef.extract(log_offset - 1, 0);
-    expr one = expr::mkUInt(1, bits_for_offset);
-    expr shl = expr::mkIf(var.ugt(bits_for_offset-1),
-                          one,
-                          one << var.zextOrTrunc(bits_for_offset));
-    offset = undef.extract(bits_undef - 1, log_offset) | shl;
-  }
-  Pointer p(*this, expr::mkUInt(0, bits_for_bid), offset, attrs);
-  return { p.release(), move(undef) };
-}
+  auto attrs = attrs0;
+  attrs.set(ParamAttrs::IsArg);
+  Pointer ptr(*this,
+              Pointer::mkLongBid(undef.extract(bits-1, bits_for_offset), false),
+              undef.extract(bits_for_offset-1, 0), attrs);
 
-expr Memory::PtrInput::operator==(const PtrInput &rhs) const {
-  if (byval != rhs.byval || nocapture != rhs.nocapture)
-    return false;
-  return val == rhs.val;
+  if (attrs0.has(ParamAttrs::NonNull))
+    state->addPre(!ptr.isNull());
+
+  return { std::move(ptr).release(), std::move(undef) };
 }
 
 Memory::FnRetData Memory::FnRetData::mkIf(const expr &cond, const FnRetData &a,
@@ -1274,9 +1744,10 @@ Memory::FnRetData Memory::FnRetData::mkIf(const expr &cond, const FnRetData &a,
 }
 
 pair<expr,Memory::FnRetData>
-Memory::mkFnRet(const char *name, const vector<PtrInput> &ptr_inputs,
+Memory::mkFnRet(const char *name0, const vector<PtrInput> &ptr_inputs,
                 bool is_local, const FnRetData *data) {
   assert(has_fncall);
+  string name = string("#fnret_") + name0;
 
   // can return local block or null (on address space 0 only FIXME)
   if (is_local) {
@@ -1284,15 +1755,16 @@ Memory::mkFnRet(const char *name, const vector<PtrInput> &ptr_inputs,
     assert(bid < numLocals());
 
     expr size = data ? data->size
-                     : expr::mkFreshVar((name + string("#size")).c_str(),
+                     : expr::mkFreshVar((name + "#size").c_str(),
                                         expr::mkUInt(0, bits_size_t-1)).zext(1);
     expr align = data ? data->align
-                      : expr::mkFreshVar((name + string("#align")).c_str(),
-                                         expr::mkUInt(0, 6));
+                      : expr::mkFreshVar((name + "#align").c_str(),
+                                         expr::mkUInt(0, bitsAlignmentInfo()));
 
     expr var
       = data ? data->var
-             : expr::mkFreshVar(name, expr::mkUInt(0, 2 + bits_for_offset));
+             : expr::mkFreshVar(name.c_str(),
+                                expr::mkUInt(0, 2 + bits_for_offset));
     auto is_null = var.extract(0, 0) == 0;
     auto alloc_ty = var.extract(1, 1);
     auto offset = var.extract(bits_for_offset+2-1, 2);
@@ -1308,18 +1780,18 @@ Memory::mkFnRet(const char *name, const vector<PtrInput> &ptr_inputs,
     local_blk_size.add(short_bid, expr(size));
     local_blk_align.add(short_bid, expr(align));
 
-    assert((Pointer::MALLOC & 2) == 2 && (Pointer::CXX_NEW & 2) == 2);
-    local_blk_kind.add(short_bid, expr::mkUInt(1, 1).concat(alloc_ty));
+    static_assert((Pointer::MALLOC & 2) == 2 && (Pointer::CXX_NEW & 2) == 2);
+    local_blk_kind.add(short_bid, expr::mkUInt(1, 2).concat(alloc_ty));
 
     return { expr::mkIf(is_null, Pointer::mkNullPointer(*this)(), ptr()),
-             { move(size), move(align), move(var) } };
+             { std::move(size), std::move(align), std::move(var) } };
   }
 
   bool has_local = hasEscapedLocals();
 
   unsigned bits_bid = has_local ? bits_for_bid : Pointer::bitsShortBid();
-  expr var
-    = expr::mkFreshVar(name, expr::mkUInt(0, bits_bid + bits_for_offset));
+  expr var = expr::mkFreshVar(name.c_str(),
+                              expr::mkUInt(0, bits_bid + bits_for_offset));
   auto p_bid = var.extract(bits_bid + bits_for_offset - 1, bits_for_offset);
   if (!has_local)
     p_bid = Pointer::mkLongBid(p_bid, false);
@@ -1333,133 +1805,284 @@ Memory::mkFnRet(const char *name, const vector<PtrInput> &ptr_inputs,
   auto alias = escaped_local_blks;
   alias.setMayAliasUpTo(false, max_nonlocal_bid);
 
-  for (auto byval_bid : byval_blks) {
-    nonlocal &= bid != byval_bid;
-    alias.setNoAlias(false, byval_bid);
+  // can only return byval ptrs passed as argument or that have escaped before
+  for (unsigned i = 0, e = byval_blks.size(); i != e; ++i) {
+    auto byval_bid = byval_blks[i].first;
+    Pointer byval(*this, byval_bid, false);
+    expr may_return = escaped_byval[i];
+    for (auto &in : ptr_inputs) {
+      may_return |= in.val.non_poison &&
+                    Pointer(*this, in.val.value).refersToBlock(byval);
+    }
+    nonlocal &= may_return || bid != byval_bid;
+    if (may_return.isFalse())
+      alias.setNoAlias(false, byval_bid);
   }
-  ptr_alias.emplace(p.getBid(), move(alias));
+  ptr_alias.emplace(p.getBid(), std::move(alias));
 
   state->addAxiom(expr::mkIf(p.isLocal(), local, nonlocal));
-  return { p.release(), {} };
+  return { std::move(p).release(), {} };
+}
+
+expr Memory::CallState::writes(unsigned idx) const {
+  return writes_block.extract(idx, idx) == 1;
+}
+
+// Blocks can only grow, so size 0 means that the size doesn't change
+expr Memory::CallState::getSize(unsigned bid) const {
+  return bid < non_local_sizes.size() ? non_local_sizes[bid]
+                                      : expr::mkUInt(0, bits_size_t);
 }
 
 Memory::CallState Memory::CallState::mkIf(const expr &cond,
                                           const CallState &then,
                                           const CallState &els) {
   CallState ret;
-  for (unsigned i = 0, e = then.non_local_block_val.size(); i != e; ++i) {
-    ret.non_local_block_val.emplace_back(
-      expr::mkIf(cond, then.non_local_block_val[i],
-                 els.non_local_block_val[i]));
+  auto then_sz = then.non_local_block_val.size();
+  auto else_sz = els.non_local_block_val.size();
+
+  // blocks without a value aren't written (cf. writes_block), so any value works
+  ret.non_local_block_val.resize(max(then_sz, else_sz));
+  for (size_t i = 0, e = max(then_sz, else_sz); i != e; ++i) {
+    if (i >= then_sz) {
+      ret.non_local_block_val[i] = els.non_local_block_val[i];
+    } else if (i >= else_sz) {
+      ret.non_local_block_val[i] = then.non_local_block_val[i];
+    } else {
+      ret.non_local_block_val[i] =
+        mk_block_if(cond, then.non_local_block_val[i],
+                    els.non_local_block_val[i]);
+    }
   }
+
+  // Unlike block values, sizes aren't guarded by writes_block. Hence we can't use
+  // the size of the other call if one of them doesn't change sizes.
+  ret.non_local_sizes.resize(max(then.non_local_sizes.size(),
+                                 els.non_local_sizes.size()));
+  for (size_t i = skip_null(); i < ret.non_local_sizes.size(); ++i) {
+    ret.non_local_sizes[i] = expr::mkIf(cond, then.getSize(i), els.getSize(i));
+  }
+
+  ret.writes_block = expr::mkIf(cond, then.writes_block, els.writes_block);
+  ret.frees_block = expr::mkIf(cond, then.frees_block, els.frees_block);
+  ret.writes_args = expr::mkIf(cond, then.writes_args, els.writes_args);
   ret.non_local_liveness = expr::mkIf(cond, then.non_local_liveness,
                                       els.non_local_liveness);
   return ret;
 }
 
 expr Memory::CallState::operator==(const CallState &rhs) const {
-  if (empty != rhs.empty)
-    return false;
-  if (empty)
-    return true;
-
   expr ret = non_local_liveness == rhs.non_local_liveness;
-  for (unsigned i = 0, e = non_local_block_val.size(); i != e; ++i) {
+
+  // If a block has a value in just one of the states, the other state doesn't
+  // write to it. The comparison of writes_block below is sufficient.
+  for (size_t i = 0, e = min(non_local_block_val.size(),
+                             rhs.non_local_block_val.size()); i != e; ++i) {
     ret &= non_local_block_val[i] == rhs.non_local_block_val[i];
   }
+
+  for (size_t i = 0, e = max(non_local_sizes.size(),
+                             rhs.non_local_sizes.size()); i != e; ++i) {
+    ret &= getSize(i) == rhs.getSize(i);
+  }
+
+  ret &= writes_block == rhs.writes_block;
+  ret &= frees_block == rhs.frees_block;
+  if (writes_args.isValid())
+    ret &= writes_args == rhs.writes_args;
   return ret;
 }
 
 Memory::CallState
-Memory::mkCallState(const string &fnname, bool nofree,
-                    bool inaccessiblememonly) {
+Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
+                    const SMTMemoryAccess &access) {
   assert(has_fncall);
   CallState st;
-  st.empty = false;
+  st.non_local_liveness = mk_liveness_array();
+  st.frees_block = expr::mkUInt(0, st.non_local_liveness);
 
-  // TODO: handle havoc of local blocks
-
-  auto blk_type = mk_block_val_array(1);
-
-  if (inaccessiblememonly) {
-    st.non_local_block_val.emplace_back(expr::mkFreshVar("blk_val", blk_type));
-  } else {
-    unsigned num_consts = has_null_block + num_consts_src;
+  {
+    unsigned num_blocks = 1;
     unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
-    for (unsigned i = num_consts; i < limit; ++i) {
-      st.non_local_block_val.emplace_back(
-        expr::mkFreshVar("blk_val", blk_type));
+    for (unsigned i = 0; i < limit; ++i) {
+      if (!always_nowrite(i, true, true))
+        ++num_blocks;
+    }
+    st.writes_block = expr::mkUInt(0, num_blocks);
+  }
+
+  if (access.canWriteSomething().isFalse()) {
+    st.writes_args = expr::mkUInt(0, num_ptr_args);
+    return st;
+  }
+
+  if (!access.canWrite(MemoryAccess::Other).isFalse())
+    st.non_local_sizes.resize(num_nonlocals_src, expr::mkUInt(0, bits_size_t));
+  for (unsigned bid = skip_null(); bid < st.non_local_sizes.size(); ++bid) {
+    Pointer p(*this, bid, false);
+    if (!p.isGrowableAlloc().isFalse()) {
+      expr max_size = p.blockMaxSize();
+      expr new_size = expr::mkFreshVar("new_blk_size", max_size);
+      state->addAxiom(new_size.ule(max_size));
+      st.non_local_sizes[bid] = std::move(new_size);
     }
   }
 
-  st.non_local_liveness = mk_liveness_array();
-  if (num_nonlocals_src && !nofree && !inaccessiblememonly)
+  // TODO: handle growing size of local blocks
+  // TODO: handle havoc of local blocks
+
+  // inaccessible memory block
+  unsigned innaccess_bid = num_nonlocals_src - 1;
+  st.non_local_block_val.emplace_back(
+    expr::mkFreshVar("blk_val", non_local_block_val[innaccess_bid].val));
+
+  expr only_write_inaccess = access.canOnlyWrite(MemoryAccess::Inaccessible);
+
+  if (!only_write_inaccess.isTrue()) {
+    unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
+    for (unsigned i = 0; i < limit; ++i) {
+      if (always_nowrite(i, true, true))
+        continue;
+      st.non_local_block_val.emplace_back(
+        expr::mkFreshVar("blk_val", mk_block_val_array(i)));
+    }
+    st.writes_block = expr::mkFreshVar("writes_block", st.writes_block);
+    assert(st.writes_block.bits() == st.non_local_block_val.size());
+  }
+  else if (!only_write_inaccess.isFalse()) {
+    auto var = expr::mkFreshVar("writes_block", expr::mkUInt(0, 1));
+    if (st.writes_block.bits() > 1)
+      st.writes_block = expr::mkUInt(0, st.writes_block.bits()-1).concat(var);
+    else
+      st.writes_block = std::move(var);
+  }
+
+  st.writes_args
+    = expr::mkFreshVar("writes_args", expr::mkUInt(0, num_ptr_args));
+
+  if (num_nonlocals_src && !nofree) {
+    auto may_free = access.canAccess(MemoryAccess::Other) ||
+                    access.canAccess(MemoryAccess::Inaccessible);
+    st.frees_block
+      = mkIf_fold(may_free,
+                  expr::mkFreshVar("frees_block", st.non_local_liveness),
+                  st.frees_block);
     st.non_local_liveness
-      = expr::mkFreshVar("blk_liveness", st.non_local_liveness);
+      = mkIf_fold(may_free,
+                  expr::mkFreshVar("blk_liveness", st.non_local_liveness),
+                  st.non_local_liveness);
+  }
+
+  for (auto &block : st.non_local_block_val) {
+    mkNonlocalValAxioms(block);
+  }
 
   return st;
 }
 
 void Memory::setState(const Memory::CallState &st,
-                      const vector<PtrInput> *ptr_inputs,
-                      unsigned modifies_bid) {
+                      const SMTMemoryAccess &access,
+                      const vector<PtrInput> &ptr_inputs,
+                      unsigned inaccessible_bid) {
   assert(has_fncall);
 
-  unsigned num_consts = has_null_block + num_consts_src;
-  unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
+  if (access.canWriteSomething().isFalse())
+    return;
+
+  // The call doesn't write in src. If tgt dropped the memory attributes, the
+  // function still doesn't write.
+  if (st.non_local_block_val.empty())
+    return;
 
   // 1) Havoc memory
 
-  // inaccessibleonly fncall
-  if (modifies_bid != -1u) {
-    assert(st.non_local_block_val.size() == 1);
-    unsigned bid
-      = num_nonlocals_src - num_inaccessiblememonly_fns + modifies_bid;
-    assert(bid < num_nonlocals_src);
+  expr only_write_inaccess = access.canOnlyWrite(MemoryAccess::Inaccessible);
+  if (!only_write_inaccess.isFalse()) {
+    assert(inaccessible_bid != -1u);
+    unsigned bid = getInaccessibleBid(inaccessible_bid);
     assert(non_local_block_val[bid].undef.empty());
-    non_local_block_val[bid].val = st.non_local_block_val[0];
+    auto &cur_val = non_local_block_val[bid].val;
+    cur_val = mk_block_if(only_write_inaccess && st.writes(0),
+                          st.non_local_block_val[0], cur_val);
   }
-  // argmemonly fncall
-  else if (ptr_inputs) {
-    for (unsigned bid = num_consts; bid < limit - has_write_fncall; ++bid) {
-      expr modifies(false);
-      for (auto &ptr_in : *ptr_inputs) {
-        if (!ptr_in.byval && bid < next_nonlocal_bid) {
-          modifies |= ptr_in.val.non_poison &&
-                      Pointer(*this, ptr_in.val.value).getBid() == bid;
+
+  // TODO: MemoryAccess::Errno
+
+  if (!only_write_inaccess.isTrue()) {
+    unsigned idx = 1;
+    unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
+    const auto written_blocks = st.non_local_block_val.size();
+
+    // These constraints can't depend on the number of bids allocated so far, as
+    // that number may differ between src & tgt.
+    if (written_blocks > 1) {
+      unsigned arg_idx = 0;
+      for (auto &ptr_in : ptr_inputs) {
+        expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
+        expr cond = !ptr_in.nowrite &&
+                    ptr_in.byval == 0 &&
+                    access.canWrite(MemoryAccess::Args) &&
+                    writes;
+        state->addUB(cond.implies(ptr_in.val.non_poison));
+        state->addUB(ptr_in.nowrite.implies(!writes));
+        ++arg_idx;
+      }
+    }
+
+    for (unsigned bid = 0; bid < limit && idx < written_blocks; ++bid) {
+      if (always_nowrite(bid, true, true))
+        continue;
+
+      expr modifies = access.canWrite(MemoryAccess::Other) && st.writes(idx);
+
+      if (!is_fncall_mem(bid)) {
+        unsigned arg_idx = 0;
+        for (auto &ptr_in : ptr_inputs) {
+          if (bid < next_nonlocal_bid) {
+            expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
+            expr cond = !ptr_in.nowrite &&
+                        ptr_in.byval == 0 &&
+                        access.canWrite(MemoryAccess::Args) &&
+                        writes;
+
+            Pointer ptr(*this, ptr_in.val.value);
+            modifies |= cond &&
+                        !ptr.isNull() &&
+                        ptr.refersToBlock(Pointer(*this, bid, false));
+            ++arg_idx;
+          }
         }
       }
 
-      auto &new_val = st.non_local_block_val[bid - num_consts];
       auto &cur_val = non_local_block_val[bid].val;
-      cur_val = expr::mkIf(modifies, new_val, cur_val);
+      auto &new_val = st.non_local_block_val[idx++];
+      cur_val = mk_block_if(modifies, new_val, std::move(cur_val));
       if (modifies.isTrue())
         non_local_block_val[bid].undef.clear();
+
+      if (!modifies.isFalse()) {
+        non_local_block_val[bid].type = DATA_ANY;
+        auto &stores = stored_pointers[bid];
+        stores.first.clear();
+        stores.second = false;
+      }
     }
-  // generic fncall
-  } else {
-    for (unsigned bid = num_consts; bid < limit; ++bid) {
-      non_local_block_val[bid].val = st.non_local_block_val[bid - num_consts];
-      non_local_block_val[bid].undef.clear();
-    }
+    assert(idx == written_blocks);
   }
+
+  stored_pointers[get_fncallmem_bid()].second = true;
 
   if (!st.non_local_liveness.isAllOnes()) {
     expr one  = expr::mkUInt(1, num_nonlocals);
-    expr zero = expr::mkUInt(0, num_nonlocals);
-    expr mask = has_null_block ? one : zero;
-    for (unsigned bid = has_null_block; bid < num_nonlocals; ++bid) {
-      expr may_free = true;
-      if (ptr_inputs) {
-        may_free = false;
-        for (auto &ptr_in : *ptr_inputs) {
-          if (!ptr_in.byval && bid < next_nonlocal_bid)
-            may_free |= ptr_in.val.non_poison &&
-                        Pointer(*this, ptr_in.val.value).getBid() == bid;
-        }
-      }
+    expr zero = expr::mkUInt(0, one);
+    expr mask = always_nowrite(0) ? one : zero;
+    expr may_free = access.canAccess(MemoryAccess::Other) ||
+                    access.canAccess(MemoryAccess::Inaccessible);
+
+    for (unsigned bid = always_nowrite(0); bid < num_nonlocals; ++bid) {
       expr heap = Pointer(*this, bid, false).isHeapAllocated();
-      mask = mask | expr::mkIf(heap && may_free && !is_fncall_mem(bid),
+      mask = mask | expr::mkIf(heap && may_free && !is_fncall_mem(bid) &&
+                                 st.frees_block.extract(bid, bid) == 1,
                                zero,
                                one << expr::mkUInt(bid, one));
     }
@@ -1469,7 +2092,31 @@ void Memory::setState(const Memory::CallState &st,
       = non_local_block_liveness & (st.non_local_liveness | mask);
   }
 
-  mkNonlocalValAxioms(true);
+  // TODO: function calls can also free local objects passed by argument
+
+  for (unsigned bid = skip_null(); bid < st.non_local_sizes.size(); ++bid) {
+    Pointer p(*this, bid, false);
+    expr growable = p.isGrowableAlloc() && access.canWrite(MemoryAccess::Other);
+    if (!growable.isFalse()) {
+      // functions can increase the size of a block, but cannot shrink it
+      expr size = p.blockSize();
+      non_local_blk_size.replace(
+        p.getShortBid(),
+        expr::mkIf(growable, size.umax(st.non_local_sizes[bid]), size));
+    }
+  }
+
+  // TODO: havoc local blocks
+  // for now, zero out if in non UB-exploitation mode to avoid false positives
+  if (config::disallow_ub_exploitation) {
+    expr zero_byte = Byte(*this, {expr::mkUInt(0, bits_byte), true})();
+
+    for (unsigned i = 0; i < next_local_bid; ++i) {
+      if (escaped_local_blks.mayAlias(true, i)) {
+        local_block_val[i] = expr(zero_byte);
+      }
+    }
+  }
 }
 
 static expr disjoint_local_blocks(const Memory &m, const expr &addr,
@@ -1499,6 +2146,9 @@ void Memory::mkLocalDisjAddrAxioms(const expr &allocated, const expr &short_bid,
   auto addr_var = expr::mkFreshVar("local_addr", expr::mkUInt(0, var_bw));
   state->addQuantVar(addr_var);
 
+  if (!Pointer::hasLocalBit())
+    state->addPre(addr_var != 0);
+
   expr blk_addr = addr_var.concat_zeros(align_bits);
   expr full_addr = Pointer::hasLocalBit()
                      ? expr::mkUInt(1, 1).concat(blk_addr) : blk_addr;
@@ -1526,20 +2176,22 @@ void Memory::mkLocalDisjAddrAxioms(const expr &allocated, const expr &short_bid,
                             size.zextOrTrunc(bits_ptr_address),
                             align, local_blk_addr)));
 
-  local_blk_addr.add(short_bid, move(blk_addr));
+  local_blk_addr.add(short_bid, std::move(blk_addr));
 }
 
 pair<expr, expr>
-Memory::alloc(const expr &size, uint64_t align, BlockKind blockKind,
+Memory::alloc(const expr *size, uint64_t align, BlockKind blockKind,
               const expr &precond, const expr &nonnull,
-              optional<unsigned> bidopt, unsigned *bid_out) {
+              optional<unsigned> bidopt, unsigned *bid_out, bool is_function) {
   assert(!memory_unused());
 
   // Produce a local block if blockKind is heap or stack.
   bool is_local = blockKind != GLOBAL && blockKind != CONSTGLOBAL;
+  bool is_const = blockKind == CONSTGLOBAL;
 
-  auto &last_bid = is_local ? next_local_bid : next_global_bid;
-  unsigned bid = bidopt ? *bidopt : last_bid;
+  auto &last_bid = is_local ? next_local_bid
+                            : (is_const ? next_const_bid : next_global_bid);
+  unsigned bid = bidopt.value_or(last_bid);
   assert((is_local && bid < numLocals()) ||
          (!is_local && bid < numNonlocals()));
   if (!bidopt)
@@ -1549,12 +2201,18 @@ Memory::alloc(const expr &size, uint64_t align, BlockKind blockKind,
   if (bid_out)
     *bid_out = bid;
 
-  expr size_zext = size.zextOrTrunc(bits_size_t);
-  expr nooverflow = size.bits() <= bits_size_t ? true :
-                      size.extract(size.bits()-1, bits_size_t) == 0;
+  expr size_zext;
+  expr nooverflow = true;
+  if (size) {
+    size_zext  = size->zextOrTrunc(bits_size_t);
+    nooverflow = size->bits() <= bits_size_t ? true :
+                   size->extract(size->bits()-1, bits_size_t) == 0;
+  }
 
   expr allocated = precond && nooverflow;
-  state->addPre(nonnull.implies(allocated));
+  state->addPre(nonnull.implies(allocated),
+                // there are no useful undefs when allocating the null block
+                is_local || !has_null_block || bid != 0 );
   allocated |= nonnull;
 
   Pointer p(*this, bid, is_local);
@@ -1572,80 +2230,114 @@ Memory::alloc(const expr &size, uint64_t align, BlockKind blockKind,
 
   assert(align != 0);
   auto align_bits = ilog2(align);
-  expr align_expr = expr::mkUInt(align_bits, 6);
+  expr align_expr = expr::mkUInt(align_bits, bitsAlignmentInfo());
   bool is_null = !is_local && has_null_block && bid == 0;
 
   if (is_local) {
+    assert(size);
     mkLocalDisjAddrAxioms(allocated, short_bid, size_zext, align_expr,
                           align_bits);
   } else {
-    state->addAxiom(p.blockSize() == size_zext);
+    // support for 0-sized arrays like [0 x i8], which are arbitrarily sized
+    if (size)
+      state->addAxiom(p.blockSize() == size_zext);
+    if (is_function)
+      state->addAxiom(p.blockSize() != 0);
     state->addAxiom(p.isBlockAligned(align, true));
-    if (!is_null)
-      state->addAxiom(p.getAllocType() == alloc_ty);
+    state->addAxiom(p.getAllocType() == alloc_ty);
 
-    if (align_bits && observesAddresses()) {
-      auto addr = p.getAddress();
-      state->addAxiom(addr.extract(align_bits - 1, 0) == 0);
-      if (size.ule(align).isTrue()) {
-        expr msb = addr.extract(bits_ptr_address - 1 - Pointer::hasLocalBit(),
-                                align_bits);
-        state->addAxiom(msb != expr::mkInt(-1, msb));
-      }
-    }
-
-    bool nonconst = (has_null_block && bid == 0) || !is_constglb(bid);
-    if (blockKind == CONSTGLOBAL) assert(!nonconst); else assert(nonconst);
-    (void)nonconst;
+    assert(is_const == is_constglb(bid, state->isSource()));
+    assert((has_null_block && bid == 0) ||
+           is_globalvar(bid, !state->isSource()));
   }
 
   if (!is_null)
     store_bv(p, allocated, local_block_liveness, non_local_block_liveness);
-  (is_local ? local_blk_size : non_local_blk_size)
-    .add(short_bid, move(size_zext));
+  if (size)
+    (is_local ? local_blk_size : non_local_blk_size)
+      .replace(short_bid, std::move(size_zext));
   (is_local ? local_blk_align : non_local_blk_align)
-    .add(short_bid, move(align_expr));
+    .add(short_bid, std::move(align_expr));
   (is_local ? local_blk_kind : non_local_blk_kind)
-    .add(short_bid, expr::mkUInt(alloc_ty, 2));
+    .add(short_bid, expr::mkUInt(alloc_ty, 3));
+
+  if (Pointer(*this, bid, is_local).isBlkSingleByte()) {
+    if (is_local)
+      local_block_val[bid].val = Byte::mkPoisonByte(*this)();
+    else
+      non_local_block_val[bid].val = mk_block_val_array(bid);
+  }
 
   if (!nonnull.isTrue()) {
     expr nondet_nonnull = expr::mkFreshVar("#alloc_nondet_nonnull", true);
     state->addQuantVar(nondet_nonnull);
     allocated = precond && (nonnull || (nooverflow && nondet_nonnull));
   }
-  return { p.release(), move(allocated) };
+  return { std::move(p).release(), std::move(allocated) };
 }
 
-void Memory::startLifetime(const expr &ptr_local) {
-  assert(!memory_unused());
-  Pointer p(*this, ptr_local);
-  state->addUB(p.isLocal());
+void Memory::startLifetime(const StateValue &ptr) {
+  assert(!memory_unused() || ptr.non_poison.isFalse());
+  Pointer p(*this, ptr.value);
+  state->addUB(ptr.non_poison.implies(p.isStackAllocated()));
 
   if (observesAddresses())
     state->addPre(
+      !ptr.non_poison ||
+      p.isBlockAlive() ||
       disjoint_local_blocks(*this, p.getAddress(),
                             p.blockSize().zextOrTrunc(bits_ptr_address),
                             p.blockAlignment(), local_blk_addr));
 
-  store_bv(p, true, local_block_liveness, non_local_block_liveness, true);
+  store_bv(p, true, local_block_liveness, non_local_block_liveness, true,
+           ptr.non_poison);
+
+  expr bid = p.getShortBid();
+  for (unsigned i = 0, e = numLocals(); i != e; ++i) {
+    expr cond = ptr.non_poison && bid == i;
+    if (cond.isFalse())
+      continue;
+    auto &blk = local_block_val[i];
+    blk.val =
+        mk_block_if(cond, Byte::mkPoisonByte(*this)(), std::move(blk.val));
+    if (cond.isTrue()) {
+      blk.undef.clear();
+      blk.type = DATA_NONE;
+    }
+  }
 }
 
-void Memory::free(const expr &ptr, bool unconstrained) {
-  assert(!memory_unused() && (has_free || has_dead_allocas));
-  Pointer p(*this, ptr);
+void Memory::constrainFreezePointer(const Pointer &ptr) {
+  auto bid = ptr.getShortBid();
+  state->addPre(ptr.isLocal(false) ||
+                bid.ule(expr::mkUInt(num_nonlocals-1, bid)));
+}
+
+void Memory::free(const StateValue &ptr, bool unconstrained) {
+  assert(!memory_unused() || ptr.non_poison.isFalse());
+  Pointer p(*this, ptr.value);
   expr isnnull = p.isNull();
 
   if (!unconstrained)
-    state->addUB(isnnull || (p.getOffset() == 0 &&
-                             p.isBlockAlive() &&
-                             p.getAllocType() == Pointer::MALLOC));
+    state->addUB(!ptr.non_poison ||
+                 isnnull ||
+                 (p.getOffset() == 0 &&
+                  p.isBlockAlive() &&
+                  p.getAllocType() == Pointer::MALLOC));
 
   if (!isnnull.isTrue()) {
     // A nonlocal block for encoding fn calls' side effects cannot be freed.
     ensure_non_fncallmem(p);
     store_bv(p, false, local_block_liveness, non_local_block_liveness, false,
-             !isnnull);
+             !isnnull && ptr.non_poison);
   }
+}
+
+unsigned Memory::getInaccessibleBid(unsigned idx) {
+  assert(idx < num_inaccessiblememonly_fns);
+  unsigned bid = num_nonlocals_src - num_inaccessiblememonly_fns + idx;
+  assert(is_fncall_mem(bid));
+  return bid;
 }
 
 unsigned Memory::getStoreByteSize(const Type &ty) {
@@ -1681,12 +2373,12 @@ void Memory::store(const StateValue &v, const Type &type, unsigned offset0,
     assert(byteofs == getStoreByteSize(type));
 
   } else {
-    vector<Byte> bytes = valueToBytes(v, type, *this, state);
+    vector<Byte> bytes = valueToBytes(v, type, *this, *state);
     assert(!v.isValid() || bytes.size() * bytesz == getStoreByteSize(type));
 
     for (unsigned i = 0, e = bytes.size(); i < e; ++i) {
       unsigned offset = little_endian ? i * bytesz : (e - i - 1) * bytesz;
-      data.emplace_back(offset0 + offset, move(bytes[i])());
+      data.emplace_back(offset0 + offset, std::move(bytes[i])());
     }
   }
 }
@@ -1730,13 +2422,16 @@ StateValue Memory::load(const Pointer &ptr, const Type &type, set<expr> &undef,
   }
 
   bool is_ptr = type.isPtrType();
-  auto loadedBytes = load(ptr, bytecount, undef, align, little_endian,
-                          is_ptr ? DATA_PTR : DATA_INT);
+  auto loadedBytes = load(ptr, bytecount, undef, align, little_endian);
   auto val = bytesToValue(*this, loadedBytes, type);
 
   // partial order reduction for fresh pointers
   // can alias [0, next_ptr++] U extra_tgt_consts
-  if (is_ptr && !val.non_poison.isFalse()) {
+  // Note that if we reached the max number of bids, it's pointless to
+  // remember that the pointer must be within [0, max], so skip this code
+  // in that case to save memory.
+  if (is_ptr && !val.non_poison.isFalse() &&
+      next_nonlocal_bid <= max_program_nonlocal_bid()) {
     optional<unsigned> max_bid;
     for (auto &p : all_leaf_ptrs(*this, val.value)) {
       auto islocal = p.isLocal();
@@ -1759,7 +2454,7 @@ StateValue Memory::load(const Pointer &ptr, const Type &type, set<expr> &undef,
   return val;
 }
 
-pair<StateValue, AndExpr>
+pair<StateValue, pair<AndExpr, expr>>
 Memory::load(const expr &p, const Type &type, uint64_t align) {
   assert(!memory_unused());
 
@@ -1767,27 +2462,29 @@ Memory::load(const expr &p, const Type &type, uint64_t align) {
   auto ubs = ptr.isDereferenceable(getStoreByteSize(type), align, false);
   set<expr> undef_vars;
   auto ret = load(ptr, type, undef_vars, align);
-  return { state->rewriteUndef(move(ret), undef_vars), move(ubs) };
+  return { state->rewriteUndef(std::move(ret), undef_vars), std::move(ubs) };
 }
 
-Byte Memory::raw_load(const Pointer &p, set<expr> &undef) {
-  return move(load(p, bits_byte / 8, undef, 1)[0]);
+TypedByte Memory::raw_load(const Pointer &p, set<expr> &undef) {
+  return std::move(load(p, bits_byte / 8, undef, 1)[0]);
 }
 
-Byte Memory::raw_load(const Pointer &p) {
+TypedByte Memory::raw_load(const Pointer &p) {
   set<expr> undef;
-  return { *this, state->rewriteUndef(raw_load(p, undef)(), undef) };
+  TypedByte byte = raw_load(p, undef);
+  return { Byte(*this, state->rewriteUndef(std::move(byte.byte)(), undef)),
+           byte.type };
 }
 
 void Memory::memset(const expr &p, const StateValue &val, const expr &bytesize,
                     uint64_t align, const set<expr> &undef_vars,
-                    bool deref_check) {
+                    bool deref_check, bool full_write) {
   assert(!memory_unused());
   assert(!val.isValid() || val.bits() == 8);
   unsigned bytesz = bits_byte / 8;
   Pointer ptr(*this, p);
   if (deref_check)
-    state->addUB(ptr.isDereferenceable(bytesize, align, true));
+    state->addUB(ptr.isDereferenceable(bytesize, align, true, false));
 
   auto wval = val;
   for (unsigned i = 1; i < bytesz; ++i) {
@@ -1795,21 +2492,58 @@ void Memory::memset(const expr &p, const StateValue &val, const expr &bytesize,
   }
   assert(!val.isValid() || wval.bits() == bits_byte);
 
-  auto bytes = valueToBytes(wval, IntType("", bits_byte), *this, state);
+  auto bytes = valueToBytes(wval, IntType("", bits_byte), *this, *state);
   assert(bytes.size() == 1);
-  expr raw_byte = move(bytes[0])();
+  expr raw_byte = std::move(bytes[0])();
 
   uint64_t n;
-  if (bytesize.isUInt(n) && (n / bytesz) <= 4) {
+  if (!full_write && bytesize.isUInt(n) && (n / bytesz) <= 4) {
     vector<pair<unsigned, expr>> to_store;
     for (unsigned i = 0; i < n; i += bytesz) {
       to_store.emplace_back(i, raw_byte);
     }
     store(ptr, to_store, undef_vars, align);
   } else {
-    expr offset
-      = expr::mkFreshVar("#off", expr::mkUInt(0, Pointer::bitsShortOffset()));
-    storeLambda(ptr, offset, bytesize, raw_byte, undef_vars, align);
+    expr offset = expr::mkQVar(0, Pointer::bitsShortOffset());
+    storeLambda(ptr, offset, bytesize, {{0, raw_byte}}, undef_vars, align,
+                full_write);
+  }
+}
+
+void Memory::memset_pattern(const expr &ptr0, const expr &pattern0,
+                            const expr &bytesize, unsigned pattern_length) {
+  assert(!memory_unused());
+  unsigned bytesz = bits_byte / 8;
+  Pointer ptr(*this, ptr0);
+  state->addUB(ptr.isDereferenceable(bytesize, 1, true));
+
+  Pointer pattern(*this, pattern0);
+  expr length = bytesize.umin(expr::mkUInt(pattern_length, bytesize));
+  state->addUB(pattern.isDereferenceable(length, 1, false));
+
+  set<expr> undef_vars;
+  auto bytes = load(pattern, pattern_length, undef_vars, 1, little_endian);
+
+  vector<pair<unsigned, expr>> to_store;
+  unsigned type = DATA_NONE;
+  uint64_t n;
+  if (bytesize.isUInt(n) && (n / bytesz) <= 4) {
+    for (unsigned i = 0; i < n; i += bytesz) {
+      auto &byte = bytes[i/bytesz];
+      to_store.emplace_back(i, std::move(byte.byte)());
+      type |= byte.type;
+    }
+    store(ptr, to_store, undef_vars, 1, DataType(type));
+  } else {
+    assert(bytes.size() * bytesz == pattern_length);
+    for (unsigned i = 0; i < pattern_length; i += bytesz) {
+      auto &byte = bytes[i/bytesz];
+      to_store.emplace_back(i * bytesz, std::move(byte.byte)());
+      type |= byte.type;
+    }
+    expr offset = expr::mkQVar(0, Pointer::bitsShortOffset());
+    storeLambda(ptr, offset, bytesize, to_store, undef_vars, 1, false,
+                DataType(type));
   }
 }
 
@@ -1819,8 +2553,8 @@ void Memory::memcpy(const expr &d, const expr &s, const expr &bytesize,
   unsigned bytesz = bits_byte / 8;
 
   Pointer dst(*this, d), src(*this, s);
-  state->addUB(dst.isDereferenceable(bytesize, align_dst, true));
-  state->addUB(src.isDereferenceable(bytesize, align_src, false));
+  state->addUB(dst.isDereferenceable(bytesize, align_dst, true, false));
+  state->addUB(src.isDereferenceable(bytesize, align_src, false, false));
   if (!is_move)
     src.isDisjointOrEqual(bytesize, dst, bytesize);
 
@@ -1833,17 +2567,19 @@ void Memory::memcpy(const expr &d, const expr &s, const expr &bytesize,
     vector<pair<unsigned, expr>> to_store;
     set<expr> undef;
     unsigned i = 0;
+    unsigned type = DATA_NONE;
     for (auto &byte : load(src, n, undef, align_src)) {
-      to_store.emplace_back(i++ * bytesz, move(byte)());
+      to_store.emplace_back(i++ * bytesz, std::move(byte.byte)());
+      type |= byte.type;
     }
-    store(dst, to_store, undef, align_dst);
+    store(dst, to_store, undef, align_dst, DataType(type));
   } else {
-    expr offset
-      = expr::mkFreshVar("#off", expr::mkUInt(0, Pointer::bitsShortOffset()));
+    expr offset = expr::mkQVar(0, Pointer::bitsShortOffset());
     Pointer ptr_src = src + (offset - dst.getShortOffset());
     set<expr> undef;
-    auto val = raw_load(ptr_src, undef);
-    storeLambda(dst, offset, bytesize, move(val)(), undef, align_dst);
+    auto byte = raw_load(ptr_src, undef);
+    storeLambda(dst, offset, bytesize, {{0, std::move(byte.byte)()}}, undef,
+                align_dst, false, byte.type);
   }
 }
 
@@ -1860,87 +2596,60 @@ void Memory::copy(const Pointer &src, const Pointer &dst) {
   assert(local.isConst());
   bool dst_local = local.isTrue();
   uint64_t dst_bid;
-  ENSURE(dst.getShortBid().isUInt(dst_bid));
+  expr dst_bid_expr = dst.getShortBid();
+  ENSURE(dst_bid_expr.isUInt(dst_bid));
   auto &dst_blk = (dst_local ? local_block_val : non_local_block_val)[dst_bid];
   dst_blk.undef.clear();
   dst_blk.type = DATA_NONE;
 
+  unsigned has_bv_val = 0;
   auto offset = expr::mkUInt(0, Pointer::bitsShortOffset());
-  DisjointExpr val(expr::mkConstArray(offset, Byte::mkPoisonByte(*this)()));
+  DisjointExpr val(Byte::mkPoisonByte(*this)());
 
-  auto fn = [&](MemBlock &blk, unsigned bid, bool local, expr &&cond) {
+  if (!dst_local)
+    record_stored_pointer(dst_bid, offset);
+
+  auto fn = [&](MemBlock &blk, const Pointer &ptr, unsigned src_bid,
+                bool src_local, expr &&cond) {
     // we assume src != dst
-    if (local == dst_local && bid == dst_bid)
+    if (src_local == dst_local && src_bid == dst_bid)
       return;
-    val.add(blk.val, move(cond));
+    val.add(blk.val, std::move(cond));
     dst_blk.undef.insert(blk.undef.begin(), blk.undef.end());
     dst_blk.type |= blk.type;
+    has_bv_val   |= 1u << blk.val.isBV();
   };
-  access(src, bits_byte/8, bits_byte/8, false, fn);
-  dst_blk.val = *val();
+  access(src, expr::mkUInt(bits_byte/8, bits_size_t), bits_byte/8, false, fn);
+
+  // if we have mixed array/non-array blocks, switch them all to array
+  if (has_bv_val == 3) {
+    DisjointExpr<expr> newval;
+    for (auto &[v, cond] : val) {
+      newval.add(v.isBV() ? expr::mkConstArray(offset, v) : v, cond);
+    }
+    val = std::move(newval);
+  }
+  dst_blk.val = *std::move(val)();
 }
 
-void Memory::fillPoison(const expr &bid) {
-  Pointer p(*this, bid, expr::mkUInt(0, bits_for_offset));
-  expr blksz = p.blockSize();
-  memset(p.release(), IntType("i8", 8).getDummyValue(false),
-         move(blksz), bits_byte / 8, {}, false);
-}
-
-expr Memory::ptr2int(const expr &ptr) const {
+expr Memory::ptr2int(const expr &ptr, bool escapes) {
   assert(!memory_unused() && observesAddresses());
   Pointer p(*this, ptr);
-  state->addUB(!p.isNocapture());
+  observesAddr(p, escapes);
+  if (escapes)
+    state->addUB(!p.isNocapture());
   return p.getAddress();
 }
 
-expr Memory::int2ptr(const expr &val) const {
-  assert(!memory_unused() && observesAddresses());
-  // TODO
-  expr null = Pointer::mkNullPointer(*this).release();
-  expr fn = expr::mkUF("int2ptr", { val }, null);
-  state->doesApproximation("inttoptr", fn);
-  return expr::mkIf(val == 0, null, fn);
+expr Memory::int2ptr(const expr &val) {
+  assert(!memory_unused() && has_int2ptr && observesAddresses());
+  nextNonlocalBid();
+  return
+    Pointer::mkPhysical(*this, val.zextOrTrunc(bits_ptr_address)).release();
 }
 
-expr Memory::blockValRefined(const Memory &other, unsigned bid,
-                             optional<unsigned> another_localbid,
-                             const expr &offset, set<expr> &undef) const {
-  auto &mem1 = (another_localbid ? local_block_val : non_local_block_val)[bid];
-  auto &mem2 = another_localbid ? other.local_block_val[*another_localbid].val :
-                                  other.non_local_block_val[bid].val;
-
-  if (mem1.val.eq(mem2))
-    return true;
-
-  int is_fn1 = isInitialMemBlock(mem1.val, true);
-  int is_fn2 = isInitialMemBlock(mem2, true);
-  if (is_fn1 && is_fn2) {
-    // if both memories are the result of a function call, then refinement
-    // holds iff they are equal, otherwise we can always force a behavior
-    // of the function such that it will store a different value to memory
-    if (is_fn1 == 2 && is_fn2 == 2)
-      return mem1.val == mem2;
-
-    // an inital memory (m0) vs a function call is always false, as a function
-    // may always store something to memory
-    assert((is_fn1 == 1 && is_fn2 == 2) || (is_fn1 == 2 && is_fn2 == 1));
-    return false;
-  }
-
-  Byte val(*this, mem1.val.load(offset));
-  Byte val2(other, mem2.load(offset));
-
-  if (val.eq(val2))
-    return true;
-
-  undef.insert(mem1.undef.begin(), mem1.undef.end());
-
-  return val.refined(val2);
-}
-
-expr Memory::blockPropertiesRefined(const Pointer &src, const Pointer &tgt)
-    const {
+expr Memory::blockPropertiesRefined(const Pointer &src,
+                                    const Pointer &tgt) const {
   expr aligned(true);
   expr src_align = src.blockAlignment();
   expr tgt_align = tgt.blockAlignment();
@@ -1948,69 +2657,219 @@ expr Memory::blockPropertiesRefined(const Pointer &src, const Pointer &tgt)
   if (src_align.isConst() || tgt_align.isConst())
     aligned = src_align.ule(tgt_align);
 
-  return src.isBlockAlive().implies(tgt.isBlockAlive()) &&
-         src.blockSize() == tgt.blockSize() &&
+  // a local block can be replaced with a byval argument
+  return src.blockSize() == tgt.blockSize() &&
          ((src.isLocal() && tgt.isByval()) ||
           src.getAllocType() == tgt.getAllocType()) &&
          aligned;
 }
 
-expr Memory::blockRefined(const Pointer &src, const Pointer &tgt, unsigned bid,
-                          optional<unsigned> bid_other,
-                          set<expr> &undef) const {
-  unsigned bytes_per_byte = bits_byte / 8;
+expr Memory::blockRefined(const Pointer &src, const Pointer &tgt) const {
+  return src.isBlockAlive() == tgt.isBlockAlive() &&
+         blockPropertiesRefined(src, tgt);
+}
 
-  expr blk_size = src.blockSize();
-  expr ptr_offset = src.getShortOffset();
-  expr val_refines;
+expr Memory::blockValRefined(const Pointer &src, const Memory &tgt,
+                             unsigned bid, set<expr> &undef,
+                             bool full_check) const {
+  auto &mem1 = non_local_block_val[bid];
+  auto &mem2 = tgt.non_local_block_val[bid].val;
 
-  uint64_t bytes;
-  if (blk_size.isUInt(bytes) && (bytes / bytes_per_byte) <= 8) {
-    val_refines = true;
-    for (unsigned off = 0; off < (bytes / bytes_per_byte); ++off) {
-      expr off_expr = expr::mkUInt(off, Pointer::bitsShortOffset());
-      val_refines
-        &= (ptr_offset == off_expr).implies(
-             blockValRefined(tgt.getMemory(), bid, bid_other, off_expr, undef));
+  if (mem1.val.eq(mem2))
+    return true;
+
+  // must have had called the exact same function before
+  if (is_fncall_mem(bid))
+    return mem1.val == mem2;
+
+  auto refined = [&](const expr &offset) -> expr {
+    int is_fn1 = isInitialMemBlock(mem1.val, true);
+    int is_fn2 = isInitialMemBlock(mem2, true);
+    if (is_fn1 && is_fn2) {
+      // if both memories are the result of a function call, then refinement
+      // holds iff they are equal, otherwise we can always force a behavior
+      // of the function such that it will store a different value to memory
+      if (is_fn1 == 2 && is_fn2 == 2)
+        return mem1.val == mem2;
+
+      // an initial memory (m0) vs a function call is always false, as a function
+      // may always store something to memory
+      assert((is_fn1 == 1 && is_fn2 == 2) || (is_fn1 == 2 && is_fn2 == 1));
+      return false;
     }
+
+    TypedByte val  = raw_load(false, bid, offset);
+    TypedByte val2 = tgt.raw_load(false, bid, offset);
+
+    if (val.byte.eq(val2.byte))
+      return true;
+
+    undef.insert(mem1.undef.begin(), mem1.undef.end());
+
+    return val.refined(val2);
+  };
+
+  unsigned bytes_per_byte = bits_byte / 8;
+  expr ptr_offset = src.getShortOffset();
+  uint64_t bytes;
+  if (full_check &&
+      src.blockSize().isUInt(bytes) && (bytes / bytes_per_byte) <= 8) {
+    expr val_refines = true;
+    for (unsigned off = 0; off < (bytes / bytes_per_byte); ++off) {
+      expr off_expr = expr::mkUInt(off, ptr_offset);
+      val_refines &= (ptr_offset == off_expr).implies(refined(off_expr));
+    }
+    return val_refines;
   } else {
-    val_refines
-      = src.getOffsetSizet().ult(src.blockSizeOffsetT()).implies(
-          blockValRefined(tgt.getMemory(), bid, bid_other, ptr_offset, undef));
+    expr cnstr = refined(ptr_offset);
+    if (!full_check)
+      return cnstr;
+    return src.getOffsetSizet().ult(src.blockSizeOffsetT()).implies(cnstr);
+  }
+}
+
+// Refinement formulas check an arbitrary byte, whose index is existentially
+// quantified after the universal variables (e.g., src's non-determinism).
+// Hence, the index of the mismatching byte is a function of those variables.
+// This function replaces idx in the formula with such a function & returns it.
+//
+// It's sufficient to use the variables that appear in the formula. These
+// already exist at this point, even if not all have been registered as
+// quantified yet: the caller is responsible for quantifying undef afterwards.
+// Tgt's memory may depend on the variables of its previous function calls.
+//
+// idx must be a fresh variable. If an index was shared between formulas, it
+// would have to witness the mismatches of all of them (e.g., when a tgt call is
+// compared against multiple src calls).
+static expr mk_idx_function(expr &formula, const expr &idx, const State &src,
+                            const State &tgt, const set<expr> &undef) {
+  auto &quant_vars  = src.getQuantVars();
+  auto &nondet_vars = src.getNondetVars();
+  auto &fn_vars     = tgt.getFnQuantVars();
+
+  vector<expr> qvars;
+  for (auto &var : formula.vars()) {
+    if (quant_vars.count(var) || nondet_vars.count(var) ||
+        fn_vars.count(var) || undef.count(var))
+      qvars.emplace_back(var);
+  }
+  if (qvars.empty())
+    return idx;
+
+  auto name = string(idx.fn_name()) + "_fn";
+  expr fn = expr::mkUF(name.c_str(), qvars, idx);
+  formula = formula.subst(idx, fn);
+  return fn;
+}
+
+expr Memory::bytesRefined(const Pointer &src0, Memory &other,
+                          const Pointer &tgt0, const expr &bytes,
+                          set<expr> &undef) {
+  // This also converts the pointers to logical
+  Pointer src = src0, tgt = tgt0;
+  expr deref_src = src.isDereferenceable(bytes, 1, false, true).first();
+  expr deref_tgt = tgt.isDereferenceable(bytes, 1, false, true).first();
+
+  auto check = [&](const Pointer &src, const Pointer &tgt, unsigned bytes) {
+    auto bytes_src = [&] {
+      TmpValueChange tmp(next_local_bid, numLocals());
+      return load(src, bytes, undef, 1);
+    }();
+
+    set<expr> undef_tgt;
+    auto bytes_tgt = other.load(tgt, bytes, undef_tgt, 1);
+
+    AndExpr refines;
+    for (unsigned i = 0, e = bytes_src.size(); i != e; ++i) {
+      if (!bytes_src[i].byte.eq(bytes_tgt[i].byte))
+        refines.add(bytes_src[i].refined(bytes_tgt[i]));
+    }
+    return refines();
+  };
+
+  auto result = [&](expr &&refines) {
+    return deref_src.implies(deref_tgt && refines);
+  };
+
+  unsigned bytesz = bits_byte / 8;
+  uint64_t n;
+  bool const_size = bytes.isUInt(n);
+  if (const_size && n / bytesz <= 8)
+    return result(check(src, tgt, n));
+
+  // The size is either large or not constant. Instead of unrolling, check an
+  // arbitrary byte.
+  unsigned idx_bits = Pointer::bitsShortOffset();
+  if (const_size)
+    idx_bits = min(idx_bits, ilog2_ceil(n / bytesz, false));
+
+  expr idx = expr::mkFreshVar("#idx_byval", expr::mkUInt(0, idx_bits));
+  expr offset = idx.zextOrTrunc(Pointer::bitsShortOffset())
+                   .concat_zeros(Pointer::zeroBitsShortOffset());
+
+  expr refines = check(src + offset, tgt + offset, bytesz);
+  if (!const_size || !is_power2(n / bytesz)) {
+    unsigned bits = max(offset.bits(), bytes.bits());
+    refines = offset.zextOrTrunc(bits).ult(bytes.zextOrTrunc(bits))
+                    .implies(refines);
   }
 
-  assert(src.isWritable().eq(tgt.isWritable()));
-
-  expr alive = src.isBlockAlive();
-  return blockPropertiesRefined(src, tgt) && alive.implies(val_refines);
+  mk_idx_function(refines, idx, *state, *other.state, undef);
+  return result(std::move(refines));
 }
 
 tuple<expr, Pointer, set<expr>>
 Memory::refined(const Memory &other, bool fncall,
                 const vector<PtrInput> *set_ptrs,
                 const vector<PtrInput> *set_ptrs2) const {
-  if (num_nonlocals <= has_null_block)
+  if (num_nonlocals == 0)
     return { true, Pointer(*this, expr()), {} };
 
   assert(!memory_unused());
-  Pointer ptr(*this, "#idx_refinement", false);
+  auto mk_ptr = [&](const expr &idx) -> Pointer {
+    auto bid = idx.extract(idx.bits() - 1, bits_for_offset);
+    return { *this, Pointer::mkLongBid(bid, false),
+             idx.extract(bits_for_offset - 1, 0) };
+  };
+  expr idx
+    = expr::mkFreshVar("#idx_refinement",
+                       expr::mkUInt(0, Pointer::bitsShortBid()
+                                         + bits_for_offset));
+  Pointer ptr = mk_ptr(idx);
   expr ptr_bid = ptr.getBid();
   expr offset = ptr.getOffset();
   expr ret(true);
   set<expr> undef_vars;
 
-  AliasSet block_alias(other);
-  for (auto &[mem, set]
-         : { make_pair(this, set_ptrs), make_pair(&other, set_ptrs2)}) {
+  AliasSet block_alias(*this, other);
+  auto min_read_sz = bits_byte / 8;
+  expr min_read_sz_expr = expr::mkUInt(min_read_sz, bits_size_t);
+
+  auto sets = { make_pair(this, set_ptrs), make_pair(&other, set_ptrs2) };
+  for (const auto &[mem, set] : sets) {
     if (set) {
-      for (auto &it: *set_ptrs) {
+      TmpValueChange tmp(next_local_bid, mem->numLocals());
+      for (auto &it: *set) {
+        uint64_t bid;
+        Pointer p(*mem, it.val.value);
+        if (p.isLocal().isFalse() && p.getShortBid().isUInt(bid) &&
+            is_fncall_mem(bid)) {
+          block_alias.setMayAlias(false, bid);
+          continue;
+        }
+        // physical pointers may refer to any block
+        if (!p.isLogical().isTrue()) {
+          block_alias.setMayAliasUpTo(false, mem->numCurrentNonLocals() - 1);
+          continue;
+        }
         block_alias.unionWith(
-          computeAliasing(Pointer(*mem, it.val.value), 1, 1, false));
+          mem->computeAliasing(p, min_read_sz_expr, min_read_sz, false));
       }
     } else {
+      // next_nonlocal_bid is unbounded; don't spill over the fn call blocks
       if (mem->next_nonlocal_bid > 0)
-        block_alias.setMayAliasUpTo(false, min(mem->next_nonlocal_bid,
-                                               num_nonlocals)-1);
+        block_alias.setMayAliasUpTo(false, min(mem->next_nonlocal_bid - 1,
+                                               max_program_nonlocal_bid()));
 
       if (has_write_fncall)
         block_alias.setMayAlias(false, get_fncallmem_bid());
@@ -2024,27 +2883,80 @@ Memory::refined(const Memory &other, bool fncall,
     }
   }
 
-  unsigned bid = has_null_block + fncall * num_consts_src;
-  for (; bid < num_nonlocals_src; ++bid) {
+  for (unsigned bid = 0; bid < num_nonlocals_src; ++bid) {
+    if ((fncall || bid == 0) && always_nowrite(bid, true, true))
+      continue;
+
     if (!block_alias.mayAlias(false, bid))
       continue;
 
-    expr bid_expr = expr::mkUInt(bid, bits_for_bid);
+    // Constants that are not referenced can be removed.
+    if (is_constglb(bid) && !other.state->isGVUsed(bid))
+      continue;
+
+    expr bid_expr = expr::mkUInt(bid, ptr_bid);
+
+    // unconditionally compare the contents of memory used to encode
+    // function call side effects
+    if (is_fncall_mem(bid)) {
+      Pointer p(*this, bid_expr, offset);
+      ret &= (ptr_bid == bid_expr)
+               .implies(blockValRefined(p, other, bid, undef_vars, true));
+      continue;
+    }
+
     Pointer p(*this, bid_expr, offset);
     Pointer q(other, p());
     if (p.isByval().isTrue() && q.isByval().isTrue())
       continue;
-    ret &= (ptr_bid == bid_expr)
-        .implies(blockRefined(p, q, bid, nullopt, undef_vars));
+
+    expr val_refined = true;
+    uint64_t bytes;
+
+    auto &stored_src = stored_pointers[bid];
+    auto &stored_tgt = other.stored_pointers[bid];
+    if (!stored_src.second && stored_src.first.empty() &&
+        !stored_tgt.second && stored_tgt.first.empty()) {
+      // block not stored; no need to verify
+    }
+    else if (p.blockSize().isUInt(bytes) && (bytes / (bits_byte / 8)) <= 8) {
+      // this is a small block; just check it thoroughly
+      val_refined = blockValRefined(p, other, bid, undef_vars, true);
+    }
+    else {
+      // else check only the stored offsets
+      auto offsets = stored_src.first;
+      offsets.insert(stored_tgt.first.begin(), stored_tgt.first.end());
+      bool full_check = false;
+      if (stored_src.second ||
+          stored_tgt.second ||
+          offsets.size() > MAX_STORED_PTRS_SET) {
+        offsets = { offset };
+        full_check = true;
+      }
+
+      for (auto &off0 : offsets) {
+        auto off = off0.concat_zeros(bits_for_offset - off0.bits());
+        Pointer p(*this, bid_expr, off);
+        val_refined
+          &= (offset == off)
+               .implies(blockValRefined(p, other, bid, undef_vars, full_check));
+      }
+    }
+    ret &= (ptr_bid == bid_expr).implies(
+             blockRefined(p, q) &&
+             p.isBlockAlive().implies(val_refined));
   }
 
   // restrict refinement check to set of request blocks
   if (set_ptrs) {
+    Pointer block(*this, ptr_bid, expr::mkUInt(0, bits_for_offset));
     OrExpr c;
     for (auto set : {set_ptrs, set_ptrs2}) {
       for (auto &it: *set) {
         auto &ptr = it.val;
-        c.add(ptr.non_poison && Pointer(*this, ptr.value).getBid() == ptr_bid);
+        c.add(ptr.non_poison &&
+              Pointer(*this, ptr.value).refersToBlock(block));
       }
     }
     ret = c().implies(ret);
@@ -2052,7 +2964,14 @@ Memory::refined(const Memory &other, bool fncall,
 
   // TODO: missing refinement of escaped local blocks!
 
-  return { move(ret), move(ptr), move(undef_vars) };
+  ptr = mk_ptr(mk_idx_function(ret, idx, *state, *other.state, undef_vars));
+
+  return { std::move(ret), std::move(ptr), std::move(undef_vars) };
+}
+
+expr Memory::returnChecks() const {
+  return checkNocapture() &&
+         checkInitializes();
 }
 
 expr Memory::checkNocapture() const {
@@ -2063,10 +2982,11 @@ expr Memory::checkNocapture() const {
   auto offset = expr::mkVar(name.c_str(), Pointer::bitsShortOffset());
   expr res(true);
 
-  for (unsigned bid = has_null_block + num_consts_src; bid < numNonlocals();
-       ++bid) {
+  for (unsigned bid = 0; bid < numNonlocals(); ++bid) {
+    if (always_nowrite(bid))
+      continue;
     Pointer p(*this, bid, false);
-    Byte b(*this, non_local_block_val[bid].val.load(offset));
+    TypedByte b = raw_load(false, bid, offset);
     Pointer loadp(*this, b.ptrValue());
     res &= (p.isBlockAlive() && b.isPtr() && b.ptrNonpoison())
              .implies(!loadp.isNocapture());
@@ -2076,58 +2996,155 @@ expr Memory::checkNocapture() const {
   return res;
 }
 
-void Memory::escapeLocalPtr(const expr &ptr) {
-  if (next_local_bid == 0 ||
-      escaped_local_blks.isFullUpToAlias(true) == (int)next_local_bid-1)
+expr Memory::checkInitializes() const {
+  if (!has_initializes_attr)
+    return true;
+
+  expr ret = true;
+
+  for (auto &input0 : state->getFn().getInputs()) {
+    auto &input = static_cast<const Input&>(input0);
+    auto &inits = input.getAttributes().initializes;
+    if (inits.empty())
+      continue;
+
+    Pointer arg(*this, (*state)[input].value);
+    for (auto [l, h] : inits) {
+      ret &= hasStored(arg + l, expr::mkUInt(h - l, bits_size_t));
+    }
+  }
+  return ret;
+}
+
+void Memory::record_stored_pointer(uint64_t bid, const expr &offset) {
+  auto &set = stored_pointers[bid];
+  if (set.second)
     return;
+  set.first.emplace(offset);
+  if (set.first.size() > MAX_STORED_PTRS_SET) {
+    set.first.clear();
+    set.second = true;
+  }
+}
+
+void Memory::escape_helper(const expr &ptr, bool escapes) {
+  assert(observesAddresses());
+
+  // We only record local pointers since anything global may have been
+  // observed already.
+  if (next_local_bid == 0 ||
+      (observed_addrs.isFullUpToAlias(true) == (int)next_local_bid-1 &&
+       (!escapes ||
+          escaped_local_blks.isFullUpToAlias(true) == (int)next_local_bid-1)))
+    return;
+
+  if (has_int2ptr) {
+    Pointer p(*this, ptr);
+    if (p.isLogical().isFalse()) {
+      // already escaped before
+      // TODO: revisit when we decide on the semantics of ptr2int
+      return;
+    }
+  }
 
   uint64_t bid;
   for (const auto &bid_expr : extract_possible_local_bids(*this, ptr)) {
     if (bid_expr.isUInt(bid)) {
-      if (bid < next_local_bid)
-        escaped_local_blks.setMayAlias(true, bid);
-    } else if (isInitialMemBlock(bid_expr)) {
+      if (bid < next_local_bid) {
+        observed_addrs.setMayAlias(true, bid);
+        if (escapes)
+          escaped_local_blks.setMayAlias(true, bid);
+      }
+    } else if (isInitialMemBlock(bid_expr, true)) {
       // initial non local block bytes don't contain local pointers.
-      continue;
+    } else if (isFnReturnValue(bid_expr)) {
+      // Function calls have already escaped whatever they needed to.
+    } else if (isDerivedFromLoad(bid_expr)) {
+      // if this a load, it can't escape anything that hasn't escaped before
     } else {
       // may escape a local ptr, but we don't know which one
-      escaped_local_blks.setMayAliasUpTo(true, next_local_bid-1);
+      observed_addrs.setMayAliasUpTo(true, next_local_bid-1);
+      if (escapes)
+        escaped_local_blks.setMayAliasUpTo(true, next_local_bid-1);
       break;
     }
   }
 }
 
-Memory Memory::mkIf(const expr &cond, const Memory &then, const Memory &els) {
+void Memory::escapeLocalPtr(const expr &ptr, const expr &is_ptr) {
+  if (is_ptr.isFalse())
+    return;
+
+  escapeByval(ptr, is_ptr);
+  escape_helper(ptr, true);
+}
+
+void Memory::escapeByval(const expr &ptr, const expr &is_ptr) {
+  for (unsigned i = 0, e = byval_blks.size(); i != e; ++i) {
+    auto &escaped = escaped_byval[i];
+    if (!escaped.isTrue())
+      escaped |= is_ptr &&
+                 Pointer(*this, ptr)
+                   .refersToBlock(Pointer(*this, byval_blks[i].first, false));
+  }
+}
+
+void Memory::observesAddr(const Pointer &ptr, bool escapes) {
+  if (escapes)
+    escapeByval(ptr(), true);
+  escape_helper(ptr(), escapes);
+}
+
+Memory Memory::mkIf(const expr &cond, Memory &&then, Memory &&els) {
   assert(then.state == els.state);
-  Memory ret(then);
-  for (unsigned bid = has_null_block + num_consts_src, end = ret.numNonlocals();
-       bid < end; ++bid) {
+  Memory &ret = then;
+  for (unsigned bid = 0, end = ret.numNonlocals(); bid < end; ++bid) {
+    if (always_nowrite(bid, false, true))
+      continue;
+    auto &blk   = ret.non_local_block_val[bid];
     auto &other = els.non_local_block_val[bid];
-    ret.non_local_block_val[bid].val
-      = expr::mkIf(cond, then.non_local_block_val[bid].val, other.val);
-    ret.non_local_block_val[bid].undef.insert(other.undef.begin(),
-                                              other.undef.end());
+    blk.val     = mk_block_if(cond, blk.val, other.val);
+    blk.type   |= other.type;
+    blk.undef.insert(other.undef.begin(), other.undef.end());
   }
   for (unsigned bid = 0, end = ret.numLocals(); bid < end; ++bid) {
+    auto &blk   = ret.local_block_val[bid];
     auto &other = els.local_block_val[bid];
-    ret.local_block_val[bid].val
-      = expr::mkIf(cond, then.local_block_val[bid].val, other.val);
-    ret.local_block_val[bid].undef.insert(other.undef.begin(),
-                                          other.undef.end());
+    blk.val     = mk_block_if(cond, blk.val, other.val);
+    blk.type   |= other.type;
+    blk.undef.insert(other.undef.begin(), other.undef.end());
   }
   ret.non_local_block_liveness = expr::mkIf(cond, then.non_local_block_liveness,
                                             els.non_local_block_liveness);
   ret.local_block_liveness     = expr::mkIf(cond, then.local_block_liveness,
                                             els.local_block_liveness);
+  ret.has_stored_arg           = expr::mkIf(cond, then.has_stored_arg,
+                                            els.has_stored_arg);
+  for (size_t i = 0, e = ret.stored_pointers.size(); i != e; ++i) {
+    auto &set1 = ret.stored_pointers[i];
+    auto &set2 = els.stored_pointers[i];
+    set1.first.insert(set2.first.begin(), set2.first.end());
+    set1.second |= set2.second;
+    if (set1.second || set1.first.size() > MAX_STORED_PTRS_SET) {
+      set1.first.clear();
+      set1.second = true;
+    }
+  }
   ret.local_blk_addr.add(els.local_blk_addr);
   ret.local_blk_size.add(els.local_blk_size);
   ret.local_blk_align.add(els.local_blk_align);
   ret.local_blk_kind.add(els.local_blk_kind);
-  ret.non_local_blk_size.add(els.non_local_blk_size);
+  ret.non_local_blk_size
+    = FunctionExpr::mkIf(cond, then.non_local_blk_size, els.non_local_blk_size);
   ret.non_local_blk_align.add(els.non_local_blk_align);
   ret.non_local_blk_kind.add(els.non_local_blk_kind);
   assert(then.byval_blks == els.byval_blks);
+  for (size_t i = 0, e = ret.escaped_byval.size(); i != e; ++i) {
+    ret.escaped_byval[i] = expr::mkIf(cond, then.escaped_byval[i],
+                                      els.escaped_byval[i]);
+  }
   ret.escaped_local_blks.unionWith(els.escaped_local_blks);
+  ret.observed_addrs.unionWith(els.observed_addrs);
 
   for (const auto &[expr, alias] : els.ptr_alias) {
     auto [I, inserted] = ret.ptr_alias.try_emplace(expr, alias);
@@ -2136,7 +3153,7 @@ Memory Memory::mkIf(const expr &cond, const Memory &then, const Memory &els) {
   }
 
   ret.next_nonlocal_bid = max(then.next_nonlocal_bid, els.next_nonlocal_bid);
-  return ret;
+  return std::move(ret);
 }
 
 #define P(name, expr) do {      \
@@ -2147,6 +3164,41 @@ Memory Memory::mkIf(const expr &cond, const Memory &then, const Memory &els) {
   else if (v.isConst())         \
     os << "\t" name ": " << v;  \
   } while(0)
+
+void Memory::print_array(ostream &os, const expr &a, unsigned indent) const {
+  expr idx, val, a2, cond, then, els;
+  if (a.isConstArray(val)) {
+    os << "*: " << Byte(*this, std::move(val)) << '\n';
+  }
+  else if (a.isStore(a2, idx, val)) {
+    idx.printUnsigned(os);
+    os << ": " << Byte(*this, std::move(val)) << '\n';
+    print_array(os, a2);
+  }
+  else if (a.isLambda(val)) {
+    print_array(os, val.subst_var(expr::mkVar("idx", a.lambdaIdxType())));
+  }
+  else if (a.isBV() && a.isConst() && a.bits() == Byte::bitsByte()) {
+    os << Byte(*this, expr(a)) << '\n';
+  }
+  else if (a.isIf(cond, then, els)) {
+    auto print_spaces = [&](unsigned limit) {
+      for (unsigned i = 0; i < limit; ++i) {
+        os << "  ";
+      }
+    };
+    os << "if " << cond << '\n';
+    print_spaces(indent + 1);
+    print_array(os, then, indent + 1);
+    print_spaces(indent);
+    os << "else\n";
+    print_spaces(indent + 1);
+    print_array(os, els, indent + 1);
+  }
+  else {
+    os << a << '\n';
+  }
+}
 
 void Memory::print(ostream &os, const Model &m) const {
   if (memory_unused())
@@ -2161,9 +3213,30 @@ void Memory::print(ostream &os, const Model &m) const {
       P("size", p.blockSize());
       P("align", expr::mkInt(1, 64) << p.blockAlignment().zextOrTrunc(64));
       P("alloc type", p.getAllocType());
-      if (observesAddresses())
-        P("address", p.getAddress());
+      P("alive", p.isBlockAlive());
+      if (observesAddresses()) {
+        auto v = m.eval(p.getAddress(), false);
+        if (v.isConst()) {
+          os << "\taddress: ";
+          v.printHexadecimal(os);
+        }
+      }
+      if (!local && is_constglb(bid))
+        os << "\tconst";
       os << '\n';
+
+      if (!local && bid < numNonlocals()) {
+        expr array = m[mk_block_val_array(bid)].simplify();
+        // don't bother with all-poison blocks
+        expr val;
+        if (array.isConstArray(val) &&
+            Byte(*this, std::move(val)).isPoison().isTrue())
+          continue;
+
+        os << "Contents:\n";
+        print_array(os, array);
+        os << '\n';
+      }
     }
   };
 
@@ -2178,9 +3251,9 @@ void Memory::print(ostream &os, const Model &m) const {
     did_header = true;
   };
 
-  if (state->isSource() && num_nonlocals) {
+  if (numNonlocals()) {
     header("NON-LOCAL BLOCKS:\n");
-    print(false, num_nonlocals);
+    print(false, numNonlocals());
   }
 
   if (numLocals()) {
@@ -2217,6 +3290,7 @@ ostream& operator<<(ostream &os, const Memory &m) {
   if (!m.local_blk_addr.empty()) {
     os << "\nLOCAL BLOCK ADDR: " << m.local_blk_addr << '\n';
   }
+  os << "\nSTORED ADDRS: " << m.has_stored_arg << '\n';
   if (!m.ptr_alias.empty()) {
     os << "\nALIAS SETS:\n";
     for (auto &[bid, alias] : m.ptr_alias) {
@@ -2224,6 +3298,14 @@ ostream& operator<<(ostream &os, const Memory &m) {
       alias.print(os);
       os << '\n';
     }
+  }
+  os << "\nSTORED NON-LOCAL PTRS:\n";
+  for (unsigned i = 0,e = m.stored_pointers.size(); i != e; ++i) {
+    os << i << ':';
+    for (auto &p : m.stored_pointers[i].first) {
+      os << ' ' << p;
+    }
+    os << " / " << m.stored_pointers[i].second << '\n';
   }
   return os;
 }

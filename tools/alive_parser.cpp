@@ -4,9 +4,11 @@
 #include "tools/alive_parser.h"
 #include "ir/constant.h"
 #include "ir/precondition.h"
+#include "ir/type.h"
 #include "ir/value.h"
 #include "tools/alive_lexer.h"
 #include "util/compiler.h"
+#include "util/config.h"
 #include <cassert>
 #include <memory>
 #include <unordered_map>
@@ -27,7 +29,7 @@ static_assert(LEXER_READ_AHEAD == PARSER_READ_AHEAD);
 namespace tools {
 
 static void error(string &&s) {
-  throw ParseException(move(s), yylineno);
+  throw ParseException(std::move(s), yylineno);
 }
 
 static void error(const char *s, token t) {
@@ -48,16 +50,21 @@ static Type& get_sym_type();
 static Value& parse_operand(Type &type);
 
 static Value& get_constant(uint64_t n, Type &t) {
-  auto c = make_unique<IntConst>(t, n);
+  unique_ptr<Value> c;
+  if (t.isFloatType()) {
+    c = make_unique<FloatConst>(t, to_string(n), true);
+  } else {
+    c = make_unique<IntConst>(t, n);
+  }
   auto ret = c.get();
-  fn->addConstant(move(c));
+  fn->addConstant(std::move(c));
   return *ret;
 }
 
 static Value& get_num_constant(string_view n, Type &t) {
   auto c = make_unique<IntConst>(t, string(n));
   auto ret = c.get();
-  fn->addConstant(move(c));
+  fn->addConstant(std::move(c));
   return *ret;
 }
 
@@ -69,15 +76,15 @@ static Value& get_constant(string_view name, Type &type) {
 
   auto c = make_unique<ConstantInput>(type, string(id));
   auto ret = c.get();
-  fn->addInput(move(c));
-  identifiers.emplace(move(id), ret);
+  fn->addInput(std::move(c));
+  identifiers.emplace(std::move(id), ret);
   return *ret;
 }
 
 static Value& get_fp_constant(string_view n, Type &t) {
   auto c = make_unique<FloatConst>(t, string(n), false);
   auto ret = c.get();
-  fn->addConstant(move(c));
+  fn->addConstant(std::move(c));
   return *ret;
 }
 
@@ -138,7 +145,7 @@ struct tokenizer_t {
   }
 
   bool isVectorType() {
-    return peek() == VECTOR_TYPE_PREFIX;
+    return peek() == VECTOR_TYPE_PREFIX || peek() == SCALABLE_VECTOR_TYPE_PREFIX;
   }
 
   bool isArrayType() {
@@ -158,7 +165,7 @@ private:
 #endif
       return t;
     } catch (LexException &e) {
-      throw ParseException(move(e.str), e.lineno);
+      throw ParseException(std::move(e.str), e.lineno);
     }
   }
 };
@@ -200,7 +207,7 @@ parse_more:
     if (last_t == BAND) {
       auto p = make_unique<BoolPred>(*last, *newpred, BoolPred::AND);
       newpred = p.get();
-      fn->addPredicate(move(p));
+      fn->addPredicate(std::move(p));
       goto parse_more;
     }
 
@@ -211,14 +218,14 @@ parse_more:
       newpred = parse_predicate(newpred, BAND);
       auto p = make_unique<BoolPred>(*last, *newpred, BoolPred::OR);
       auto ret = p.get();
-      fn->addPredicate(move(p));
+      fn->addPredicate(std::move(p));
       return ret;
     }
 
     case BOR: {
       auto p = make_unique<BoolPred>(*last, *newpred, BoolPred::OR);
       auto ret = p.get();
-      fn->addPredicate(move(p));
+      fn->addPredicate(std::move(p));
       return parse_predicate(ret, BOR);
     }
 
@@ -228,7 +235,7 @@ parse_more:
                                      last_t == BAND ? BoolPred::AND :
                                                       BoolPred::OR);
       auto ret = p.get();
-      fn->addPredicate(move(p));
+      fn->addPredicate(std::move(p));
       return ret;
     }
     }
@@ -247,9 +254,9 @@ parse_more:
     }
     tokenizer.ensure(RPAREN);
 
-    auto p = make_unique<FnPred>(name, move(args));
+    auto p = make_unique<FnPred>(name, std::move(args));
     auto ret = p.get();
-    fn->addPredicate(move(p));
+    fn->addPredicate(std::move(p));
     return ret;
   }
   case CONSTANT:
@@ -281,6 +288,7 @@ static uint64_t parse_number() {
 
 
 static unordered_map<Type*, unique_ptr<StructType>> overflow_aggregate_types;
+static unordered_map<Type*, unique_ptr<StructType>> float_i32_types;
 static vector<unique_ptr<SymbolicType>> sym_types;
 static unsigned sym_num;
 static unsigned struct_num;
@@ -310,6 +318,16 @@ static Type& get_int_type(unsigned size) {
     int_types[size] = make_unique<IntType>("i" + to_string(size), size);
 
   return *int_types[size].get();
+}
+
+static Type& get_float_i32_type(Type &type) {
+  auto p = float_i32_types.try_emplace(&type);
+  auto &st = p.first->second;
+  if (p.second)
+    st = make_unique<StructType>("structty_" + to_string(struct_num++),
+           vector<Type*>({ &type, &get_int_type(32) }),
+           vector<bool>({ false, false }));
+  return *st.get();
 }
 
 static Type& get_pointer_type(unsigned address_space_number) {
@@ -353,15 +371,26 @@ static Type& parse_scalar_type() {
 }
 
 static Type& parse_vector_type() {
-  tokenizer.ensure(VECTOR_TYPE_PREFIX);
+  bool scalable = tokenizer.consumeIf(SCALABLE_VECTOR_TYPE_PREFIX);
+
+  if (!scalable)
+    tokenizer.ensure(VECTOR_TYPE_PREFIX);
+
   unsigned elements = yylval.num;
-
   Type &elemTy = parse_scalar_type();
-
   tokenizer.ensure(CSGT);
+
+  uint64_t count = elements;
+  if (scalable)
+    count *= util::config::vscale_value;
+  if (count == 0 || count > max_vector_elements)
+    error("Vector type must have between 1 and " +
+          to_string(max_vector_elements) + " elements; got: " +
+          to_string(count));
+
   return *vector_types.emplace_back(
     make_unique<VectorType>("vty_" + to_string(vector_types.size()),
-                            elements, elemTy)).get();
+                            elements, elemTy, scalable)).get();
 }
 
 static Type& parse_array_type();
@@ -419,7 +448,7 @@ static Type& parse_struct_type() {
 end:
   return *struct_types.emplace_back(
     make_unique<StructType>("sty_" + to_string(struct_types.size()),
-                            move(tys), move(padding))).get();
+                            std::move(tys), std::move(padding))).get();
 }
 
 static Type& try_parse_type(Type &default_type) {
@@ -448,12 +477,12 @@ static Value& parse_const_expr(Type &type) {
       tokenizer.ensure(RPAREN);
     }
     try {
-      auto f = make_unique<ConstantFn>(type, name, move(args));
+      auto f = make_unique<ConstantFn>(type, name, std::move(args));
       auto ret = f.get();
-      fn->addConstant(move(f));
+      fn->addConstant(std::move(f));
       return *ret;
     } catch (ConstantFnException &e) {
-      error(move(e.str));
+      error(std::move(e.str));
     }
   }
   default:
@@ -479,7 +508,7 @@ static Value& get_or_copy_instr(const string &name) {
 
   auto instr_src = dynamic_cast<Instr*>(val_src);
   assert(instr_src);
-  auto tgt_instr = instr_src->dup("");
+  auto tgt_instr = instr_src->dup(*fn, "");
 
   for (auto &op : instr_src->operands()) {
     if (dynamic_cast<Input*>(op)) {
@@ -487,23 +516,23 @@ static Value& get_or_copy_instr(const string &name) {
     } else if (dynamic_cast<UndefValue*>(op)) {
       auto newop = make_unique<UndefValue>(op->getType());
       tgt_instr->rauw(*op, *newop.get());
-      fn->addUndef(move(newop));
+      fn->addUndef(std::move(newop));
     } else if (dynamic_cast<PoisonValue*>(op)) {
       auto newop = make_unique<PoisonValue>(op->getType());
       tgt_instr->rauw(*op, *newop.get());
-      fn->addConstant(move(newop));
+      fn->addConstant(std::move(newop));
     } else if (dynamic_cast<NullPointerValue*>(op)) {
       auto newop = make_unique<NullPointerValue>(op->getType());
       tgt_instr->rauw(*op, *newop.get());
-      fn->addConstant(move(newop));
+      fn->addConstant(std::move(newop));
     } else if (auto c = dynamic_cast<IntConst*>(op)) {
       auto newop = make_unique<IntConst>(*c);
       tgt_instr->rauw(*op, *newop.get());
-      fn->addConstant(move(newop));
+      fn->addConstant(std::move(newop));
     } else if (auto c = dynamic_cast<FloatConst*>(op)) {
       auto newop = make_unique<FloatConst>(*c);
       tgt_instr->rauw(*op, *newop.get());
-      fn->addConstant(move(newop));
+      fn->addConstant(std::move(newop));
     } else if (dynamic_cast<ConstantInput*>(op)) {
       assert(0 && "TODO");
     } else if (dynamic_cast<ConstantBinOp*>(op)) {
@@ -523,9 +552,9 @@ static Value& get_or_copy_instr(const string &name) {
   if (!bb->empty() &&
        (dynamic_cast<JumpInstr*>(&bb->back()) ||
         dynamic_cast<Return*>(&bb->back())))
-    bb->addInstrAt(move(tgt_instr), &bb->back(), true);
+    bb->addInstrAt(std::move(tgt_instr), &bb->back(), true);
   else
-    bb->addInstr(move(tgt_instr));
+    bb->addInstr(std::move(tgt_instr));
   return *ret;
 }
 
@@ -539,9 +568,12 @@ static Value& parse_aggregate_constant(Type &type, token close_tk) {
 
   tokenizer.ensure(close_tk);
 
-  auto c = make_unique<AggregateValue>(type, move(vals));
+  if (vals.size() != type.getAsAggregateType()->numElementsConst())
+    error("Wrong number of elements in aggregate constant");
+
+  auto c = make_unique<AggregateValue>(type, std::move(vals));
   auto ret = c.get();
-  fn->addConstant(move(c));
+  fn->addConstant(std::move(c));
   return *ret;
 }
 
@@ -564,19 +596,19 @@ static Value& parse_operand(Type &type) {
   case UNDEF: {
     auto val = make_unique<UndefValue>(type);
     auto ret = val.get();
-    fn->addUndef(move(val));
+    fn->addUndef(std::move(val));
     return *ret;
   }
   case POISON: {
     auto val = make_unique<PoisonValue>(type);
     auto ret = val.get();
-    fn->addConstant(move(val));
+    fn->addConstant(std::move(val));
     return *ret;
   }
   case NULLTOKEN: {
     auto val = make_unique<NullPointerValue>(type);
     auto ret = val.get();
-    fn->addConstant(move(val));
+    fn->addConstant(std::move(val));
     return *ret;
   }
   case REGISTER: {
@@ -588,8 +620,8 @@ static Value& parse_operand(Type &type) {
     if (parse_src) {
       auto input = make_unique<Input>(type, string(id));
       auto ret = input.get();
-      fn->addInput(move(input));
-      identifiers.emplace(move(id), ret);
+      fn->addInput(std::move(input));
+      identifiers.emplace(std::move(id), ret);
       return *ret;
     }
     return get_or_copy_instr(id);
@@ -638,25 +670,6 @@ static FastMathFlags parse_fast_math(token op_token) {
       break;
     }
   }
-
-  switch (op_token) {
-  case FABS:
-  case FADD:
-  case FSUB:
-  case FMUL:
-  case FDIV:
-  case FREM:
-  case FCMP:
-  case FMA:
-  case FMAX:
-  case FMIN:
-  case FMAXIMUM:
-  case FMINIMUM:
-    break;
-  default:
-    if (!fmath.isNone())
-      error("Unexpected fast-math tokens");
-  }
   return fmath;
 }
 
@@ -678,10 +691,12 @@ static unsigned parse_binop_flags(token op_token) {
   case FMUL:
   case FDIV:
   case FREM:
-  case FMAX:
-  case FMIN:
+  case FMAXNUM:
+  case FMINNUM:
   case FMAXIMUM:
   case FMINIMUM:
+  case FMAXIMUMNUM:
+  case FMINIMUMNUM:
   case SREM:
   case UREM:
   case UADD_SAT:
@@ -706,6 +721,13 @@ static unsigned parse_binop_flags(token op_token) {
   case SMIN:
   case SMAX:
   case ABS:
+  case UCMP:
+  case SCMP:
+  case CLMUL:
+  case PEXT:
+  case PDEP:
+  case UMULH:
+  case SMULH:
     return BinOp::None;
   default:
     UNREACHABLE();
@@ -714,13 +736,15 @@ static unsigned parse_binop_flags(token op_token) {
 
 static unique_ptr<Instr> parse_binop(string_view name, token op_token) {
   auto flags = parse_binop_flags(op_token);
-  auto fmath = parse_fast_math(op_token);
+  auto *explicit_rettype =
+      op_token == UCMP || op_token == SCMP ? &parse_type() : nullptr;
   auto &type = parse_type();
   auto &a = parse_operand(type);
   parse_comma();
   Type &type_rhs = try_parse_type(type);
   auto &b = parse_operand(type_rhs);
-  Type *rettype = &type;
+  Type *rettype =
+      op_token == UCMP || op_token == SCMP ? explicit_rettype : &type;
 
   BinOp::Op op;
   switch (op_token) {
@@ -769,46 +793,99 @@ static unique_ptr<Instr> parse_binop(string_view name, token op_token) {
     op = BinOp::UMul_Overflow;
     rettype = &get_overflow_type(type);
     break;
-  case FADD: op = BinOp::FAdd; break;
-  case FSUB: op = BinOp::FSub; break;
-  case FMUL: op = BinOp::FMul; break;
-  case FDIV: op = BinOp::FDiv; break;
-  case FREM: op = BinOp::FRem; break;
-  case FMAX: op = BinOp::FMax; break;
-  case FMIN: op = BinOp::FMin; break;
-  case FMAXIMUM: op = BinOp::FMaximum; break;
-  case FMINIMUM: op = BinOp::FMinimum; break;
   case UMIN: op = BinOp::UMin; break;
   case UMAX: op = BinOp::UMax; break;
   case SMIN: op = BinOp::SMin; break;
   case SMAX: op = BinOp::SMax; break;
-  case ABS:
-    op = BinOp::Abs;
-    break;
+  case ABS:  op = BinOp::Abs; break;
+  case UCMP: op = BinOp::UCmp; break;
+  case SCMP: op = BinOp::SCmp; break;
+  case CLMUL: op = BinOp::Clmul; break;
+  case PEXT: op = BinOp::PExt; break;
+  case PDEP: op = BinOp::PDep; break;
+  case UMULH: op = BinOp::UMulH; break;
+  case SMULH: op = BinOp::SMulH; break;
   default:
     UNREACHABLE();
   }
-  return make_unique<BinOp>(*rettype, string(name), a, b, op, flags, fmath);
+  return make_unique<BinOp>(*rettype, string(name), a, b, op, flags);
+}
+
+static unique_ptr<Instr> parse_fp_binop(string_view name, token op_token) {
+  auto fmath = parse_fast_math(op_token);
+  auto &type = parse_type();
+  auto &a = parse_operand(type);
+  parse_comma();
+  Type &type_rhs = try_parse_type(type);
+  auto &b = parse_operand(type_rhs);
+  Type *rettype = &type;
+
+  FpBinOp::Op op;
+  switch (op_token) {
+  case FADD:     op = FpBinOp::FAdd; break;
+  case FSUB:     op = FpBinOp::FSub; break;
+  case FMUL:     op = FpBinOp::FMul; break;
+  case FDIV:     op = FpBinOp::FDiv; break;
+  case FREM:     op = FpBinOp::FRem; break;
+  case FMAXNUM:  op = FpBinOp::FMaxnum; break;
+  case FMINNUM:  op = FpBinOp::FMinnum; break;
+  case FMAXIMUM: op = FpBinOp::FMaximum; break;
+  case FMINIMUM: op = FpBinOp::FMinimum; break;
+  case FMAXIMUMNUM: op = FpBinOp::FMaximumnum; break;
+  case FMINIMUMNUM: op = FpBinOp::FMinimumnum; break;
+  default:
+    UNREACHABLE();
+  }
+  return make_unique<FpBinOp>(*rettype, string(name), a, b, op, fmath,
+                              FpRoundingMode(), FpExceptionMode());
 }
 
 static unique_ptr<Instr> parse_unaryop(string_view name, token op_token) {
-  auto fmath = parse_fast_math(op_token);
-
   UnaryOp::Op op;
   switch (op_token) {
   case BITREVERSE: op = UnaryOp::BitReverse; break;
   case BSWAP:      op = UnaryOp::BSwap; break;
   case CTPOP:      op = UnaryOp::Ctpop; break;
-  case FNEG:       op = UnaryOp::FNeg; break;
   case FFS:        op = UnaryOp::FFS; break;
-  case FABS:       op = UnaryOp::FAbs; break;
   default:
     UNREACHABLE();
   }
 
   auto &ty = parse_type();
   auto &a = parse_operand(ty);
-  return make_unique<UnaryOp>(ty, string(name), a, op, fmath);
+  return make_unique<UnaryOp>(ty, string(name), a, op);
+}
+
+static unique_ptr<Instr> parse_fp_unaryop(string_view name, token op_token) {
+  auto fmath = parse_fast_math(op_token);
+
+  FpUnaryOp::Op op;
+  switch (op_token) {
+  case FABS: op = FpUnaryOp::FAbs; break;
+  case FNEG: op = FpUnaryOp::FNeg; break;
+  default:
+    UNREACHABLE();
+  }
+
+  auto &ty = parse_type();
+  auto &a = parse_operand(ty);
+  return make_unique<FpUnaryOp>(ty, string(name), a, op, fmath,
+                                FpRoundingMode(), FpExceptionMode());
+}
+
+static unique_ptr<Instr>
+parse_fp_unary_verticalzip(string_view name, token op_token) {
+  FpUnaryOpVerticalZip::Op op;
+  switch (op_token) {
+  case FREXP: op = FpUnaryOpVerticalZip::FrExp; break;
+  default:
+    UNREACHABLE();
+  }
+
+  auto &ty = parse_type();
+  auto &a = parse_operand(ty);
+  return make_unique<FpUnaryOpVerticalZip>(get_float_i32_type(ty), string(name),
+                                           a, op);
 }
 
 static unique_ptr<Instr> parse_unary_reduction_op(string_view name,
@@ -835,14 +912,36 @@ static unique_ptr<Instr> parse_unary_reduction_op(string_view name,
   return make_unique<UnaryReductionOp>(ty, string(name), a, op);
 }
 
-static unique_ptr<Instr> parse_ternary(string_view name, token op_token) {
+static unique_ptr<Instr> parse_fp_unary_reduction_op(string_view name, token op_token) {
+  FpUnaryReductionOp::Op op;
   auto fmath = parse_fast_math(op_token);
+  switch (op_token) {
+  case REDUCE_FMAX: op = FpUnaryReductionOp::FMax; break;
+  case REDUCE_FMIN: op = FpUnaryReductionOp::FMin; break;
+  case REDUCE_FMAXIMUM: op = FpUnaryReductionOp::FMaximum; break;
+  case REDUCE_FMINIMUM: op = FpUnaryReductionOp::FMinimum; break;
+  case REDUCE_FMAXIMUMNUM: op = FpUnaryReductionOp::FMaximumnum; break;
+  case REDUCE_FMINIMUMNUM: op = FpUnaryReductionOp::FMinimumnum; break;
+  default: UNREACHABLE();
+  }
 
+  auto &op_ty = parse_type();
+  auto &ty =
+      op_ty.isVectorType() ? op_ty.getAsAggregateType()->getChild(0) : op_ty;
+  auto &a = parse_operand(op_ty);
+  return make_unique<FpUnaryReductionOp>(ty, string(name), a, op, fmath,
+                                         FpRoundingMode(), FpExceptionMode());
+}
+
+static unique_ptr<Instr> parse_ternary(string_view name, token op_token) {
   TernaryOp::Op op;
   switch (op_token) {
   case FSHL: op = TernaryOp::FShl; break;
   case FSHR: op = TernaryOp::FShr; break;
-  case FMA:  op = TernaryOp::FMA; break;
+  case SMULFIX: op = TernaryOp::SMulFix; break;
+  case UMULFIX: op = TernaryOp::UMulFix; break;
+  case SMULFIXSAT: op = TernaryOp::SMulFixSat; break;
+  case UMULFIXSAT: op = TernaryOp::UMulFixSat; break;
   default:
     UNREACHABLE();
   }
@@ -855,7 +954,29 @@ static unique_ptr<Instr> parse_ternary(string_view name, token op_token) {
   parse_comma();
   auto &cty = parse_type();
   auto &c = parse_operand(cty);
-  return make_unique<TernaryOp>(aty, string(name), a, b, c, op, fmath);
+  return make_unique<TernaryOp>(aty, string(name), a, b, c, op);
+}
+
+static unique_ptr<Instr> parse_fp_ternary(string_view name, token op_token) {
+  auto fmath = parse_fast_math(op_token);
+
+  FpTernaryOp::Op op;
+  switch (op_token) {
+  case FMA: op = FpTernaryOp::FMA; break;
+  default:
+    UNREACHABLE();
+  }
+
+  auto &aty = parse_type();
+  auto &a = parse_operand(aty);
+  parse_comma();
+  auto &bty = parse_type();
+  auto &b = parse_operand(bty);
+  parse_comma();
+  auto &cty = parse_type();
+  auto &c = parse_operand(cty);
+  return make_unique<FpTernaryOp>(aty, string(name), a, b, c, op, fmath,
+                                  FpRoundingMode(), FpExceptionMode());
 }
 
 static unique_ptr<Instr> parse_conversionop(string_view name, token op_token) {
@@ -870,17 +991,35 @@ static unique_ptr<Instr> parse_conversionop(string_view name, token op_token) {
   case SEXT:     op = ConversionOp::SExt; break;
   case ZEXT:     op = ConversionOp::ZExt; break;
   case TRUNC:    op = ConversionOp::Trunc; break;
-  case SITOFP:   op = ConversionOp::SIntToFP; break;
-  case UITOFP:   op = ConversionOp::UIntToFP; break;
-  case FPTOSI:   op = ConversionOp::FPToSInt; break;
-  case FPTOUI:   op = ConversionOp::FPToUInt; break;
-  case FPEXT:    op = ConversionOp::FPExt; break;
-  case FPTRUNC:  op = ConversionOp::FPTrunc; break;
   case PTRTOINT: op = ConversionOp::Ptr2Int; break;
   default:
     UNREACHABLE();
   }
   return make_unique<ConversionOp>(ty2, string(name), val, op);
+}
+
+static unique_ptr<Instr>
+parse_fp_conversionop(string_view name, token op_token) {
+  // op ty %op to ty2
+  auto &opty = parse_type();
+  auto &val = parse_operand(opty);
+  auto &ty2 = parse_type(/*optional=*/!tokenizer.consumeIf(TO));
+
+  FpConversionOp::Op op;
+  switch (op_token) {
+  case SITOFP:  op = FpConversionOp::SIntToFP; break;
+  case UITOFP:  op = FpConversionOp::UIntToFP; break;
+  case FPTOSI:  op = FpConversionOp::FPToSInt; break;
+  case FPTOUI:  op = FpConversionOp::FPToUInt; break;
+  case FPEXT:   op = FpConversionOp::FPExt; break;
+  case FPTRUNC: op = FpConversionOp::FPTrunc; break;
+  default:
+    UNREACHABLE();
+  }
+  return make_unique<FpConversionOp>(ty2, string(name), val, op,
+                                     FpRoundingMode(), FpExceptionMode(),
+                                     FpConversionOp::None,
+                                     parse_fast_math(op_token));
 }
 
 static unique_ptr<Instr> parse_select(string_view name) {
@@ -994,7 +1133,7 @@ static unique_ptr<Instr> parse_fcmp(string_view name) {
                                 UnaryOp::Copy);
   default:
     return make_unique<FCmp>(bool_ty, string(name), cond, a, b,
-                             parse_fast_math(FCMP));
+                             parse_fast_math(FCMP), FpExceptionMode(), false);
   }
   UNREACHABLE();
 }
@@ -1006,11 +1145,33 @@ static unique_ptr<Instr> parse_freeze(string_view name) {
   return make_unique<Freeze>(ty, string(name), op);
 }
 
-static unique_ptr<Instr> parse_free() {
-  // free * %op
-  auto &ty = parse_type();
-  auto &op = parse_operand(ty);
-  return make_unique<Free>(op);
+static void parse_memory_access(MemoryAccess &mem) {
+  mem.setNoAccess();
+  tokenizer.ensure(LPAREN);
+
+  switch (tokenizer.peek()) {
+  case NONE:
+    *tokenizer;
+    break;
+  case READ:
+    *tokenizer;
+    mem.setCanOnlyRead();
+    break;
+  case WRITE:
+    *tokenizer;
+    mem.setCanOnlyWrite();
+    break;
+  default: {
+    bool first = true;
+    while (tokenizer.peek() != RPAREN) {
+      if (!first)
+        tokenizer.ensure(COMMA);
+      first = false;
+      // TODO
+    }
+  }
+  }
+  tokenizer.ensure(RPAREN);
 }
 
 static unique_ptr<Instr> parse_call(string_view name) {
@@ -1032,10 +1193,11 @@ static unique_ptr<Instr> parse_call(string_view name) {
   tokenizer.ensure(RPAREN);
 
   FnAttrs attrs;
+  attrs.mem.setFullAccess();
+
   while (true) {
     switch (auto t = *tokenizer) {
-    case NOREAD:     attrs.set(FnAttrs::NoRead); break;
-    case NOWRITE:    attrs.set(FnAttrs::NoWrite); break;
+    case MEMORY:     parse_memory_access(attrs.mem); break;
     case NORETURN:   attrs.set(FnAttrs::NoReturn); break;
     case WILLRETURN: attrs.set(FnAttrs::WillReturn); break;
     default:
@@ -1044,22 +1206,14 @@ static unique_ptr<Instr> parse_call(string_view name) {
     }
   }
 exit:
-  auto call = make_unique<FnCall>(ret_ty, string(name), move(fn_name),
-                                  move(attrs));
+  attrs.inferImpliedAttributes();
+  auto call = make_unique<FnCall>(ret_ty, string(name), std::move(fn_name),
+                                  std::move(attrs));
 
   for (auto arg : args) {
     call->addArg(*arg, ParamAttrs::None);
   }
   return call;
-}
-
-static unique_ptr<Instr> parse_malloc(string_view name) {
-  // %p = malloc ty %sz
-  auto &ty = parse_type();
-  auto &op = parse_operand(ty);
-  // Malloc returns a pointer at address space 0
-  Type &pointer_type = get_pointer_type(0);
-  return make_unique<Malloc>(pointer_type, string(name), op, false);
 }
 
 static unique_ptr<Instr> parse_extractelement(string_view name) {
@@ -1098,7 +1252,7 @@ static unique_ptr<Instr> parse_shufflevector(string_view name) {
     mask.push_back((unsigned)parse_number());
   }
   return make_unique<ShuffleVector>(get_sym_type(), string(name), a, b,
-                                    move(mask));
+                                    std::move(mask));
 }
 
 static unique_ptr<Instr> parse_copyop(string_view name, token t) {
@@ -1137,28 +1291,41 @@ static unique_ptr<Instr> parse_instr(string_view name) {
   case USUB_OVERFLOW:
   case SMUL_OVERFLOW:
   case UMUL_OVERFLOW:
-  case FADD:
-  case FSUB:
-  case FMUL:
-  case FDIV:
-  case FREM:
-  case FMAX:
-  case FMIN:
-  case FMAXIMUM:
-  case FMINIMUM:
   case UMIN:
   case UMAX:
   case SMIN:
   case SMAX:
   case ABS:
+  case UCMP:
+  case SCMP:
+  case CLMUL:
+  case PEXT:
+  case PDEP:
+  case UMULH:
+  case SMULH:
     return parse_binop(name, t);
+  case FADD:
+  case FSUB:
+  case FMUL:
+  case FDIV:
+  case FREM:
+  case FMAXNUM:
+  case FMINNUM:
+  case FMAXIMUM:
+  case FMINIMUM:
+  case FMAXIMUMNUM:
+  case FMINIMUMNUM:
+    return parse_fp_binop(name, t);
   case BITREVERSE:
   case BSWAP:
   case CTPOP:
   case FFS:
+    return parse_unaryop(name, t);
   case FABS:
   case FNEG:
-    return parse_unaryop(name, t);
+    return parse_fp_unaryop(name, t);
+  case FREXP:
+    return parse_fp_unary_verticalzip(name, t);
   case REDUCE_ADD:
   case REDUCE_MUL:
   case REDUCE_AND:
@@ -1169,22 +1336,35 @@ static unique_ptr<Instr> parse_instr(string_view name) {
   case REDUCE_UMAX:
   case REDUCE_UMIN:
     return parse_unary_reduction_op(name, t);
+  case REDUCE_FMAX:
+  case REDUCE_FMIN:
+  case REDUCE_FMAXIMUM:
+  case REDUCE_FMINIMUM:
+  case REDUCE_FMAXIMUMNUM:
+  case REDUCE_FMINIMUMNUM:
+    return parse_fp_unary_reduction_op(name, t);
   case FSHL:
   case FSHR:
-  case FMA:
+  case SMULFIX:
+  case UMULFIX:
+  case SMULFIXSAT:
+  case UMULFIXSAT:
     return parse_ternary(name, t);
+  case FMA:
+    return parse_fp_ternary(name, t);
   case BITCAST:
   case SEXT:
   case ZEXT:
   case TRUNC:
+  case PTRTOINT:
+    return parse_conversionop(name, t);
   case SITOFP:
   case UITOFP:
   case FPTOSI:
   case FPTOUI:
   case FPEXT:
   case FPTRUNC:
-  case PTRTOINT:
-    return parse_conversionop(name, t);
+    return parse_fp_conversionop(name, t);
   case SELECT:
     return parse_select(name);
   case EXTRACTVALUE:
@@ -1195,14 +1375,10 @@ static unique_ptr<Instr> parse_instr(string_view name) {
     return parse_icmp(name);
   case FCMP:
     return parse_fcmp(name);
-  case FREE:
-    return parse_free();
   case FREEZE:
     return parse_freeze(name);
   case CALL:
     return parse_call(name);
-  case MALLOC:
-    return parse_malloc(name);
   case EXTRACTELEMENT:
     return parse_extractelement(name);
   case INSERTELEMENT:
@@ -1214,6 +1390,7 @@ static unique_ptr<Instr> parse_instr(string_view name) {
   case FLOAT:
   case DOUBLE:
   case VECTOR_TYPE_PREFIX:
+  case SCALABLE_VECTOR_TYPE_PREFIX:
   case LBRACE:
   case NUM:
   case FP_NUM:
@@ -1223,7 +1400,8 @@ static unique_ptr<Instr> parse_instr(string_view name) {
   case POISON:
   case REGISTER:
   case ARRAY_TYPE_PREFIX:
-    return parse_copyop(name, t);
+    if (!name.empty())
+      return parse_copyop(name, t);
   default:
     tokenizer.unget(t);
     return nullptr;
@@ -1231,12 +1409,11 @@ static unique_ptr<Instr> parse_instr(string_view name) {
   UNREACHABLE();
 }
 
-static unique_ptr<Instr> parse_assume(bool if_non_poison) {
+static unique_ptr<Instr> parse_assume() {
   tokenizer.ensure(LPAREN);
   auto &val = parse_operand(*int_types[1].get());
   tokenizer.ensure(RPAREN);
-  return make_unique<Assume>(val, if_non_poison ? Assume::IfNonPoison :
-                                                  Assume::AndNonPoison);
+  return make_unique<Assume>(val, Assume::AndNonPoison);
 }
 
 static unique_ptr<Instr> parse_return() {
@@ -1253,10 +1430,7 @@ static void parse_fn(Function &f) {
   while (true) {
     switch (auto t = *tokenizer) {
     case ASSUME:
-      bb->addInstr(parse_assume(false));
-      break;
-    case ASSUME_NON_POISON:
-      bb->addInstr(parse_assume(true));
+      bb->addInstr(parse_assume());
       break;
     case LABEL:
       bb = &f.getBB(yylval.str);
@@ -1264,7 +1438,7 @@ static void parse_fn(Function &f) {
     case RETURN: {
       auto instr = parse_return();
       f.setType(instr->getType());
-      bb->addInstr(move(instr));
+      bb->addInstr(std::move(instr));
       has_return = true;
       break;
     }
@@ -1291,7 +1465,7 @@ static void parse_fn(Function &f) {
         if (!identifiers.emplace(name, i.get()).second)
           error("Duplicated assignment to " + string(name));
       }
-      bb->addInstr(move(i));
+      bb->addInstr(std::move(i));
       break;
     }
   }
@@ -1333,16 +1507,16 @@ vector<Transform> parse(string_view buf) {
       if (dynamic_cast<const Input*>(&val)) {
         auto input = make_unique<Input>(val.getType(), string(name));
         identifiers_tgt.emplace(name, input.get());
-        t.tgt.addInput(move(input));
+        t.tgt.addInput(std::move(input));
       } else {
         assert(dynamic_cast<const ConstantInput*>(&val));
         auto input = make_unique<ConstantInput>(val.getType(), string(name));
         identifiers_tgt.emplace(name, input.get());
-        t.tgt.addInput(move(input));
+        t.tgt.addInput(std::move(input));
       }
     }
-    identifiers_src = move(identifiers);
-    identifiers = move(identifiers_tgt);
+    identifiers_src = std::move(identifiers);
+    identifiers = std::move(identifiers_tgt);
 
     parse_src = false;
     parse_fn(t.tgt);
@@ -1369,6 +1543,7 @@ parser_initializer::~parser_initializer() {
   int_types.clear();
   sym_types.clear();
   overflow_aggregate_types.clear();
+  float_i32_types.clear();
 }
 
 }

@@ -1,33 +1,27 @@
 // Copyright (c) 2018-present The Alive2 Authors.
 // Distributed under the MIT license that can be found in the LICENSE file.
 
-#include "ir/type.h"
+#include "cache/cache.h"
 #include "llvm_util/llvm2alive.h"
-#include "smt/expr.h"
+#include "llvm_util/utils.h"
 #include "smt/smt.h"
 #include "smt/solver.h"
 #include "tools/transform.h"
+#include "util/symexec.h"
 #include "util/version.h"
 
-#include "llvm/ADT/StringExtras.h"
-#include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Bitcode/BitcodeReader.h"
-#include "llvm/InitializePasses.h"
 #include "llvm/IR/LLVMContext.h"
-#include "llvm/IR/Function.h"
 #include "llvm/IR/Module.h"
-#include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
-#include "llvm/Passes/PassBuilder.h"
-#include "llvm/Support/PrettyStackTrace.h"
+#include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/Signals.h"
-#include "llvm/Support/SourceMgr.h"
-#include "llvm/Transforms/IPO/PassManagerBuilder.h"
+#include "llvm/TargetParser/Triple.h"
 
 #include <fstream>
 #include <iostream>
-#include <utility>
 
 using namespace IR;
 using namespace llvm_util;
@@ -45,55 +39,27 @@ llvm::cl::opt<string> opt_file(llvm::cl::Positional,
   llvm::cl::desc("bitcode_file"), llvm::cl::Required,
   llvm::cl::value_desc("filename"), llvm::cl::cat(alive_cmdargs));
 
-
-llvm::ExitOnError ExitOnErr;
-
-// adapted from llvm-dis.cpp
-std::unique_ptr<llvm::Module> openInputFile(llvm::LLVMContext &Context,
-                                            const string &InputFilename) {
-  auto MB =
-    ExitOnErr(errorOrToExpected(llvm::MemoryBuffer::getFile(InputFilename)));
-  llvm::SMDiagnostic Diag;
-  auto M = getLazyIRModule(move(MB), Diag, Context,
-                           /*ShouldLazyLoadMetadata=*/true);
-  if (!M) {
-    Diag.print("", llvm::errs(), false);
-    return 0;
-  }
-  ExitOnErr(M->materializeAll());
-  return M;
+StateValue eval(const Result &r, const StateValue &v) {
+  auto &m = r.getModel();
+  return { m[v.value], m[v.non_poison] };
 }
 
-optional<smt::smt_initializer> smt_init;
-
-void execFunction(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI,
-                  unsigned &successCount, unsigned &errorCount) {
-  auto Func = llvm2alive(F, TLI.getTLI(F));
+StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
+  auto Func = llvm2alive(F, TLI.getTLI(F), true);
   if (!Func) {
     cerr << "ERROR: Could not translate '" << F.getName().str()
          << "' to Alive IR\n";
-    ++errorCount;
-    return;
-  }
-  if (opt_print_dot) {
-    Func->writeDot("");
+    return {};
   }
 
-  Transform t;
-  t.src = move(*Func);
-  t.tgt = *llvm2alive(F, TLI.getTLI(F));
-  t.preprocess();
-  TransformVerify verifier(t, false);
-  if (!opt_quiet)
-    t.src.print(cout << "\n----------------------------------------\n");
+  if (!config::quiet)
+    Func->print(cout << "\n----------------------------------------\n");
 
   {
-    auto types = verifier.getTypings();
+    TypingAssignments types{Func->getTypeConstraints()};
     if (!types) {
-      cerr << "Transformation doesn't verify!\n"
-              "ERROR: program doesn't type check!\n\n";
-      ++errorCount;
-      return;
+      cerr << "Internal ERROR: program doesn't type check!\n\n";
+      return {};
     }
     assert(types.hasSingleTyping());
   }
@@ -103,110 +69,138 @@ void execFunction(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI,
       return false;
 
     if (r.isInvalid()) {
-      cout << "ERROR: invalid expression\n";
+      cerr << "ERROR: invalid expression\n";
     } else if (r.isError()) {
-      cout << "ERROR: Error in SMT solver: " << r.getReason() << '\n';
+      cerr << "ERROR: Error in SMT solver: " << r.getReason() << '\n';
     } else if (r.isTimeout()) {
-      cout << "ERROR: SMT solver timedout\n";
+      cerr << "ERROR: SMT solver timedout\n";
     } else if (r.isSkip()) {
-      cout << "ERROR: SMT queries disabled";
+      cerr << "ERROR: SMT queries disabled";
     } else {
       UNREACHABLE();
     }
-    ++errorCount;
     return true;
   };
 
-  smt_init->reset();
   try {
-    auto p = verifier.exec();
-    const auto &state = *p.first;
-    const auto &fn = t.src;
-    const auto *bb = &fn.getFirstBB();
+    State state(*Func, true);
+    sym_exec_init(state);
 
-    Solver s(true);
+    const BasicBlock *curr_bb = &Func->getFirstBB();
 
-    for (auto &[var, val] : state.getValues()) {
-      auto &name = var->getName();
-      auto *i = dynamic_cast<const Instr*>(var);
-      if (!i || &fn.bbOf(*i) != bb)
-        continue;
+    // #init block has been executed already by sym_exec_init
+    if (curr_bb->getName() == "#init") {
+      curr_bb = &Func->getBB(1);
+    }
+    state.startBB(*curr_bb);
 
-      if (auto *jmp = dynamic_cast<const JumpInstr*>(var)) {
-        bool jumped = false;
-        expr cond;
-        for (auto &dst : jmp->targets()) {
-          cond = state.getJumpCond(*bb, dst);
+    auto It = curr_bb->instrs().begin();
+    Solver solver(true);
 
-          SolverPush push(s);
-          s.add(cond);
-          auto r = s.check();
-          if (error(r))
-            return;
+    if (!config::quiet)
+      cout << "Executing " << curr_bb->getName() << '\n';
 
-          if ((jumped = r.isSat())) {
-            cout << "  >> Jump to " << dst.getName() << "\n\n";
-            bb = &dst;
-            break;
-          }
-        }
+    while (true) {
+      auto &next_instr = *It;
 
-        if (jumped) {
-          s.add(cond);
-          continue;
-        } else {
-          cout << "UB triggered on " << name << "\n\n";
-          ++successCount;
-          return;
-        }
-      }
+      state.cleanup(next_instr);
+      if (dynamic_cast<const JumpInstr*>(&next_instr))
+        state.cleanupPredecessorData();
 
-      if (dynamic_cast<const Return*>(var)) {
-        const auto &ret = state.returnVal();
-        s.add(ret.domain);
-        auto r = s.check();
-        if (error(r))
-            return;
-        cout << "Returned: ";
-        print_model_val(cout, state, r.getModel(), var, fn.getType(), ret.val);
-        cout << "\n\n";
-        ++successCount;
-        return;
-      }
+      auto &val  = state.exec(next_instr);
+      auto &name = next_instr.getName();
 
-      s.add(val.domain);
-      auto r = s.check();
+      solver.add(val.return_domain);
+      auto r = solver.check("return domain");
       if (error(r))
-        return;
+        return {};
+
+      solver.add(val.domain());
+      r = solver.check("domain");
+      if (error(r))
+        return {};
 
       if (r.isUnsat()) {
-        cout << *var << " = UB triggered!\n\n";
-        ++successCount;
-        return;
+        cout << name << " = UB triggered!\n\n";
+        return {};
       }
 
-      if (name[0] != '%')
-        continue;
+      if (dynamic_cast<const Return*>(&next_instr)) {
+        assert(r.isSat());
+        auto ret = eval(r, state.returnVal().val);
+        if (!config::quiet)
+          cout << "Returned " << ret << '\n';
+        return ret;
+      }
 
-      cout << *var << " = ";
-      print_model_val(cout, state, r.getModel(), var, var->getType(), val.val);
-      cout << '\n';
-      continue;
+      if (auto *jmp = dynamic_cast<const JumpInstr*>(&next_instr)) {
+        bool jumped = false;
+        for (auto &dst : jmp->targets()) {
+          expr cond = state.getJumpCond(*curr_bb, dst);
+          {
+            SolverPush push(solver);
+            solver.add(cond);
+            auto r = solver.check("jump condition");
+            if (error(r))
+              return {};
+
+            if (r.isSat()) {
+              if (!config::quiet)
+                cout << "  >> Jump to " << dst.getName() << "\n\n";
+              curr_bb = &dst;
+              state.startBB(dst);
+              It = dst.instrs().begin();
+              jumped = true;
+              break;
+            }
+            continue;
+          }
+          solver.add(cond);
+          if (!jumped) {
+            cerr << "ERROR: All jump destinations are unreachable!\n\n";
+            return {};
+          }
+        }
+        continue;
+      }
+
+      if (!config::quiet) {
+        cout << name;
+        if (name[0] == '%') {
+          auto v = eval(r, val.val);
+          if (v.non_poison.isFalse())
+            cout << " = poison";
+          else
+            cout << " = " << v.value;
+        }
+        cout << '\n';
+      }
+
+      // move to the next instruction
+      ++It;
     }
   } catch (const AliveException &e) {
     cout << "ERROR: " << e.msg << '\n';
-    ++errorCount;
-    return;
+    return {};
   }
-  ++successCount;
+  UNREACHABLE();
+}
+
+void exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI,
+          int &ret_val, bool &ret_val_poison) {
+  int64_t n;
+  auto ret = exec(F, TLI);
+  ret_val_poison = ret.non_poison.isFalse();
+  ret_val = ret.value.isBV() && ret.value.isInt(n) ? (int)n : -1;
 }
 }
 
+unique_ptr<Cache> cache;
+
 int main(int argc, char **argv) {
   llvm::sys::PrintStackTraceOnErrorSignal(argv[0]);
-  llvm::PrettyStackTraceProgram X(argc, argv);
+  llvm::InitLLVM X(argc, argv);
   llvm::EnableDebugBuffering = true;
-  llvm::llvm_shutdown_obj llvm_shutdown; // Call llvm_shutdown() on exit.
   llvm::LLVMContext Context;
 
   std::string Usage =
@@ -216,18 +210,16 @@ version )EOF";
   Usage += R"EOF(
 see alive-exec --version  for LLVM version info,
 
-This program takes an LLVM IR files files as a command-line
-argument. Both .bc and .ll files are supported.
+This program takes an LLVM IR file as a command-line argument.
+Both .bc and .ll files are supported.
 
 If one or more functions are specified (as a comma-separated list)
 using the --funcs command line option, alive-exec will attempt to
-execute them using Alive2 as an interpreter. There are currently many
-restrictions on what kind of functions can be executed: they cannot
-take inputs, cannot use memory, cannot depend on undefined behaviors,
-and cannot include loops that execute too many iterations.
+execute them using Alive2 as an interpreter.
 
 If no functions are specified on the command line, then alive-exec
-will attempt to execute every function in the bitcode file.
+will attempt to execute the 'main' function.
+If it doesn't exist, alive-exec executes every function in the bitcode file.
 )EOF";
 
   llvm::cl::HideUnrelatedOptions(alive_cmdargs);
@@ -240,36 +232,42 @@ will attempt to execute every function in the bitcode file.
   }
 
 #define ARGS_MODULE_VAR M
-# include "llvm_util/cmd_args_def.h"
+#include "llvm_util/cmd_args_def.h"
+
+  if (llvm::verifyModule(*M.get(), &llvm::errs())) {
+    cerr << "Input file is broken\n";
+    return -1;
+  }
 
   auto &DL = M.get()->getDataLayout();
   llvm::Triple targetTriple(M.get()->getTargetTriple());
   llvm::TargetLibraryInfoWrapperPass TLI(targetTriple);
 
   llvm_util::initializer llvm_util_init(cerr, DL);
-  smt_init.emplace();
+  smt::smt_initializer smt_init;
 
-  unsigned successCount = 0, errorCount = 0;
+  auto *main_fn = findFunction(*M, "main");
+  int ret_val = -1;
+  bool ret_val_poison = false;
 
-  for (auto &F : *M.get()) {
-    if (F.isDeclaration())
-      continue;
-    if (!func_names.empty() && !func_names.count(F.getName().str()))
-      continue;
-    execFunction(F, TLI, successCount, errorCount);
+  if (main_fn && func_names.empty()) {
+    State::resetGlobals();
+    exec(*main_fn, TLI, ret_val, ret_val_poison);
+  } else {
+    for (auto &F : *M) {
+      if (F.isDeclaration())
+        continue;
+      if (!func_names.empty() && !func_names.count(F.getName().str()))
+        continue;
+      State::resetGlobals();
+      smt_init.reset();
+      exec(F, TLI, ret_val, ret_val_poison);
+    }
   }
 
-  cout << "Summary:\n"
-          "  " << successCount << " functions interpreted successfully\n"
-          "  " << errorCount << " Alive2 errors\n";
-
-  if (opt_smt_stats)
-    smt::solver_print_stats(cout);
-
-  smt_init.reset();
-
-  if (opt_alias_stats)
-    IR::Memory::printAliasStats(cout);
-
-  return errorCount > 0;
+  if (ret_val_poison) {
+    cerr << "ERROR: program returned poison\n";
+    return -1;
+  }
+  return ret_val;
 }

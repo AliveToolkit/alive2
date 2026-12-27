@@ -1,4 +1,10 @@
-cmake_minimum_required(VERSION 3.8)
+cmake_minimum_required(VERSION 3.10)
+
+# de-duplicate libraries on link lines when the linker doesn't need repeats
+if (POLICY CMP0156)
+  cmake_policy(SET CMP0156 NEW)
+endif()
+
 include(ProcessorCount)
 
 project(Alive2)
@@ -13,13 +19,13 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
 set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 
 if (MSVC)
-  set(CMAKE_CXX_FLAGS                "/GL /EHsc /W2 ${CMAKE_CXX_FLAGS}")
+  set(CMAKE_CXX_FLAGS                "/GL /EHsc /W2 /Zc:__cplusplus ${CMAKE_CXX_FLAGS}")
   set(CMAKE_CXX_FLAGS_DEBUG          "/Od /Zi ${CMAKE_CXX_FLAGS_DEBUG}")
   set(CMAKE_CXX_FLAGS_RELEASE        "/O2 /Oi /Oy /Zc:inline ${CMAKE_CXX_FLAGS_RELEASE}")
   set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/O2 /Oi /Zi ${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
   set(CMAKE_EXE_LINKER_FLAGS         "/LTCG:INCREMENTAL ${CMAKE_EXE_LINKER_FLAGS}")
 else()
-  set(CMAKE_CXX_FLAGS                "-Wall -Werror -march=native -fPIC ${CMAKE_CXX_FLAGS}")
+  set(CMAKE_CXX_FLAGS                "-Wall -Werror -fPIC -fstrict-enums ${CMAKE_CXX_FLAGS}")
   set(CMAKE_CXX_FLAGS_DEBUG          "-g -Og ${CMAKE_CXX_FLAGS_DEBUG}")
   set(CMAKE_CXX_FLAGS_RELEASE        "-O3 ${CMAKE_CXX_FLAGS_RELEASE}")
   set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "${CMAKE_CXX_FLAGS_RELEASE} -g ${CMAKE_CXX_FLAGS_RELWITHDEBINFO}")
@@ -52,7 +58,7 @@ add_custom_command(
   OUTPUT "${PROJECT_BINARY_DIR}/version_gen.h.tmp"
   COMMAND "${CMAKE_COMMAND}" -E echo_append "#define ALIVE_VERSION_MACRO " > "${PROJECT_BINARY_DIR}/version_gen.h.tmp"
   COMMAND "${GIT_EXECUTABLE}" describe --tags --dirty --always >> "${PROJECT_BINARY_DIR}/version_gen.h.tmp"
-  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   VERBATIM
 )
 add_custom_command(
@@ -60,13 +66,13 @@ add_custom_command(
   OUTPUT "${PROJECT_BINARY_DIR}/version_gen.h"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${PROJECT_BINARY_DIR}/version_gen.h.tmp" "${PROJECT_BINARY_DIR}/version_gen.h"
   COMMAND "${CMAKE_COMMAND}" -E remove -f "${PROJECT_BINARY_DIR}/version_gen.h.tmp"
-  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
   VERBATIM
 )
 add_custom_target(
   generate_version ALL
   DEPENDS "${PROJECT_BINARY_DIR}/version_gen.h"
-  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
 )
 
 find_package(ZLIB)
@@ -94,6 +100,7 @@ set(IR_SRCS
   ir/constant.cpp
   ir/fast_math.cpp
   ir/function.cpp
+  ir/functions.cpp
   ir/globals.cpp
   ir/instr.cpp
   ir/memory.cpp
@@ -103,6 +110,7 @@ set(IR_SRCS
   ir/state_value.cpp
   ir/type.cpp
   ir/value.cpp
+  ir/x86_intrinsics.cpp
 )
 
 add_library(ir STATIC ${IR_SRCS})
@@ -125,40 +133,59 @@ add_library(tools STATIC ${TOOLS_SRCS})
 
 set(UTIL_SRCS
   "${PROJECT_BINARY_DIR}/version_gen.h"
-  util/version.cpp
   util/compiler.cpp
   util/config.cpp
+  util/crc.cpp
   util/errors.cpp
   util/file.cpp
-  util/parallel.cpp
-  util/parallel_fifo.cpp
-  util/parallel_null.cpp
-  util/parallel_unrestricted.cpp
   util/random.cpp
   util/sort.cpp
   util/stopwatch.cpp
   util/symexec.cpp
   util/unionfind.cpp
+  util/version.cpp
 )
+
+if (BUILD_TV)
+  set(UTIL_SRCS
+    ${UTIL_SRCS}
+    util/parallel.cpp
+    util/parallel_fifo.cpp
+    util/parallel_null.cpp
+    util/parallel_unrestricted.cpp
+  )
+endif()
 
 add_library(util STATIC ${UTIL_SRCS})
 add_dependencies(util generate_version)
 
 set(ALIVE_LIBS ir smt tools util)
 
+find_package(hiredis)
+if (HIREDIS_LIBRARIES)
+  include_directories(${HIREDIS_INCLUDE_DIR})
+
+  set(CACHE_SRCS
+    cache/cache.cpp
+  )
+  add_library(cache STATIC ${CACHE_SRCS})
+  set(ALIVE_LIBS cache ${ALIVE_LIBS})
+else()
+  set(HIREDIS_LIBRARIES $<0:''>)
+  add_compile_definitions(NO_REDIS_SUPPORT)
+endif()
+
 
 if (BUILD_LLVM_UTILS OR BUILD_TV)
+  cmake_policy(SET CMP0075 NEW)
   find_package(LLVM REQUIRED CONFIG)
 
   message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION}")
+  message(STATUS "CMAKE_PREFIX_PATH: ${CMAKE_PREFIX_PATH}")
   message(STATUS "Using LLVMConfig.cmake in: ${LLVM_DIR}")
 
   if (NOT LLVM_ENABLE_RTTI)
     message(FATAL_ERROR "LLVM must be built with '-DLLVM_ENABLE_RTTI=ON'")
-  endif()
-
-  if (NOT LLVM_ENABLE_EH)
-    message(FATAL_ERROR "LLVM must be built with '-DLLVM_ENABLE_EH=ON'")
   endif()
 
   list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}")
@@ -168,7 +195,9 @@ if (BUILD_LLVM_UTILS OR BUILD_TV)
   add_definitions(${LLVM_DEFINITIONS})
 
   set(LLVM_UTIL_SRCS
+    "llvm_util/compare.cpp"
     "llvm_util/known_fns.cpp"
+    "llvm_util/llvm_optimizer.cpp"
     "llvm_util/llvm2alive.cpp"
     "llvm_util/utils.cpp"
   )
@@ -179,10 +208,17 @@ if (BUILD_LLVM_UTILS OR BUILD_TV)
   add_llvm_executable(alive-tv
     "tools/alive-tv.cpp"
   )
+  target_compile_options(alive-tv PRIVATE -fexceptions)
+
+  add_llvm_executable(quick-fuzz
+    "tools/quick-fuzz.cpp"
+  )
+  target_compile_options(quick-fuzz PRIVATE -fexceptions)
 
   add_llvm_executable(alive-exec
     "tools/alive-exec.cpp"
   )
+  target_compile_options(alive-exec PRIVATE -fexceptions)
 
 else()
   set(LLVM_UTIL_SRCS "")
@@ -196,14 +232,14 @@ if (BUILD_TV)
   add_subdirectory(tv)
   set(FOR_ALIVE2_TEST 0)
   configure_file(
-    ${CMAKE_SOURCE_DIR}/scripts/opt-alive.sh.in
-    ${CMAKE_BINARY_DIR}/opt-alive.sh
+    ${PROJECT_SOURCE_DIR}/scripts/opt-alive.sh.in
+    ${PROJECT_BINARY_DIR}/opt-alive.sh
     @ONLY
   )
   set(FOR_ALIVE2_TEST 1)
   configure_file(
-    ${CMAKE_SOURCE_DIR}/scripts/opt-alive.sh.in
-    ${CMAKE_BINARY_DIR}/opt-alive-test.sh
+    ${PROJECT_SOURCE_DIR}/scripts/opt-alive.sh.in
+    ${PROJECT_BINARY_DIR}/opt-alive-test.sh
     @ONLY
   )
   unset(FOR_ALIVE2_TEST)
@@ -221,30 +257,21 @@ target_link_libraries(alive PRIVATE ${ALIVE_LIBS})
 add_executable(alive-jobserver
                "tools/alive-jobserver.cpp"
               )
+install(TARGETS alive alive-jobserver)
 
 #add_library(alive2 SHARED ${IR_SRCS} ${SMT_SRCS} ${TOOLS_SRCS} ${UTIL_SRCS} ${LLVM_UTIL_SRCS})
 
 if (BUILD_LLVM_UTILS OR BUILD_TV)
-  llvm_map_components_to_libnames(llvm_libs support core irreader analysis passes transformutils)
+  llvm_map_components_to_libnames(llvm_libs support core irreader bitwriter analysis passes transformutils codegen targetparser AllTargetsCodeGens AllTargetsDescs AllTargetsInfos)
 #  target_link_libraries(alive2 PRIVATE ${llvm_libs})
-  target_link_libraries(alive-tv PRIVATE ${ALIVE_LIBS_LLVM} ${llvm_libs})
-  target_link_libraries(alive-exec PRIVATE ${ALIVE_LIBS_LLVM} ${llvm_libs})
+  target_link_libraries(alive-tv PRIVATE ${ALIVE_LIBS_LLVM} ${Z3_LIBRARIES} ${HIREDIS_LIBRARIES} ${llvm_libs})
+  target_link_libraries(quick-fuzz PRIVATE ${ALIVE_LIBS_LLVM} ${Z3_LIBRARIES} ${HIREDIS_LIBRARIES} ${llvm_libs})
+  target_link_libraries(alive-exec PRIVATE ${ALIVE_LIBS_LLVM} ${Z3_LIBRARIES} ${HIREDIS_LIBRARIES} ${llvm_libs})
+  install(TARGETS alive-tv quick-fuzz alive-exec)
 endif()
 
-if (CYGWIN)
-  # cmake on cygwin doesn't seem to know about dlls..
-  get_filename_component(Z3_LIB_DIR "${Z3_LIBRARIES}" DIRECTORY)
-  set(CMAKE_EXE_LINKER_FLAGS "-L${Z3_LIB_DIR} -lz3")
-  set(CMAKE_SHARED_LINKER_FLAGS "-L${Z3_LIB_DIR} -lz3")
-  file(COPY "${Z3_LIBRARIES}" DESTINATION "${PROJECT_BINARY_DIR}")
-else()
-  target_link_libraries(alive PRIVATE ${Z3_LIBRARIES})
-  #target_link_libraries(alive2 PRIVATE ${Z3_LIBRARIES})
-  if (BUILD_LLVM_UTILS OR BUILD_TV)
-    target_link_libraries(alive-tv PRIVATE ${Z3_LIBRARIES})
-    target_link_libraries(alive-exec PRIVATE ${Z3_LIBRARIES})
-  endif()
-endif()
+target_link_libraries(alive PRIVATE ${Z3_LIBRARIES} ${HIREDIS_LIBRARIES})
+#target_link_libraries(alive2 PRIVATE ${Z3_LIBRARIES} ${HIREDIS_LIBRARIES})
 
 if (NOT DEFINED TEST_NTHREADS)
   ProcessorCount(TEST_NTHREADS)
@@ -253,7 +280,7 @@ if (NOT DEFINED TEST_NTHREADS)
   endif()
 endif()
 add_custom_target("check"
-                  COMMAND "python"
+                  COMMAND "python3"
                           "${PROJECT_SOURCE_DIR}/tests/lit/lit.py"
                           "-s"
                           "${PROJECT_SOURCE_DIR}/tests"
@@ -263,5 +290,12 @@ add_custom_target("check"
                  )
 
 if (BUILD_TV)
-  add_dependencies("check" "alive-tv" "tv")
+  add_dependencies("check" "alive-tv" "alive-exec" "quick-fuzz" "tv")
 endif()
+
+# EXTERNAL_PROJECTS option that works analogous to LLVM's LLVM_EXTERNAL_PROJECTS option
+foreach(EXTERNAL_PROJECT IN LISTS EXTERNAL_PROJECTS)
+  canonicalize_tool_name(${EXTERNAL_PROJECT} PROJECT_CANON)
+  message(STATUS "Adding external project ${EXTERNAL_PROJECT} at ${EXTERNAL_${PROJECT_CANON}_SOURCE_DIR}")
+  add_subdirectory(${EXTERNAL_${PROJECT_CANON}_SOURCE_DIR} ${EXTERNAL_PROJECT})
+endforeach()

@@ -15,6 +15,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace smt { class Model; }
@@ -27,21 +28,39 @@ class BasicBlock final {
   std::string name;
   std::vector<std::unique_ptr<Instr>> m_instrs;
 
+  // If the basic block is a header, this holds all exit blocks of its loop
+  // TODO: remove this..
+  std::unordered_set<BasicBlock*> exit_blocks;
+
 public:
   BasicBlock(std::string_view name) : name(name) {}
 
   const std::string& getName() const { return name; }
+
+  size_t size() const { return m_instrs.size(); }
+  const Instr& at(size_t index) const { return *m_instrs.at(index); }
+  Instr& at(size_t index) { return *m_instrs.at(index); }
+
+  std::unique_ptr<Instr>& getInstr(size_t index);
+  void setInstrs(std::vector<std::unique_ptr<Instr>> &&instrs);
 
   smt::expr getTypeConstraints(const Function &f) const;
   void fixupTypes(const smt::Model &m);
 
   void addInstr(std::unique_ptr<Instr> &&i, bool push_front = false);
   void addInstrAt(std::unique_ptr<Instr> &&i, const Instr *other, bool before);
-  void delInstr(Instr *i);
+  void delInstr(const Instr *i);
+  void popInstr();
+
+  void addExitBlock(BasicBlock* bb);
+  const std::unordered_set<BasicBlock*>& getExitBlocks() const {
+    return exit_blocks;
+  }
 
   util::const_strip_unique_ptr<decltype(m_instrs)> instrs() const {
     return m_instrs;
   }
+  const Instr& back() const { return *m_instrs.back(); }
   Instr& back() { return *m_instrs.back(); }
   std::vector<Phi*> phis() const;
 
@@ -49,7 +68,7 @@ public:
   JumpInstr::it_helper targets() const;
   void replaceTargetWith(const BasicBlock *from, const BasicBlock *to);
 
-  std::unique_ptr<BasicBlock> dup(const std::string &suffix) const;
+  std::unique_ptr<BasicBlock> dup(Function &f, const std::string &suffix) const;
   void rauw(const Value &what, Value &with);
 
   friend std::ostream& operator<<(std::ostream &os, const BasicBlock &bb);
@@ -81,8 +100,21 @@ class Function final {
 
   FnAttrs attrs;
 
+  // TODO: Move this to a 'program' class
 public:
-  Function() {}
+  struct FnDecl {
+    std::string name;
+    std::vector<std::pair<Type*, ParamAttrs>> inputs;
+    bool is_varargs = false;
+    Type *output;
+    FnAttrs attrs;
+    unsigned hash() const;
+  };
+private:
+  std::vector<FnDecl> fn_decls;
+
+public:
+  Function() = default;
   Function(Type &type, std::string &&name, unsigned bits_pointers = 64,
            unsigned bits_ptr_offset = 64, bool little_endian = true,
            bool is_var_args = false)
@@ -97,16 +129,25 @@ public:
 
   auto& getFnAttrs() { return attrs; }
   auto& getFnAttrs() const { return attrs; }
+  bool has(FnAttrs::Attribute a) const { return attrs.has(a); }
 
   smt::expr getTypeConstraints() const;
   void fixupTypes(const smt::Model &m);
+  void rauw(const Value &what, Value &with);
 
+  size_t getNumBBs() const { return BB_order.size(); }
   const BasicBlock& getFirstBB() const { return *BB_order[0]; }
   BasicBlock& getFirstBB() { return *BB_order[0]; }
+  BasicBlock& getEntryBB();
+  const BasicBlock& getLastBB() const { return *BB_order.back(); }
+  BasicBlock& getLastBB() { return *BB_order.back(); }
   const BasicBlock& getSinkBB() const { return sink_bb; }
+  BasicBlock& getBB(unsigned idx) { return *BB_order.at(idx); }
   BasicBlock& getBB(std::string_view name, bool push_front = false);
   const BasicBlock& getBB(std::string_view name) const;
   const BasicBlock& bbOf(const Instr &i) const;
+
+  BasicBlock& insertBBAfter(std::string_view name, const BasicBlock &bb);
 
   void removeBB(BasicBlock &BB);
 
@@ -116,6 +157,7 @@ public:
   }
   unsigned numConstants() const { return constants.size(); }
   Value &getConstant(int idx) const { return *constants[idx]; }
+  Value* getGlobalVar(std::string_view name) const;
 
   std::vector<GlobalVariable *> getGlobalVars() const;
   std::vector<std::string_view> getGlobalVarNames() const;
@@ -130,6 +172,8 @@ public:
   void addAggregate(std::unique_ptr<AggregateValue> &&a);
 
   void addInput(std::unique_ptr<Value> &&c);
+  void replaceInput(std::unique_ptr<Value> &&c, unsigned idx);
+  Value &getInput(int idx) { return *inputs[idx]; }
   util::const_strip_unique_ptr<decltype(inputs)> getInputs() const {
     return inputs;
   }
@@ -142,7 +186,7 @@ public:
   bool isLittleEndian() const { return little_endian; }
   bool isVarArgs() const { return is_var_args; }
 
-  void syncDataWithSrc(const Function &src);
+  void syncDataWithSrc(Function &src);
 
   auto& getBBs() { return BB_order; }
   const auto& getBBs() const { return BB_order; }
@@ -169,6 +213,9 @@ public:
   };
   instr_helper instrs() { return *this; }
   instr_helper instrs() const { return *this; }
+
+  void addFnDecl(FnDecl &&decl);
+  auto& getFnDecls() const { return fn_decls; }
 
   using UsersTy = std::unordered_map<const Value*,
                                      std::set<std::pair<Value*, BasicBlock*>>>;

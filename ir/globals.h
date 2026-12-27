@@ -58,10 +58,8 @@ extern bool little_endian;
 
 /// Whether pointer addresses are observed
 extern bool observes_addresses;
+extern bool has_int2ptr;
 
-/// Whether malloc or free/delete is used in either function
-extern bool has_malloc;
-extern bool has_free;
 /// Whether there is an alloca
 extern bool has_alloca;
 
@@ -74,22 +72,28 @@ extern bool has_write_fncall;
 extern bool has_nocapture;
 extern bool has_noread;
 extern bool has_nowrite;
+extern bool has_ptr_arg;
+extern bool has_initializes_attr;
 
-/// Whether there are allocas that are initially dead (need start_lifetime)
-extern bool has_dead_allocas;
+/// Whether there null pointers appear in the program
+extern bool has_null_pointer;
 
-/// Whether there is a pointer that can point to the null block
-/// ex) undef ptr constant, fn arg
+/// Whether the null block should be allocated
 extern bool has_null_block;
 
+extern bool null_is_dereferenceable;
+
+/// Whether there is at least one global with different alignment in src/tgt
+extern bool has_globals_diff_align;
+
 /// Whether the programs do memory accesses that load/store int/ptrs
-extern bool does_int_mem_access;
-extern bool does_ptr_mem_access;
+extern bool does_int_load;
+extern bool does_int_store;
+extern bool does_ptr_load;
 extern bool does_ptr_store;
 
 extern unsigned heap_block_alignment;
 
-
-bool isUndef(const smt::expr &e);
+extern bool has_indirect_fncalls;
 
 }

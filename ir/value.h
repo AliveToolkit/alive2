@@ -9,7 +9,6 @@
 #include "smt/expr.h"
 #include <ostream>
 #include <string>
-#include <variant>
 
 namespace smt { class Model; }
 
@@ -32,8 +31,9 @@ public:
   auto bits() const { return type.bits(); }
   auto& getName() const { return name; }
   auto& getType() const { return type; }
-  bool isVoid() const;
+  bool isVoid() const { return type.isVoid(); }
 
+  virtual void rauw(const Value &what, Value &with);
   virtual void print(std::ostream &os) const = 0;
   virtual StateValue toSMT(State &s) const = 0;
   virtual smt::expr getTypeConstraints() const;
@@ -84,14 +84,19 @@ class GlobalVariable final : public Value {
   uint64_t allocsize;
   unsigned align;
   bool isconst;
+  bool arbitrary_size;
+  bool is_function;
 public:
   GlobalVariable(Type &type, std::string &&name, uint64_t allocsize,
-                 unsigned align, bool isconst) :
+                 unsigned align, bool isconst, bool arbitrary_size,
+                 bool is_function = false) :
     Value(type, std::move(name)), allocsize(allocsize), align(align),
-    isconst(isconst) {}
+    isconst(isconst), arbitrary_size(arbitrary_size), is_function(is_function) {}
   uint64_t size() const { return allocsize; }
+  bool isArbitrarySize() const { return arbitrary_size; }
   unsigned getAlignment() const { return align; }
   bool isConst() const { return isconst; }
+  void increaseSize(uint64_t newsize);
   void print(std::ostream &os) const override;
   StateValue toSMT(State &s) const override;
 };
@@ -99,9 +104,12 @@ public:
 
 class AggregateValue final : public Value {
   std::vector<Value*> vals;
+  bool splat;
 public:
-  AggregateValue(Type &type, std::vector<Value*> &&vals);
+  AggregateValue(Type &type, std::vector<Value*> &&vals, bool splat = false);
   auto& getVals() const { return vals; }
+  bool isSplat() const { return splat; }
+  void rauw(const Value &what, Value &with) override;
   smt::expr getTypeConstraints() const override;
   void print(std::ostream &os) const override;
   StateValue toSMT(State &s) const override;
@@ -112,18 +120,19 @@ class Input final : public Value {
   std::string smt_name;
   ParamAttrs attrs;
   std::string getSMTName(unsigned child) const;
-  StateValue mkInput(State &s, const Type &ty, unsigned child) const;
+  StateValue mkInput(State &s, const Type &ty, unsigned &next_child) const;
 public:
-  Input(Type &type, std::string &&name,
-        ParamAttrs &&attrs = ParamAttrs::None);
+  Input(Type &type, std::string &&name);
+  void setAttributes(ParamAttrs &&new_attrs);
   void copySMTName(const Input &other);
   void print(std::ostream &os) const override;
   bool hasAttribute(ParamAttrs::Attribute a) const { return attrs.has(a); }
   const ParamAttrs &getAttributes() const { return attrs; }
+  void merge(const ParamAttrs &other);
   StateValue toSMT(State &s) const override;
   smt::expr getUndefVar(const Type &ty, unsigned child) const;
 
-  static bool isUndefMask(const smt::expr &e, const smt::expr &var);
+  static bool isUndefMask(const smt::expr &e);
 };
 
 }

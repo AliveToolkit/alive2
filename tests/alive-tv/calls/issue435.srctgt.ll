@@ -4,23 +4,23 @@ target triple = "x86_64-unknown-linux-gnu"
 define void @src(i64 %i) {
 entry:
   %storage = alloca [16 x i8], align 16
-  %0 = getelementptr inbounds [16 x i8], [16 x i8]* %storage, i64 0, i64 0
-  call void @llvm.memset.p0i8.i64(i8* noundef nonnull align 16 dereferenceable(16) %0, i8 0, i64 16, i1 false)
-  %arrayidx = getelementptr inbounds [16 x i8], [16 x i8]* %storage, i64 0, i64 %i
-  call void @use(i8* nonnull align 1 dereferenceable(1) %arrayidx)
+  %0 = getelementptr inbounds [16 x i8], ptr %storage, i64 0, i64 0
+  call void @llvm.memset.p0.i64(ptr noundef nonnull align 16 dereferenceable(16) %0, i8 0, i64 16, i1 false)
+  %arrayidx = getelementptr inbounds [16 x i8], ptr %storage, i64 0, i64 %i
+  call void @use(ptr nonnull align 1 dereferenceable(1) %arrayidx)
   ret void
 }
 
-declare void @llvm.memset.p0i8.i64(i8*, i8, i64, i1)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 
-declare void @use(i8* nonnull align 1 dereferenceable(1))
+declare void @use(ptr nonnull align 1 dereferenceable(1))
 
 define void @tgt(i64 %i) {
 entry:
   %storage = alloca [16 x i8], align 16
-  %0 = getelementptr inbounds [16 x i8], [16 x i8]* %storage, i64 0, i64 0
-  %arrayidx = getelementptr inbounds [16 x i8], [16 x i8]* %storage, i64 0, i64 %i
-  call void @use(i8* nonnull align 1 dereferenceable(1) %arrayidx)
+  %0 = getelementptr inbounds [16 x i8], ptr %storage, i64 0, i64 0
+  %arrayidx = getelementptr inbounds [16 x i8], ptr %storage, i64 0, i64 %i
+  call void @use(ptr nonnull align 1 dereferenceable(1) %arrayidx)
   ret void
 }
 

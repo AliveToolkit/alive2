@@ -1,6 +1,7 @@
 // Copyright (c) 2018-present The Alive2 Authors.
 // Distributed under the MIT license that can be found in the LICENSE file.
 
+#include "cache/cache.h"
 #include "ir/memory.h"
 #include "llvm_util/llvm2alive.h"
 #include "llvm_util/utils.h"
@@ -9,20 +10,16 @@
 #include "tools/transform.h"
 #include "util/parallel.h"
 #include "util/stopwatch.h"
-#include "util/version.h"
-#include "llvm/ADT/Any.h"
-#include "llvm/ADT/Triple.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/LegacyPassManager.h"
-#include "llvm/IR/Module.h"
 #include "llvm/Pass.h"
 #include "llvm/Passes/PassBuilder.h"
-#include "llvm/Passes/PassPlugin.h"
-#include "llvm/Support/raw_ostream.h"
+#include "llvm/Plugins/PassPlugin.h"
+#include "llvm/TargetParser/Triple.h"
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <random>
 #include <signal.h>
 #include <sstream>
 #include <unistd.h>
@@ -56,11 +53,15 @@ llvm::cl::opt<int> max_subprocesses("max-subprocesses",
 
 llvm::cl::opt<long> subprocess_timeout("tv-subprocess-timeout",
   llvm::cl::desc("Maximum time, in seconds, that a parallel TV call "
-                 "will be allowed to execeute (default=infinite)"),
+                 "will be allowed to execute (default=infinite)"),
   llvm::cl::init(-1), llvm::cl::cat(alive_cmdargs));
 
 llvm::cl::opt<bool> batch_opts("tv-batch-opts",
   llvm::cl::desc("Batch optimizations (clang plugin only)"),
+  llvm::cl::cat(alive_cmdargs));
+
+llvm::cl::opt<string> check_only_pass("tv-check-pass",
+  llvm::cl::desc("Check only the specified LLVM optimization pass"),
   llvm::cl::cat(alive_cmdargs));
 
 
@@ -72,15 +73,17 @@ struct FnInfo {
 
 optional<smt::smt_initializer> smt_init;
 optional<llvm_util::initializer> llvm_util_init;
-TransformPrintOpts print_opts;
 unordered_map<string, FnInfo> fns;
 unsigned initialized = 0;
 bool showed_stats = false;
 bool has_failure = false;
-// If is_clangtv is true, tv should exit with zero
 bool is_clangtv = false;
+bool is_clangtv_done = false;
+unique_ptr<Cache> cache;
 unique_ptr<parallel> parallelMgr;
 stringstream parent_ss;
+std::string SavedBitcode;
+string pass_name;
 
 void sigalarm_handler(int) {
   parallelMgr->finishChild(/*is_timeout=*/true);
@@ -98,33 +101,77 @@ void printDot(const Function &tgt, int n) {
 string toString(const Function &fn) {
   stringstream ss;
   fn.print(ss);
-  return ss.str();
+  return std::move(ss).str();
 }
 
-static void showStats() {
+void showStats() {
   if (opt_smt_stats)
     smt::solver_print_stats(*out);
   if (opt_alias_stats)
     IR::Memory::printAliasStats(*out);
 }
 
+void writeBitcode(const fs::path &report_filename) {
+  fs::path bc_filename;
+  if (report_filename.empty()) {
+    bc_filename = get_random_str(8) + ".bc";
+  } else {
+    bc_filename = report_filename;
+    bc_filename.replace_extension("");
+    bc_filename += "_" + get_random_str(4) + ".bc";
+  }
+
+  ofstream bc_file(bc_filename);
+  if (!bc_file.is_open()) {
+    cerr << "Alive2: Couldn't open bitcode file" << endl;
+    exit(1);
+  }
+  bc_file << SavedBitcode;
+  bc_file.close();
+  *out << "Wrote bitcode to: " << bc_filename << '\n';
+}
+
+void saveBitcode(const llvm::Module *M) {
+  SavedBitcode.clear();
+  llvm::raw_string_ostream OS(SavedBitcode);
+  WriteBitcodeToFile(*M, OS);
+}
+
+void emitCommandLine(ostream *out) {
+#ifdef __linux__
+  ifstream cmd_args("/proc/self/cmdline");
+  if (!cmd_args.is_open()) {
+    return;
+  }
+  *out << "Command line:";
+  std::string arg;
+  while (std::getline(cmd_args, arg, '\0'))
+    *out << " '" << arg << "'";
+  *out << "\n";
+#endif
+}
 
 struct TVLegacyPass final : public llvm::ModulePass {
   static char ID;
-  bool skip_verify = false;
+  bool unsupported_transform = false;
+  bool nop_transform = false;
   bool onlyif_src_exists = false; // Verify this pair only if src exists
   const function<llvm::TargetLibraryInfo*(llvm::Function&)> *TLI_override
     = nullptr;
+  unsigned anon_count = 0;
 
   TVLegacyPass() : ModulePass(ID) {}
 
   bool runOnModule(llvm::Module &M) override {
+    anon_count = 0;
     for (auto &F: M)
-      runOnFunction(F);
+      runOn(F);
     return false;
   }
 
-  bool runOnFunction(llvm::Function &F) {
+  bool runOn(llvm::Module &M) { return runOnModule(M); }
+
+  bool runOn(llvm::Function &F) {
     if (F.isDeclaration())
       // This can happen at EntryExitInstrumenter pass.
       return false;
@@ -148,22 +195,29 @@ struct TVLegacyPass final : public llvm::ModulePass {
       TLI = &getAnalysis<llvm::TargetLibraryInfoWrapperPass>().getTLI(F);
     }
 
-    auto [I, first] = fns.try_emplace(F.getName().str());
+    string name = F.getName().str();
+    if (name.empty())
+      name = "anon$" + std::to_string(++anon_count);
+    auto [I, first] = fns.try_emplace(std::move(name));
     if (onlyif_src_exists && first) {
       // src does not exist; skip this fn
       fns.erase(I);
       return false;
     }
 
-    auto fn = llvm2alive(F, *TLI, first ? vector<string_view>()
-                                        : I->second.fn.getGlobalVarNames());
+    if (!first && nop_transform)
+      return false;
+
+    auto fn = llvm2alive(F, *TLI, first,
+                         first ? vector<GlobalVariable*>()
+                               : I->second.fn.getGlobalVars());
     if (!fn) {
       fns.erase(I);
       return false;
     }
 
-    if (first || skip_verify) {
-      I->second.fn = move(*fn);
+    if (first || unsupported_transform) {
+      I->second.fn = std::move(*fn);
       if (!opt_always_verify)
         // Prepare syntactic check
         I->second.fn_tostr = toString(I->second.fn);
@@ -172,36 +226,46 @@ struct TVLegacyPass final : public llvm::ModulePass {
     }
 
     Transform t;
-    t.src = move(I->second.fn);
-    t.tgt = move(*fn);
+    t.src = std::move(I->second.fn);
+    t.tgt = std::move(*fn);
 
-    bool regenerate_tgt = verify(t, I->second.n++, I->second.fn_tostr);
+    verify(t, I->second.n++, I->second.fn_tostr);
 
-    if (regenerate_tgt) {
-      I->second.fn = *llvm2alive(F, *TLI);
-      I->second.fn_tostr = toString(I->second.fn);
-    } else {
-      I->second.fn = move(t.tgt);
-      // updating I->second.fn_tostr isn't necessary because the two functions
-      // are equal or some error occurred.
+    fn = llvm2alive(F, *TLI, true);
+    if (!fn) {
+      fns.erase(I);
+      return false;
     }
-
+    I->second.fn = std::move(*fn);
+    if (!opt_always_verify)
+      I->second.fn_tostr = toString(I->second.fn);
     return false;
   }
 
-  // If it returns true, the caller should regenerate tgt using llvm2alive().
-  // If it returns false, the caller can simply move t.tgt to info.fn
-  static bool verify(Transform &t, int n, const string &src_tostr) {
+  static void verify(Transform &t, int n, const string &src_tostr) {
     printDot(t.tgt, n);
 
+    auto tgt_tostr = toString(t.tgt);
     if (!opt_always_verify) {
       // Compare Alive2 IR and skip if syntactically equal
-      if (src_tostr == toString(t.tgt)) {
-        if (!opt_quiet)
+      if (src_tostr == tgt_tostr) {
+        if (!config::quiet) {
+          TransformPrintOpts print_opts;
+          print_opts.skip_tgt = true;
           t.print(*out, print_opts);
-        *out << "Transformation seems to be correct! (syntactically equal)\n\n";
-        return false;
+          *out << "Transformation seems to be correct! (syntactically equal)\n\n";
+        }
+        return;
       }
+    }
+
+    // Since we have an open connection to the Redis server, we have
+    // to do this before forking. Anyway, this is fast.
+    if (opt_assume_cache_hit ||
+        (cache && cache->lookup(src_tostr + "===\n" + tgt_tostr))) {
+      if (!config::quiet)
+        *out << "Skipping repeated query\n\n";
+      return;
     }
 
     if (parallelMgr) {
@@ -224,7 +288,7 @@ struct TVLegacyPass final : public llvm::ModulePass {
          * but only to make parallel output match sequential
          * output. we can remove it later if we want.
          */
-        return true;
+        return;
       }
 
       if (subprocess_timeout != -1) {
@@ -249,12 +313,14 @@ struct TVLegacyPass final : public llvm::ModulePass {
     smt_init->reset();
     t.preprocess();
     TransformVerify verifier(t, false);
-    if (!opt_quiet)
-      t.print(*out, print_opts);
+    if (!config::quiet)
+      t.print(*out);
 
     {
       auto types = verifier.getTypings();
       if (!types) {
+        if (config::quiet)
+          t.print(*out);
         *out << "Transformation doesn't verify!\n"
                 "ERROR: program doesn't type check!\n\n";
         goto done;
@@ -262,18 +328,32 @@ struct TVLegacyPass final : public llvm::ModulePass {
       assert(types.hasSingleTyping());
     }
 
-    if (Errors errs = verifier.verify()) {
-      *out << "Transformation doesn't verify!\n" << errs << endl;
-      has_failure |= errs.isUnsound();
-      if (opt_error_fatal && has_failure)
-        finalize();
-    } else {
-      *out << "Transformation seems to be correct!\n\n";
-    }
+    {
+      Errors errs = verifier.verify();
+      if (errs.hasWarnings())
+        errs.printWarnings(*out);
 
-    // Regenerate tgt because preprocessing may have changed it
-    if (!parallelMgr)
-      return true;
+      if (errs) {
+        if (config::quiet)
+          t.print(*out);
+
+        *out << "Transformation doesn't verify!" <<
+                (errs.isUnsound() ? " (unsound)\n" : " (not unsound)\n")
+             << errs
+             << "\nPass: " << pass_name << '\n';
+        emitCommandLine(out);
+        *out << '\n';
+        if (errs.isUnsound()) {
+          if (!SavedBitcode.empty())
+            writeBitcode(report_filename);
+          has_failure = true;
+        }
+        if (opt_error_fatal && has_failure)
+          finalize();
+      } else if (!config::quiet) {
+        *out << "Transformation seems to be correct!\n\n";
+      }
+    }
 
   done:
     if (parallelMgr) {
@@ -284,12 +364,15 @@ struct TVLegacyPass final : public llvm::ModulePass {
       parallelMgr->finishChild(/*is_timeout=*/false);
       exit(0);
     }
+  }
+
+ bool doInitialization(llvm::Module &module) override {
+    initialize(module);
     return false;
   }
 
-  bool doInitialization(llvm::Module &module) override {
-    initialize(module);
-    return false;
+  static void initialize(llvm::Function &fn) {
+    initialize(*fn.getParent());
   }
 
   static void initialize(llvm::Module &module) {
@@ -334,6 +417,7 @@ struct TVLegacyPass final : public llvm::ModulePass {
   }
 
   static void finalize() {
+    SavedBitcode.resize(0);
     if (parallelMgr) {
       parallelMgr->finishParent();
       out = out_file.is_open() ? &out_file : &cout;
@@ -351,15 +435,14 @@ struct TVLegacyPass final : public llvm::ModulePass {
     llvm_util_init.reset();
     smt_init.reset();
     --initialized;
+    is_clangtv_done = true;
 
     if (has_failure) {
       if (opt_error_fatal)
         *out << "Alive2: Transform doesn't verify; aborting!" << endl;
       else
         *out << "Alive2: Transform doesn't verify!" << endl;
-
-      if (!is_clangtv)
-        exit(1);
+      exit(1);
     }
   }
 
@@ -380,73 +463,105 @@ llvm::RegisterPass<TVLegacyPass> X("tv", "Translation Validator", false, false);
 
 // Extracting Module out of IR unit.
 // Excerpted from LLVM's StandardInstrumentation.cpp
-const llvm::Module * unwrapModule(llvm::Any IR) {
+const llvm::Module *unwrapModule(llvm::IRUnitRef IR) {
   using namespace llvm;
 
-  if (any_isa<const Module *>(IR))
-    return any_cast<const Module *>(IR);
-  else if (any_isa<const llvm::Function *>(IR))
-    return any_cast<const llvm::Function *>(IR)->getParent();
-  else if (any_isa<const LazyCallGraph::SCC *>(IR)) {
-    auto C = any_cast<const LazyCallGraph::SCC *>(IR);
+  if (auto *M = dyn_cast<Module>(IR))
+    return M;
+  else if (auto *F = dyn_cast<llvm::Function>(IR))
+    return F->getParent();
+  else if (auto *C = dyn_cast<LazyCallGraph::SCC>(IR)) {
     assert(C->begin() != C->end()); // there's at least one function
     return C->begin()->getFunction().getParent();
-  } else if (any_isa<const Loop *>(IR))
-    return any_cast<const Loop *>(IR)->getHeader()->getParent()->getParent();
+  } else if (auto *L = dyn_cast<Loop>(IR))
+    return L->getHeader()->getParent()->getParent();
 
   llvm_unreachable("Unknown IR unit");
 }
 
-
 // List 'leaf' interprocedural passes only.
 // For example, ModuleInlinerWrapperPass shouldn't be here because it is an
 // interprocedural pass having other passes as children.
-const char* skip_pass_list[] = {
+const char* unsupported_pass_list[] = {
+  "AlwaysInlinerPass",
   "ArgumentPromotionPass",
+  "AttributorCGSCCPass",
+  "AttributorPass",
+  "CalledValuePropagationPass",
   "DeadArgumentEliminationPass",
   "EliminateAvailableExternallyPass",
   "EntryExitInstrumenterPass",
+  "GlobalDCEPass",
   "GlobalOptPass",
+  "GlobalSplitPass",
   "HotColdSplittingPass",
-  "InferFunctionAttrsPass", // IPO
+  "InferFunctionAttrsPass",
   "InlinerPass",
   "IPSCCPPass",
+  "IROutlinerPass",
+  "LoopExtractorPass",
+  "MergeFunctionsPass",
+  "OpenMPOptCGSCCPass",
   "OpenMPOptPass",
-  "PostOrderFunctionAttrsPass", // IPO
+  "PartialInlinerPass",
+  "PostOrderFunctionAttrsPass",
+  "SampleProfileLoaderPass",
   "TailCallElimPass",
+  "ThinLTOBitcodeWriterPass",
 };
 
-bool do_skip(const llvm::StringRef &pass0) {
-  auto pass = pass0.str();
-  return any_of(skip_pass_list, end(skip_pass_list),
+const char* nop_pass_prefixes[] {
+  "InvalidateAnalysisPass",
+  // "ModuleToFunctionPassAdaptor", --  don't skip; runs function passes
+  "PassManager<",
+  "RequireAnalysisPass",
+  "VerifierPass",
+};
+
+const char* terminate_execution[] {
+  "RequireAnalysisPass<llvm::GlobalsAA",
+  "RequireAnalysisPass<GlobalsAA",
+};
+
+bool is_unsupported_pass(const llvm::StringRef &pass0) {
+  string_view pass = pass0;
+  return any_of(unsupported_pass_list, end(unsupported_pass_list),
                 [&](auto skip) { return pass == skip; });
 }
 
+bool is_nop_pass(const llvm::StringRef &pass0) {
+  string_view pass = pass0;
+  return any_of(nop_pass_prefixes, end(nop_pass_prefixes),
+                [&](auto skip) { return pass.starts_with(skip); });
+}
 
-struct TVPass : public llvm::PassInfoMixin<TVPass> {
-  static string pass_name;
+bool is_terminate_pass(const llvm::StringRef &pass0) {
+  string_view pass = pass0;
+  return any_of(terminate_execution, end(terminate_execution),
+                [&](auto skip) { return pass.starts_with(skip); });
+}
+
+
+struct TVPass : public llvm::RequiredPassInfoMixin<TVPass> {
   static string batched_pass_begin_name;
   static bool batch_started;
   // # of run passes when batching is enabled
   static unsigned batched_pass_count;
 
-  bool print_pass_name = false;
+  static bool dont_verify;
+
   // A reference counter for TVPass objects.
   // If this counter reaches zero, finalization should be called.
   // Note that this is necessary for opt + NPM only.
   // (1) In case of opt + LegacyPM, we can use TVLegacyPass::doFinalization().
   // (2) In case of clang tv, we have registerOptimizerLastEPCallback.
   static unsigned num_instances;
-  bool is_moved = false;
 
   TVPass() { ++num_instances; }
-  TVPass(TVPass &&other) {
-    other.is_moved = true;
-    print_pass_name = other.print_pass_name;
-  }
+  TVPass(TVPass&&) { ++num_instances; }
   ~TVPass() {
-    assert(num_instances >= (unsigned)!is_moved);
-    num_instances -= !is_moved;
+    assert(num_instances > 0);
+    --num_instances;
     if (initialized && num_instances == 0 && !is_clangtv) {
       // All TVPass instances are deleted.
       // This happens when llvm::runPassPipeline is done.
@@ -469,7 +584,8 @@ struct TVPass : public llvm::PassInfoMixin<TVPass> {
     return llvm::PreservedAnalyses::all();
   }
 
-  void run(llvm::Module &M,
+  template <typename Ty>
+  void run(Ty &M,
            const function<llvm::TargetLibraryInfo*(llvm::Function&)> &get_TLI) {
     if (!initialized)
       TVLegacyPass::initialize(M);
@@ -484,13 +600,13 @@ struct TVPass : public llvm::PassInfoMixin<TVPass> {
       TVLegacyPass tv;
 
       if (set_src) {
-        // Prepare src. Do this by setting skip_pass to true.
-        tv.skip_verify = true;
+        // Prepare src. Do this by setting this to true.
+        tv.unsupported_transform = true;
         *out << "-- FROM THE BITCODE AFTER "
-              << batched_pass_count << ". " << batched_pass_begin_name << "\n";
+              << batched_pass_count << ". " << batched_pass_begin_name << '\n';
       } else {
         *out << "-- TO THE BITCODE AFTER "
-              << batched_pass_count << ". " << pass_name << "\n";
+              << batched_pass_count << ". " << pass_name << '\n';
 
         // Translate LLVM to Alive2 only if there exists src
         tv.onlyif_src_exists = true;
@@ -498,40 +614,57 @@ struct TVPass : public llvm::PassInfoMixin<TVPass> {
 
       tv.TLI_override = &get_TLI;
       // If skip_pass is true, this updates fns map only.
-      tv.runOnModule(M);
+      tv.runOn(M);
 
       if (!set_src)
-        *out << "-- DONE: " << batched_pass_count << ". " << pass_name << "\n";
+        *out << "-- DONE: " << batched_pass_count << ". " << pass_name << '\n';
       batch_started = !batch_started;
     } else {
-      bool skip_tv = do_skip(pass_name);
+      bool unsupported = is_unsupported_pass(pass_name);
+      bool nop = is_nop_pass(pass_name);
+      bool terminate = is_terminate_pass(pass_name);
+      bool check_skip = !check_only_pass.empty() &&
+                        !stricontains(pass_name, check_only_pass);
 
       static unsigned count = 0;
-      count++;
-      if (print_pass_name) {
-        // print_pass_name is set only when running clang tv
-        *out << "-- " << count << ". " << pass_name
-            << (skip_tv ? " : Skipping\n" : "\n");
+
+      if (!config::quiet) {
+        *out << "-- " << ++count << ". " << pass_name;
+
+        if (unsupported)
+          *out << " : Skipping unsupported\n";
+        else if (terminate)
+          *out << " : Global pass. Cannot continue verification\n";
+        else if (nop)
+          *out << " : Skipping NOP\n";
+        else if (check_skip)
+          *out << " : Skip this pass per user request\n";
+        else
+          *out << '\n';
       }
 
+      if ((dont_verify |= terminate))
+        return;
+
       TVLegacyPass tv;
-      tv.skip_verify = skip_tv;
+      tv.unsupported_transform = unsupported || check_skip;
+      tv.nop_transform = nop;
 
       tv.TLI_override = &get_TLI;
       // If skip_pass is true, this updates fns map only.
-      tv.runOnModule(M);
+      tv.runOn(M);
     }
   }
 };
 
-string TVPass::pass_name;
 string TVPass::batched_pass_begin_name;
-bool TVPass::batch_started;
-unsigned TVPass::batched_pass_count;
+bool TVPass::batch_started = false;
+unsigned TVPass::batched_pass_count = 0;
+bool TVPass::dont_verify = false;
 unsigned TVPass::num_instances = 0;
-bool is_clangtv_done = false;
 
-void runTVPass(llvm::Module &M) {
+template <typename Ty>
+void runTVPass(Ty &M) {
   static optional<llvm::TargetLibraryInfoImpl> TLIImpl;
   optional<llvm::TargetLibraryInfo> TLI_holder;
 
@@ -542,11 +675,11 @@ void runTVPass(llvm::Module &M) {
   };
 
   TVPass tv;
-  tv.print_pass_name = true;
   tv.run(M, get_TLI);
 }
 
-struct ClangTVFinalizePass : public llvm::PassInfoMixin<ClangTVFinalizePass> {
+struct ClangTVFinalizePass
+    : public llvm::RequiredPassInfoMixin<ClangTVFinalizePass> {
   llvm::PreservedAnalyses run(llvm::Module &M,
                               llvm::ModuleAnalysisManager &AM) {
     if (is_clangtv) {
@@ -587,50 +720,73 @@ llvmGetPassPluginInfo() {
       // ClangTVFinalizePass internally checks whether we're running clang tv
       // and finalizes resources then.
       PB.registerOptimizerLastEPCallback(
-          [](llvm::ModulePassManager &MPM, llvm::OptimizationLevel) {
+          [](llvm::ModulePassManager &MPM, llvm::OptimizationLevel,
+             llvm::ThinOrFullLTOPhase) {
             MPM.addPass(ClangTVFinalizePass());
           });
 
+      auto *instrument = PB.getPassInstrumentationCallbacks();
+
       if (batch_opts) {
         // For batched clang tv, manually run TVPass before each pass
-        PB.getPassInstrumentationCallbacks()
-            ->registerBeforeNonSkippedPassCallback(
-              [](llvm::StringRef P, llvm::Any IR) {
+        instrument->registerBeforeNonSkippedPassCallback(
+            [](llvm::StringRef P, llvm::IRUnitRef IR) {
           assert(is_clangtv && "Batching is enabled for clang-tv only");
           if (is_clangtv_done)
             return;
 
           // Run only when it is at the boundary
-          bool is_first = TVPass::pass_name.empty();
-          bool do_start = !TVPass::batch_started && do_skip(TVPass::pass_name)
-              && !do_skip(P);
-          bool do_finish = TVPass::batch_started && !do_skip(TVPass::pass_name)
-              && do_skip(P);
+          bool is_first = pass_name.empty();
+          bool do_start = !TVPass::batch_started &&
+                          is_unsupported_pass(pass_name) &&
+                          !is_unsupported_pass(P);
+          bool do_finish = TVPass::batch_started &&
+                           !is_unsupported_pass(pass_name) &&
+                           is_unsupported_pass(P);
 
           if (do_start)
-            TVPass::batched_pass_begin_name = TVPass::pass_name;
+            TVPass::batched_pass_begin_name = pass_name;
           else if (is_first)
             TVPass::batched_pass_begin_name = "beginning";
+
+          if ((is_first || do_start) && opt_save_ir)
+            saveBitcode(unwrapModule(IR));
 
           if (is_first || do_start || do_finish)
             runTVPass(*const_cast<llvm::Module *>(unwrapModule(IR)));
         });
-        PB.getPassInstrumentationCallbacks()->registerAfterPassCallback([&](
-            llvm::StringRef P, llvm::Any, const llvm::PreservedAnalyses &) {
+        instrument->registerAfterPassCallback(
+            [&](llvm::StringRef P, llvm::IRUnitRef,
+                const llvm::PreservedAnalyses &) {
           TVPass::batched_pass_count++;
-          TVPass::pass_name = P.str();
+          pass_name = P.str();
         });
 
       } else {
+        auto fn = [](llvm::StringRef P, llvm::IRUnitRef IR) {
+          pass_name = P.str();
+          if (is_clangtv && !is_clangtv_done) {
+            if (auto *F = dyn_cast<llvm::Function>(IR)) {
+              runTVPass(*const_cast<llvm::Function *>(F));
+            } else if (auto *L = dyn_cast<llvm::Loop>(IR)) {
+              runTVPass(
+                  *const_cast<llvm::Function *>(L->getHeader()->getParent()));
+            } else {
+              auto *M = unwrapModule(IR);
+              saveBitcode(M);
+              runTVPass(*const_cast<llvm::Module*>(M));
+            }
+          }
+        };
         // For non-batched clang tv, manually run TVPass after each pass
-        PB.getPassInstrumentationCallbacks()->registerAfterPassCallback(
-            [](llvm::StringRef P, llvm::Any IR,
-                    const llvm::PreservedAnalyses &PA) {
-          TVPass::pass_name = P.str();
-          if (!is_clangtv || is_clangtv_done)
-            return;
-
-          runTVPass(*const_cast<llvm::Module *>(unwrapModule(IR)));
+        // We also need to run it before everything else as sometimes we have
+        // a transformation pass in the beginning of the pipeline
+        // This varies per LLVM version!
+        instrument->registerBeforeNonSkippedPassCallback(fn);
+        instrument->registerAfterPassCallback(
+          [fn](llvm::StringRef P, llvm::IRUnitRef IR,
+             const llvm::PreservedAnalyses &PA) {
+            return fn(P, IR);
         });
       }
     }

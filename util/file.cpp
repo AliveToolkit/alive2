@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -20,24 +21,28 @@ file_reader::file_reader(const char *filename, unsigned padding) {
   f.seekg(0, ios::end);
   sz = f.tellg();
   f.seekg(0, ios::beg);
-  buf = new char[sz + padding];
-  f.read(buf, sz);
-  memset(buf + sz, 0, padding);
-}
-
-file_reader::~file_reader() {
-  delete[] buf;
+  buf = make_unique<char[]>(sz + padding);
+  f.read(buf.get(), sz);
+  memset(buf.get() + sz, 0, padding);
 }
 
 
-string get_random_filename(const string &dir, const char *extension) {
+string get_random_filename(const string &dir, const char *extension,
+                           const char *prefix) {
   // there's a low probability of race here
-  auto newname = [&]() { return get_random_str(12) + '.' + extension; };
+  auto newname = [&]() {
+    ostringstream name;
+    if (prefix) {
+      name << prefix << '_';
+    }
+    name << get_random_str(12) << '.' << extension;
+    return std::move(name).str();
+  };
   fs::path path = fs::path(dir) / newname();
   while (fs::exists(path)) {
     path.replace_filename(newname());
   }
-  return path;
+  return path.string();
 }
 
 }

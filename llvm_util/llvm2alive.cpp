@@ -2,18 +2,27 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "llvm_util/llvm2alive.h"
+#include "ir/x86_intrinsics.h"
 #include "llvm_util/known_fns.h"
 #include "llvm_util/utils.h"
 #include "util/sort.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstVisitor.h"
+#include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicsRISCV.h"
+#include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/Support/ModRef.h"
+#include <algorithm>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -28,15 +37,79 @@ using llvm::LLVMContext;
 
 namespace {
 
+FpRoundingMode parse_rounding(llvm::Instruction &i) {
+  std::optional<llvm::RoundingMode> rm;
+  bool overriding = false;
+  if (auto *fp = dyn_cast<llvm::ConstrainedFPIntrinsic>(&i)) {
+    rm = fp->getRoundingMode();
+  } else if (auto *ii = dyn_cast<llvm::IntrinsicInst>(&i);
+             ii && ii->getIntrinsicID() == llvm::Intrinsic::fptrunc_round) {
+    auto *md = cast<llvm::MetadataAsValue>(ii->getArgOperand(1))->getMetadata();
+    rm = llvm::convertStrToRoundingMode(cast<llvm::MDString>(md)->getString());
+    overriding = true;
+  }
+  if (!rm.has_value())
+    return {};
+  FpRoundingMode::Mode mode;
+  switch (*rm) {
+  case llvm::RoundingMode::Dynamic:           mode = FpRoundingMode::Dynamic; break;
+  case llvm::RoundingMode::NearestTiesToAway: mode = FpRoundingMode::RNA; break;
+  case llvm::RoundingMode::NearestTiesToEven: mode = FpRoundingMode::RNE; break;
+  case llvm::RoundingMode::TowardNegative:    mode = FpRoundingMode::RTN; break;
+  case llvm::RoundingMode::TowardPositive:    mode = FpRoundingMode::RTP; break;
+  case llvm::RoundingMode::TowardZero:        mode = FpRoundingMode::RTZ; break;
+  default: UNREACHABLE();
+  }
+  return FpRoundingMode(mode, overriding);
+}
+
+bool is_constrained(llvm::Instruction &i) {
+  return isa<llvm::ConstrainedFPIntrinsic>(&i);
+}
+
+FpExceptionMode parse_exceptions(llvm::Instruction &i) {
+  auto *fp = dyn_cast<llvm::ConstrainedFPIntrinsic>(&i);
+  if (!fp || !fp->getExceptionBehavior().has_value())
+    return {};
+  switch (*fp->getExceptionBehavior()) {
+  case llvm::fp::ebIgnore:  return FpExceptionMode::Ignore;
+  case llvm::fp::ebMayTrap: return FpExceptionMode::MayTrap;
+  case llvm::fp::ebStrict:  return FpExceptionMode::Strict;
+  default: UNREACHABLE();
+  }
+}
+
+FCmp::Cond parse_fcmp_cond(llvm::FCmpInst::Predicate pred) {
+  FCmp::Cond cond;
+  switch (pred) {
+  case llvm::CmpInst::FCMP_OEQ:   cond = FCmp::OEQ; break;
+  case llvm::CmpInst::FCMP_OGT:   cond = FCmp::OGT; break;
+  case llvm::CmpInst::FCMP_OGE:   cond = FCmp::OGE; break;
+  case llvm::CmpInst::FCMP_OLT:   cond = FCmp::OLT; break;
+  case llvm::CmpInst::FCMP_OLE:   cond = FCmp::OLE; break;
+  case llvm::CmpInst::FCMP_ONE:   cond = FCmp::ONE; break;
+  case llvm::CmpInst::FCMP_ORD:   cond = FCmp::ORD; break;
+  case llvm::CmpInst::FCMP_UEQ:   cond = FCmp::UEQ; break;
+  case llvm::CmpInst::FCMP_UGT:   cond = FCmp::UGT; break;
+  case llvm::CmpInst::FCMP_UGE:   cond = FCmp::UGE; break;
+  case llvm::CmpInst::FCMP_ULT:   cond = FCmp::ULT; break;
+  case llvm::CmpInst::FCMP_ULE:   cond = FCmp::ULE; break;
+  case llvm::CmpInst::FCMP_UNE:   cond = FCmp::UNE; break;
+  case llvm::CmpInst::FCMP_UNO:   cond = FCmp::UNO; break;
+  case llvm::CmpInst::FCMP_TRUE:  cond = FCmp::TRUE; break;
+  case llvm::CmpInst::FCMP_FALSE: cond = FCmp::FALSE; break;
+  default:
+    UNREACHABLE();
+  }
+  return cond;
+}
+
+bool hit_limits;
 unsigned constexpr_idx;
 unsigned copy_idx;
 unsigned alignopbundle_idx;
-
-#if 0
-string_view s(llvm::StringRef str) {
-  return { str.data(), str.size() };
-}
-#endif
+unsigned metadata_idx;
+unsigned range_idx;
 
 #define PARSE_UNOP()                       \
   auto ty = llvm_type2alive(i.getType());  \
@@ -59,25 +132,31 @@ string_view s(llvm::StringRef str) {
   if (!ty || !a || !b || !c)              \
     return error(i)
 
-#define RETURN_IDENTIFIER(op)      \
-  do {                             \
-    auto ret = op;                 \
-    add_identifier(i, *ret.get()); \
-    return ret;                    \
-  } while (0)
-
+#define PARSE_QUADOP()                    \
+  auto ty = llvm_type2alive(i.getType()); \
+  auto a = get_operand(i.getOperand(0));  \
+  auto b = get_operand(i.getOperand(1));  \
+  auto c = get_operand(i.getOperand(2));  \
+  auto d = get_operand(i.getOperand(3));  \
+  if (!ty || !a || !b || !c || !d)        \
+    return error(i)
 
 
 class llvm2alive_ : public llvm::InstVisitor<llvm2alive_, unique_ptr<Instr>> {
   BasicBlock *BB;
+  Function *alive_fn;
   llvm::Function &f;
   const llvm::TargetLibraryInfo &TLI;
+  /// True if converting a source function, false when converting a target
+  /// function.
+  bool IsSrc;
   vector<llvm::Instruction*> i_constexprs;
-  const vector<string_view> &gvnamesInSrc;
-  vector<tuple<Phi*, llvm::PHINode*, unsigned>> todo_phis;
+  const vector<GlobalVariable*> &gvsInSrc;
+  vector<pair<Phi*, llvm::PHINode*>> todo_phis;
+  const Instr *insert_constexpr_before = nullptr;
   ostream *out;
-  // (LLVM alloca, (Alive2 alloc, has lifetime.start?))
-  map<const llvm::AllocaInst *, std::pair<Alloc *, bool>> allocs;
+  // (LLVM alloca, Alive2 alloc)
+  map<const llvm::AllocaInst*, Alloc*> allocs;
 
 
   using RetTy = unique_ptr<Instr>;
@@ -86,14 +165,14 @@ class llvm2alive_ : public llvm::InstVisitor<llvm2alive_, unique_ptr<Instr>> {
 
   template <typename T>
   uint64_t alignment(T &i, llvm::Type *ty) const {
-    auto a = i.getAlignment();
-    return a != 0 ? a : DL().getABITypeAlignment(ty);
+    auto a = i.getAlign().value();
+    return a != 0 ? a : DL().getABITypeAlign(ty).value();
   }
 
   template <typename T>
   uint64_t pref_alignment(T &i, llvm::Type *ty) const {
-    auto a = i.getAlignment();
-    return a != 0 ? a : DL().getPrefTypeAlignment(ty);
+    auto a = i.getAlign().value();
+    return a != 0 ? a : DL().getPrefTypeAlign(ty).value();
   }
 
   Value* convert_constexpr(llvm::ConstantExpr *cexpr) {
@@ -101,12 +180,22 @@ class llvm2alive_ : public llvm::InstVisitor<llvm2alive_, unique_ptr<Instr>> {
     newI->setName("__constexpr_" + to_string(constexpr_idx++));
     i_constexprs.push_back(newI);
 
+    // don't bother if the number of instructions exploded
+    if (constexpr_idx > 5'000) {
+      hit_limits = true;
+      *out << "ERROR: Too many constants\n";
+      return {};
+    }
+
     auto ptr = this->visit(*newI);
     if (!ptr)
       return nullptr;
 
     auto i = ptr.get();
-    BB->addInstr(move(ptr));
+    if (insert_constexpr_before)
+      BB->addInstrAt(std::move(ptr), insert_constexpr_before, true);
+    else
+      BB->addInstr(std::move(ptr));
     return i;
   }
 
@@ -115,50 +204,70 @@ class llvm2alive_ : public llvm::InstVisitor<llvm2alive_, unique_ptr<Instr>> {
                                   "%__copy_" + to_string(copy_idx++), *ag,
                                   UnaryOp::Copy);
     auto val = v.get();
-    BB->addInstr(move(v));
+    if (insert_constexpr_before)
+      BB->addInstrAt(std::move(v), insert_constexpr_before, true);
+    else
+      BB->addInstr(std::move(v));
     return val;
   }
 
   auto get_operand(llvm::Value *v) {
     return llvm_util::get_operand(v,
         [this](auto I) { return convert_constexpr(I); },
-        [&](auto ag) { return copy_inserter(ag); });
+        [this](auto ag) { return copy_inserter(ag); },
+        [this](auto fn) { return register_fn_decl(fn, nullptr); });
   }
 
   RetTy NOP(llvm::Instruction &i) {
     // some NOP instruction
     assert(i.getType()->isVoidTy());
-    auto true_val = get_operand(llvm::ConstantInt::getTrue(i.getContext()));
-    return make_unique<Assume>(*true_val, Assume::AndNonPoison);
+    return make_unique<Assume>(*make_intconst(0, 1), Assume::WellDefined);
+  }
+
+  RetTy mkUnreach() {
+    return make_unique<Assume>(*make_intconst(0, 1), Assume::AndNonPoison);
+  }
+
+  void addNoundefAssumes(const llvm::CallBase &i,
+                         const std::initializer_list<Value *> &args) {
+    unsigned idx = 0;
+    for (auto *arg : args) {
+      if (i.paramHasAttr(idx, llvm::Attribute::NoUndef))
+        BB->addInstr(make_unique<Assume>(*arg, Assume::WellDefined));
+      ++idx;
+    }
   }
 
 public:
-  llvm2alive_(llvm::Function &f, const llvm::TargetLibraryInfo &TLI,
-              const vector<string_view> &gvnamesInSrc)
-      : f(f), TLI(TLI), gvnamesInSrc(gvnamesInSrc), out(&get_outs()) {}
+  llvm2alive_(llvm::Function &f, const llvm::TargetLibraryInfo &TLI, bool IsSrc,
+              const vector<GlobalVariable*> &gvsInSrc)
+      : f(f), TLI(TLI), IsSrc(IsSrc), gvsInSrc(gvsInSrc),
+        out(&get_outs()) {}
 
   ~llvm2alive_() {
+    reset_state();
     for (auto &inst : i_constexprs) {
-      remove_value_name(*inst); // otherwise value_names maintain freed pointers
       inst->deleteValue();
     }
   }
 
   RetTy visitUnaryOperator(llvm::UnaryOperator &i) {
     PARSE_UNOP();
-    UnaryOp::Op op;
+    FpUnaryOp::Op op;
     switch (i.getOpcode()) {
-    case llvm::Instruction::FNeg: op = UnaryOp::FNeg; break;
+    case llvm::Instruction::FNeg: op = FpUnaryOp::FNeg; break;
     default:
       return error(i);
     }
-    RETURN_IDENTIFIER(make_unique<UnaryOp>(*ty, value_name(i), *val, op,
-                                           parse_fmath(i)));
+    return make_unique<FpUnaryOp>(*ty, value_name(i), *val, op, parse_fmath(i),
+                                  parse_rounding(i), parse_exceptions(i));
   }
 
   RetTy visitBinaryOperator(llvm::BinaryOperator &i) {
     PARSE_BINOP();
     BinOp::Op alive_op;
+    FpBinOp::Op fp_op;
+    bool is_fp = false;
     switch (i.getOpcode()) {
     case llvm::Instruction::Add:  alive_op = BinOp::Add; break;
     case llvm::Instruction::Sub:  alive_op = BinOp::Sub; break;
@@ -173,14 +282,19 @@ public:
     case llvm::Instruction::And:  alive_op = BinOp::And; break;
     case llvm::Instruction::Or:   alive_op = BinOp::Or; break;
     case llvm::Instruction::Xor:  alive_op = BinOp::Xor; break;
-    case llvm::Instruction::FAdd: alive_op = BinOp::FAdd; break;
-    case llvm::Instruction::FSub: alive_op = BinOp::FSub; break;
-    case llvm::Instruction::FMul: alive_op = BinOp::FMul; break;
-    case llvm::Instruction::FDiv: alive_op = BinOp::FDiv; break;
-    case llvm::Instruction::FRem: alive_op = BinOp::FRem; break;
+    case llvm::Instruction::FAdd: fp_op = FpBinOp::FAdd; is_fp = true; break;
+    case llvm::Instruction::FSub: fp_op = FpBinOp::FSub; is_fp = true; break;
+    case llvm::Instruction::FMul: fp_op = FpBinOp::FMul; is_fp = true; break;
+    case llvm::Instruction::FDiv: fp_op = FpBinOp::FDiv; is_fp = true; break;
+    case llvm::Instruction::FRem: fp_op = FpBinOp::FRem; is_fp = true; break;
     default:
       return error(i);
     }
+
+    if (is_fp)
+      return
+        make_unique<FpBinOp>(*ty, value_name(i), *a, *b, fp_op, parse_fmath(i),
+                             parse_rounding(i), parse_exceptions(i));
 
     unsigned flags = BinOp::None;
     if (isa<llvm::OverflowingBinaryOperator>(i) && i.hasNoSignedWrap())
@@ -189,35 +303,67 @@ public:
       flags |= BinOp::NUW;
     if (isa<llvm::PossiblyExactOperator>(i) && i.isExact())
       flags = BinOp::Exact;
-    RETURN_IDENTIFIER(make_unique<BinOp>(*ty, value_name(i), *a, *b, alive_op,
-                                         flags, parse_fmath(i)));
+    if (const auto *PDI = dyn_cast<llvm::PossiblyDisjointInst>(&i)) {
+      if (PDI->isDisjoint())
+        flags |= BinOp::Disjoint;
+    }
+    return make_unique<BinOp>(*ty, value_name(i), *a, *b, alive_op, flags);
   }
 
   RetTy visitCastInst(llvm::CastInst &i) {
     PARSE_UNOP();
-    ConversionOp::Op op;
+    {
+      ConversionOp::Op op;
+      bool has_non_fp = true;
+      switch (i.getOpcode()) {
+      case llvm::Instruction::SExt:      op = ConversionOp::SExt; break;
+      case llvm::Instruction::ZExt:      op = ConversionOp::ZExt; break;
+      case llvm::Instruction::Trunc:     op = ConversionOp::Trunc; break;
+      case llvm::Instruction::BitCast:   op = ConversionOp::BitCast; break;
+      case llvm::Instruction::PtrToInt:  op = ConversionOp::Ptr2Int; break;
+      case llvm::Instruction::PtrToAddr: op = ConversionOp::Ptr2Addr; break;
+      case llvm::Instruction::IntToPtr:  op = ConversionOp::Int2Ptr; break;
+      default: has_non_fp = false; break;
+      }
+      if (has_non_fp) {
+        unsigned flags = 0;
+        if (const auto *NNI = dyn_cast<llvm::PossiblyNonNegInst>(&i)) {
+          if (NNI->hasNonNeg())
+            flags |= ConversionOp::NNEG;
+        } else if (const auto *TI = dyn_cast<llvm::TruncInst>(&i)) {
+          if (TI->hasNoUnsignedWrap())
+            flags |= ConversionOp::NUW;
+          if (TI->hasNoSignedWrap())
+            flags |= ConversionOp::NSW;
+        }
+        return make_unique<ConversionOp>(*ty, value_name(i), *val, op, flags);
+      }
+    }
+
+    FpConversionOp::Op op;
+    unsigned flags = 0;
+    if (const auto *NNI = dyn_cast<llvm::PossiblyNonNegInst>(&i)) {
+      if (NNI->hasNonNeg())
+        flags |= FpConversionOp::NNEG;
+    }
     switch (i.getOpcode()) {
-    case llvm::Instruction::SExt:     op = ConversionOp::SExt; break;
-    case llvm::Instruction::ZExt:     op = ConversionOp::ZExt; break;
-    case llvm::Instruction::Trunc:    op = ConversionOp::Trunc; break;
-    case llvm::Instruction::BitCast:  op = ConversionOp::BitCast; break;
-    case llvm::Instruction::SIToFP:   op = ConversionOp::SIntToFP; break;
-    case llvm::Instruction::UIToFP:   op = ConversionOp::UIntToFP; break;
-    case llvm::Instruction::FPToSI:   op = ConversionOp::FPToSInt; break;
-    case llvm::Instruction::FPToUI:   op = ConversionOp::FPToUInt; break;
-    case llvm::Instruction::PtrToInt: op = ConversionOp::Ptr2Int; break;
-    case llvm::Instruction::IntToPtr: op = ConversionOp::Int2Ptr; break;
-    case llvm::Instruction::FPExt:    op = ConversionOp::FPExt; break;
-    case llvm::Instruction::FPTrunc:  op = ConversionOp::FPTrunc; break;
+    case llvm::Instruction::SIToFP:  op = FpConversionOp::SIntToFP; break;
+    case llvm::Instruction::UIToFP:  op = FpConversionOp::UIntToFP; break;
+    case llvm::Instruction::FPToSI:  op = FpConversionOp::FPToSInt; break;
+    case llvm::Instruction::FPToUI:  op = FpConversionOp::FPToUInt; break;
+    case llvm::Instruction::FPExt:   op = FpConversionOp::FPExt; break;
+    case llvm::Instruction::FPTrunc: op = FpConversionOp::FPTrunc; break;
     default:
       return error(i);
     }
-    RETURN_IDENTIFIER(make_unique<ConversionOp>(*ty, value_name(i), *val, op));
+    return make_unique<FpConversionOp>(*ty, value_name(i), *val, op,
+                                       FpRoundingMode{}, FpExceptionMode{},
+                                       flags, parse_fmath(i));
   }
 
   RetTy visitFreezeInst(llvm::FreezeInst &i) {
     PARSE_UNOP();
-    RETURN_IDENTIFIER(make_unique<Freeze>(*ty, value_name(i), *val));
+    return make_unique<Freeze>(*ty, value_name(i), *val);
   }
 
   RetTy visitCallInst(llvm::CallInst &i, bool approx = false) {
@@ -229,72 +375,114 @@ public:
       args.emplace_back(a);
     }
 
-    FnAttrs attrs;
-    vector<ParamAttrs> param_attrs;
-    if (!approx) {
-      // call_val, attrs, param_attrs, approx
-      auto known = known_call(i, TLI, *BB, args);
-      if (get<0>(known))
-        RETURN_IDENTIFIER(move(get<0>(known)));
-
-      attrs       = move(get<1>(known));
-      param_attrs = move(get<2>(known));
-      approx      = get<3>(known);
-    }
+    auto fn = i.getCalledFunction();
 
     auto ty = llvm_type2alive(i.getType());
     if (!ty)
       return error(i);
 
-    unique_ptr<FnCall> call;
-    auto fn = i.getCalledFunction();
+    unsigned vararg_idx = -1u;
 
-    if (auto *iasm = dyn_cast<llvm::InlineAsm>(i.getCalledOperand())) {
-      assert(!approx);
-      if (!iasm->canThrow())
-        attrs.set(FnAttrs::NoThrow);
-      call = make_unique<InlineAsm>(*ty, value_name(i), iasm->getAsmString(),
-                                    iasm->getConstraintString(), move(attrs));
-    } else {
-      if (!fn) // TODO: support indirect calls
+    // record fn decl in case there are indirect calls to this function
+    // elsewhere
+    auto fn_decl = fn;
+    // Fetch decls from type punned calls
+    if (!fn_decl) {
+      if (auto fn = dyn_cast<llvm::Function>(i.getCalledOperand()))
+        fn_decl = i.getModule()->getFunction(fn->getName());
+    }
+    if (fn_decl) {
+      // @llvm.assert is not special as far as LLVM is concerned, but in
+      // Alive we treat it as an alias for the simple
+      // (non-operand-bundle) version of @llvm.assume. its reason for
+      // existing is that the optimizer is not free to remove
+      // @llvm.assert, as it is @llvm.assume
+      if (fn_decl->getName() == "llvm.assert") {
+        auto &ctx = i.getContext();
+        auto expected_ty
+          = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx),
+                                    { llvm::Type::getInt1Ty(ctx) }, false);
+        if (!fn || fn->getFunctionType() != expected_ty)
+          return error(i);
+        return make_unique<Assume>(*args.at(0), Assume::AndNonPoison);
+      }
+
+      if (fn_decl->isVarArg())
+        vararg_idx = fn_decl->arg_size();
+
+      // it's UB if there's a mismatch in the number of function arguments
+      if (( fn_decl->isVarArg() && i.arg_size() < fn_decl->arg_size()) ||
+          (!fn_decl->isVarArg() && i.arg_size() != fn_decl->arg_size())) {
+        auto unreach = mkUnreach();
+        if (ty->isVoid())
+          return unreach;
+        BB->addInstr(std::move(unreach));
+        return make_unique<UnaryOp>(*ty, value_name(i), *get_poison(*ty),
+                                    UnaryOp::Copy);
+      }
+
+      if (!register_fn_decl(fn_decl, &args))
         return error(i);
-
-      if (fn->getName().substr(0, 15) == "__llvm_profile_")
-        return NOP(i);
     }
 
-    llvm::AttributeList attrs_callsite = i.getAttributes();
-    llvm::AttributeList attrs_fndef = fn ? fn->getAttributes()
-                                         : llvm::AttributeList();
-    const auto &ret = llvm::AttributeList::ReturnIndex;
-    const auto &fnidx = llvm::AttributeList::FunctionIndex;
+    FnAttrs attrs;
+    vector<ParamAttrs> param_attrs;
 
-    handleRetAttrs(attrs_callsite.getAttributes(ret), attrs);
-    handleRetAttrs(attrs_fndef.getAttributes(ret), attrs);
-    handleFnAttrs(attrs_callsite.getAttributes(fnidx), attrs);
-    handleFnAttrs(attrs_fndef.getAttributes(fnidx), attrs);
+    parse_fn_attrs(i, attrs);
 
     if (auto op = dyn_cast<llvm::FPMathOperator>(&i)) {
       if (op->hasNoNaNs())
         attrs.set(FnAttrs::NNaN);
     }
 
-    if (fn)
+    if (!approx) {
+      auto [known, approx0]
+        = known_call(i, TLI, *BB, args, std::move(attrs), param_attrs);
+      approx = approx0;
+      if (known)
+        return std::move(known);
+    }
+
+    unique_ptr<FnCall> call;
+    Value *fnptr = nullptr;
+
+    if (auto *iasm = dyn_cast<llvm::InlineAsm>(i.getCalledOperand())) {
+      assert(!approx);
+      if (!iasm->canThrow())
+        attrs.set(FnAttrs::NoThrow);
+      call = make_unique<InlineAsm>(*ty, value_name(i),
+                                    (std::string)iasm->getAsmString(),
+                                    (std::string)iasm->getConstraintString(),
+                                    std::move(attrs));
+    } else {
+      if (!fn) {
+        if (!(fnptr = get_operand(i.getCalledOperand())))
+          return error(i);
+      } else if (fn->getName().starts_with("__llvm_profile_"))
+        return NOP(i);
+
       call = make_unique<FnCall>(*ty, value_name(i),
-                                 '@' + fn->getName().str(), move(attrs));
+                                 fn ? '@' + fn->getName().str() : string(),
+                                 std::move(attrs), fnptr, vararg_idx);
+    }
+
+    auto attrs_callsite = i.getAttributes();
+    auto attrs_fndef = fn ? fn->getAttributes() : llvm::AttributeList();
+
     unique_ptr<Instr> ret_val;
 
     for (uint64_t argidx = 0, nargs = i.arg_size(); argidx < nargs; ++argidx) {
-      auto *arg = args[argidx];
+      auto &arg = args.at(argidx);
       ParamAttrs pattr = argidx < param_attrs.size() ? param_attrs[argidx]
                                                      : ParamAttrs();
 
       unsigned attr_argidx = llvm::AttributeList::FirstArgIndex + argidx;
       approx |= !handleParamAttrs(attrs_callsite.getAttributes(attr_argidx),
-                                  pattr, true);
+                                  pattr, &arg, true);
       if (fn && argidx < fn->arg_size())
         approx |= !handleParamAttrs(attrs_fndef.getAttributes(attr_argidx),
-                                    pattr, true);
+                                    pattr, &arg, true);
+      setDefaultByValAlign(pattr, i.getParamByValType(argidx));
 
       if (i.paramHasAttr(argidx, llvm::Attribute::NoUndef)) {
         if (i.getArgOperand(argidx)->getType()->isAggregateType())
@@ -302,37 +490,25 @@ public:
           // padding
           return errorAttr(i.getAttributeAtIndex(argidx, llvm::Attribute::NoUndef));
       }
-
-      if (i.paramHasAttr(argidx, llvm::Attribute::Returned)) {
-        auto call2
-          = make_unique<FnCall>(Type::voidTy, "", string(call->getFnName()),
-                                FnAttrs(call->getAttributes()));
-        for (auto &[arg, flags] : call->getArgs()) {
-          call2->addArg(*arg, ParamAttrs(flags));
-        }
-        call = move(call2);
-
-        // fn may have different type than argument. LLVM assumes there's
-        // an implicit bitcast
-        assert(!ret_val);
-        if (i.getArgOperand(argidx)->getType() == i.getType())
-          ret_val = make_unique<UnaryOp>(*ty, value_name(i), *arg,
-                                          UnaryOp::Copy);
-        else
-          ret_val = make_unique<ConversionOp>(*ty, value_name(i), *arg,
-                                              ConversionOp::BitCast);
-      }
-
-      call->addArg(*arg, move(pattr));
+      call->addArg(*arg, std::move(pattr));
     }
 
     call->setApproximated(approx);
+    call->setTailCallSite(parse_fn_tailcall(i));
 
-    if (ret_val) {
-      BB->addInstr(move(call));
-      RETURN_IDENTIFIER(move(ret_val));
-    }
-    RETURN_IDENTIFIER(move(call));
+    unique_ptr<Instr> val = std::move(call);
+    auto range_check = [&](const auto &attr) {
+      auto *ptr = val.get();
+      BB->addInstr(std::move(val));
+      val = handleRangeAttrNoInsert(attr, *ptr);
+    };
+
+    if (fn_decl && fn_decl->hasRetAttribute(llvm::Attribute::Range))
+      range_check(fn_decl->getRetAttribute(llvm::Attribute::Range));
+    if (i.hasRetAttr(llvm::Attribute::Range))
+      range_check(i.getRetAttr(llvm::Attribute::Range));
+
+    return val;
   }
 
   RetTy visitMemSetInst(llvm::MemSetInst &i) {
@@ -343,8 +519,9 @@ public:
     if (!ptr || !val || !bytes)
       return error(i);
 
-    RETURN_IDENTIFIER(make_unique<Memset>(*ptr, *val, *bytes,
-                                          max(1u, i.getDestAlignment())));
+    return make_unique<Memset>(*ptr, *val, *bytes,
+                               i.getDestAlign().valueOrOne().value(),
+                               parse_fn_tailcall(i));
   }
 
   RetTy visitMemTransferInst(llvm::MemTransferInst &i) {
@@ -355,10 +532,11 @@ public:
     if (!dst || !src || !bytes)
       return error(i);
 
-    RETURN_IDENTIFIER(make_unique<Memcpy>(*dst, *src, *bytes,
-                                          max(1u, i.getDestAlignment()),
-                                          max(1u, i.getSourceAlignment()),
-                                          isa<llvm::MemMoveInst>(&i)));
+    return make_unique<Memcpy>(*dst, *src, *bytes,
+                               i.getDestAlign().valueOrOne().value(),
+                               i.getSourceAlign().valueOrOne().value(),
+                               isa<llvm::MemMoveInst>(&i),
+                               parse_fn_tailcall(i));
   }
 
   RetTy visitICmpInst(llvm::ICmpInst &i) {
@@ -378,48 +556,20 @@ public:
     default:
       UNREACHABLE();
     }
-    RETURN_IDENTIFIER(make_unique<ICmp>(*ty, value_name(i), cond, *a, *b));
+    return make_unique<ICmp>(*ty, value_name(i), cond, *a, *b,
+                             i.hasSameSign() ? ICmp::SameSign : ICmp::None);
   }
 
   RetTy visitFCmpInst(llvm::FCmpInst &i) {
     PARSE_BINOP();
-    FCmp::Cond cond;
-    switch (i.getPredicate()) {
-    case llvm::CmpInst::FCMP_OEQ:   cond = FCmp::OEQ; break;
-    case llvm::CmpInst::FCMP_OGT:   cond = FCmp::OGT; break;
-    case llvm::CmpInst::FCMP_OGE:   cond = FCmp::OGE; break;
-    case llvm::CmpInst::FCMP_OLT:   cond = FCmp::OLT; break;
-    case llvm::CmpInst::FCMP_OLE:   cond = FCmp::OLE; break;
-    case llvm::CmpInst::FCMP_ONE:   cond = FCmp::ONE; break;
-    case llvm::CmpInst::FCMP_ORD:   cond = FCmp::ORD; break;
-    case llvm::CmpInst::FCMP_UEQ:   cond = FCmp::UEQ; break;
-    case llvm::CmpInst::FCMP_UGT:   cond = FCmp::UGT; break;
-    case llvm::CmpInst::FCMP_UGE:   cond = FCmp::UGE; break;
-    case llvm::CmpInst::FCMP_ULT:   cond = FCmp::ULT; break;
-    case llvm::CmpInst::FCMP_ULE:   cond = FCmp::ULE; break;
-    case llvm::CmpInst::FCMP_UNE:   cond = FCmp::UNE; break;
-    case llvm::CmpInst::FCMP_UNO:   cond = FCmp::UNO; break;
-    case llvm::CmpInst::FCMP_TRUE: {
-      auto tru = get_operand(llvm::ConstantInt::getTrue(i.getType()));
-      RETURN_IDENTIFIER(make_unique<UnaryOp>(*ty, value_name(i), *tru,
-                                             UnaryOp::Copy));
-    }
-    case llvm::CmpInst::FCMP_FALSE: {
-      auto fals = get_operand(llvm::ConstantInt::getFalse(i.getType()));
-      RETURN_IDENTIFIER(make_unique<UnaryOp>(*ty, value_name(i), *fals,
-                                             UnaryOp::Copy));
-    }
-    default:
-      UNREACHABLE();
-    }
-    RETURN_IDENTIFIER(make_unique<FCmp>(*ty, value_name(i), cond, *a, *b,
-                                        parse_fmath(i)));
+    auto cond = parse_fcmp_cond(i.getPredicate());
+    return make_unique<FCmp>(*ty, value_name(i), cond, *a, *b, parse_fmath(i),
+                             parse_exceptions(i), false);
   }
 
   RetTy visitSelectInst(llvm::SelectInst &i) {
     PARSE_TRIOP();
-    RETURN_IDENTIFIER(make_unique<Select>(*ty, value_name(i), *a, *b, *c,
-                                          parse_fmath(i)));
+    return make_unique<Select>(*ty, value_name(i), *a, *b, *c, parse_fmath(i));
   }
 
   RetTy visitExtractValueInst(llvm::ExtractValueInst &i) {
@@ -433,12 +583,12 @@ public:
     auto *valty = &val->getType();
     for (auto idx : i.indices()) {
       auto *aty = valty->getAsAggregateType();
-      unsigned idx_with_paddings = aty->countPaddings(idx) + idx;
+      unsigned idx_with_paddings = aty->paddedIndex(idx);
       inst->addIdx(idx_with_paddings);
       valty = &aty->getChild(idx_with_paddings);
     }
 
-    RETURN_IDENTIFIER(move(inst));
+    return inst;
   }
 
   RetTy visitInsertValueInst(llvm::InsertValueInst &i) {
@@ -452,12 +602,12 @@ public:
 
     for (auto idx : i.indices()) {
       auto *aty = ty->getAsAggregateType();
-      unsigned idx_with_paddings = aty->countPaddings(idx) + idx;
+      unsigned idx_with_paddings = aty->paddedIndex(idx);
       inst->addIdx(idx_with_paddings);
       ty = &aty->getChild(idx_with_paddings);
     }
 
-    RETURN_IDENTIFIER(move(inst));
+    return inst;
   }
 
   RetTy visitAllocaInst(llvm::AllocaInst &i) {
@@ -472,14 +622,15 @@ public:
     }
 
     auto typesz = DL().getTypeAllocSize(i.getAllocatedType());
-    if (typesz.isScalable()) // TODO: scalable vectors not supported
+    // TODO: scalable alloca
+    if (typesz.isScalable())
       return error(i);
 
     auto size = make_intconst(typesz, 64);
     auto alloc = make_unique<Alloc>(*ty, value_name(i), *size, mul,
                       pref_alignment(i, i.getAllocatedType()));
-    allocs.emplace(&i, make_pair(alloc.get(), /*has lifetime.start?*/ false));
-    RETURN_IDENTIFIER(move(alloc));
+    allocs.emplace(&i, alloc.get());
+    return alloc;
   }
 
   RetTy visitGetElementPtrInst(llvm::GetElementPtrInst &i) {
@@ -488,11 +639,12 @@ public:
     if (!ty || !ptr)
       return error(i);
 
-    auto gep = make_unique<GEP>(*ty, value_name(i), *ptr, i.isInBounds());
+    auto gep =
+        make_unique<GEP>(*ty, value_name(i), *ptr, i.isInBounds(),
+                         i.hasNoUnsignedSignedWrap(), i.hasNoUnsignedWrap());
     auto gep_struct_ofs = [&i, this](llvm::StructType *sty, llvm::Value *ofs) {
       llvm::Value *vals[] = { llvm::ConstantInt::getFalse(i.getContext()), ofs };
-      return this->DL().getIndexedOffsetInType(sty,
-          llvm::makeArrayRef(vals, 2));
+      return this->DL().getIndexedOffsetInType(sty, { vals, 2 });
     };
 
     // reference: GEPOperator::accumulateConstantOffset()
@@ -507,7 +659,9 @@ public:
         auto ofs_ty = llvm::IntegerType::get(i.getContext(), 64);
 
         if (auto opvty = dyn_cast<llvm::VectorType>(opty)) {
-          assert(!isa<llvm::ScalableVectorType>(opvty));
+          // TODO: scalable splat struct indices
+          if (isa<llvm::ScalableVectorType>(opvty))
+            return error(i);
           vector<llvm::Constant *> offsets;
 
           for (unsigned i = 0; i < opvty->getElementCount().getKnownMinValue();
@@ -526,7 +680,7 @@ public:
           }
 
           auto ofs_vector = llvm::ConstantVector::get(
-              llvm::makeArrayRef(offsets.data(), offsets.size()));
+            { offsets.data(), offsets.size() });
           gep->addIdx(1, *get_operand(ofs_vector));
         } else {
           gep->addIdx(1, *make_intconst(
@@ -535,10 +689,10 @@ public:
         continue;
       }
 
-      gep->addIdx(DL().getTypeAllocSize(I.getIndexedType()).getKnownMinValue(),
-                  *op);
+      auto stride = I.getSequentialElementStride(DL());
+      gep->addIdx(stride.getKnownMinValue(), *op, stride.isScalable());
     }
-    RETURN_IDENTIFIER(move(gep));
+    return gep;
   }
 
   RetTy visitLoadInst(llvm::LoadInst &i) {
@@ -546,8 +700,8 @@ public:
     if (!i.isSimple())
       return error(i);
     PARSE_UNOP();
-    RETURN_IDENTIFIER(make_unique<Load>(*ty, value_name(i), *val,
-                                        alignment(i, i.getType())));
+    return
+      make_unique<Load>(*ty, value_name(i), *val, alignment(i, i.getType()));
   }
 
   RetTy visitStoreInst(llvm::StoreInst &i) {
@@ -558,8 +712,8 @@ public:
     auto ptr = get_operand(i.getPointerOperand());
     if (!val || !ptr)
       return error(i);
-    RETURN_IDENTIFIER(make_unique<Store>(*ptr, *val,
-                        alignment(i, i.getValueOperand()->getType())));
+    return make_unique<Store>(*ptr, *val,
+                              alignment(i, i.getValueOperand()->getType()));
   }
 
   RetTy visitPHINode(llvm::PHINode &i) {
@@ -567,23 +721,17 @@ public:
     if (!ty)
       return error(i);
 
-    auto phi = make_unique<Phi>(*ty, value_name(i));
-    for (unsigned idx = 0, e = i.getNumIncomingValues(); idx != e; ++idx) {
-      if (auto op = get_operand(i.getIncomingValue(idx))) {
-        phi->addValue(*op, value_name(*i.getIncomingBlock(idx)));
-      } else {
-        todo_phis.emplace_back(phi.get(), &i, idx);
-      }
-    }
-
-    RETURN_IDENTIFIER(move(phi));
+    auto phi = make_unique<Phi>(*ty, value_name(i), parse_fmath(i));
+    todo_phis.emplace_back(phi.get(), &i);
+    return phi;
   }
 
-  RetTy visitBranchInst(llvm::BranchInst &i) {
-    auto &dst_true = getBB(i.getSuccessor(0));
-    if (i.isUnconditional())
-      return make_unique<Branch>(dst_true);
+  RetTy visitUncondBrInst(llvm::UncondBrInst &i) {
+    return make_unique<Branch>(getBB(i.getSuccessor(0)));
+  }
 
+  RetTy visitCondBrInst(llvm::CondBrInst &i) {
+    auto &dst_true = getBB(i.getSuccessor(0));
     auto &dst_false = getBB(i.getSuccessor(1));
     auto cond = get_operand(i.getCondition());
     if (!cond)
@@ -615,99 +763,19 @@ public:
     if (!ty || !val)
       return error(i);
 
+    auto *Fn = i.getFunction();
+    if (Fn->hasRetAttribute(llvm::Attribute::Range))
+      val = handleRangeAttr(Fn->getRetAttribute(llvm::Attribute::Range), *val);
+
     return make_unique<Return>(*ty, *val);
   }
 
   RetTy visitUnreachableInst(llvm::UnreachableInst &i) {
-    auto fals = get_operand(llvm::ConstantInt::getFalse(i.getContext()));
-    return make_unique<Assume>(*fals, Assume::AndNonPoison);
-  }
-
-  enum LifetimeKind {
-    LIFETIME_START,
-    LIFETIME_START_FILLPOISON,
-    LIFETIME_FILLPOISON,
-    LIFETIME_FREE,
-    LIFETIME_NOP,
-    LIFETIME_UNKNOWN
-  };
-  LifetimeKind getLifetimeKind(llvm::IntrinsicInst &i) {
-    llvm::Value *Ptr = i.getOperand(1);
-
-    if (isa<llvm::UndefValue>(Ptr))
-      // lifetime with undef ptr is no-op
-      return LIFETIME_NOP;
-
-    llvm::SmallVector<const llvm::Value *> Objs;
-    llvm::getUnderlyingObjects(Ptr, Objs);
-
-    if (llvm::all_of(Objs, [this](const llvm::Value *V) {
-        // Stack coloring algorithm doesn't assign slots for global variables
-        // or objects passed as pointer arguments
-        return llvm::isa<llvm::Argument>(V) ||
-               llvm::isa<llvm::GlobalVariable>(V) ||
-               llvm::isAllocLikeFn(V, &TLI); }))
-      return LIFETIME_FILLPOISON;
-
-    Objs.clear();
-    // Restricted to ops without ptr offset changes only
-    Ptr = Ptr->stripPointerCasts();
-    if (auto *Sel = dyn_cast<llvm::SelectInst>(Ptr)) {
-      Objs.emplace_back(Sel->getTrueValue());
-      Objs.emplace_back(Sel->getFalseValue());
-    } else if (auto *Phi = dyn_cast<llvm::PHINode>(Ptr)) {
-      for (auto &U : Phi->incoming_values())
-        Objs.emplace_back(U.get());
-    } else
-      Objs.emplace_back(Ptr);
-
-    if (!llvm::all_of(Objs, [](const llvm::Value *V) {
-         return llvm::isa<llvm::AllocaInst>(V->stripPointerCasts()); })) {
-      // If it is gep(alloca, const) where const != 0, it is fillpoison.
-      // Since such pattern is rare, check the simplest case and just return
-      // unknown otherwise
-      if (Objs.size() == 1) {
-        const auto *GEPI = llvm::dyn_cast<llvm::GetElementPtrInst>(Objs[0]);
-        if (GEPI && llvm::isa<llvm::AllocaInst>(
-                            GEPI->getPointerOperand()->stripPointerCasts())) {
-          unsigned BitWidth = DL().getIndexTypeSizeInBits(GEPI->getType());
-          llvm::APInt Offset(BitWidth, 0);
-          if (GEPI->accumulateConstantOffset(DL(), Offset) &&
-              !Offset.isNullValue())
-            return LIFETIME_FILLPOISON;
-        }
-      }
-      return LIFETIME_UNKNOWN;
-    }
-
-    // Now, it is guaranteed that Ptr points to alloca with zero offset.
-
-    if (i.getIntrinsicID() == llvm::Intrinsic::lifetime_end)
-      // double free is okay
-      return LIFETIME_FREE;
-
-    // lifetime.start
-    bool needs_fillpoison = false;
-
-    for (const auto *V : Objs) {
-      auto *ai = cast<llvm::AllocaInst>(V);
-      auto itr = allocs.find(ai);
-      if (itr == allocs.end())
-        // AllocaInst isn't visited; it is in a loop.
-        return LIFETIME_UNKNOWN;
-
-      itr->second.first->markAsInitiallyDead();
-      if (itr->second.second) {
-        // it isn't the first lifetime.start; conservatively add fillpoison
-        // to correctly encode the precise semantics
-        needs_fillpoison = true;
-      }
-      itr->second.second = true;
-    }
-    return needs_fillpoison ? LIFETIME_START_FILLPOISON : LIFETIME_START;
+    return mkUnreach();
   }
 
   RetTy visitIntrinsicInst(llvm::IntrinsicInst &i) {
+    RetTy ret;
     switch (i.getIntrinsicID()) {
     case llvm::Intrinsic::assume:
     {
@@ -724,13 +792,22 @@ public:
             if (!av)
               return error(i);
 
-            BB->addInstr(
-              make_unique<Assume>(*av, Assume::WellDefined));
+            BB->addInstr(make_unique<Assume>(*av, Assume::WellDefined));
           }
-        } else if (name == "align") {
-          llvm::Value *ptr = bundle.Inputs[0].get();
+        }
+        else if (name == "dereferenceable") {
+          auto *ptr   = get_operand(bundle.Inputs[0].get());
+          auto *bytes = get_operand(bundle.Inputs[1].get());
+          if (!ptr || !bytes)
+            return error(i);
+
+          BB->addInstr(make_unique<Assume>(vector<Value*>{ptr, bytes},
+                                           Assume::Dereferenceable));
+        }
+        else if (name == "align") {
+          auto *aptr         = get_operand(bundle.Inputs[0].get());
           llvm::Value *align = bundle.Inputs[1].get();
-          auto *aptr = get_operand(ptr), *aalign = get_operand(align);
+          auto *aalign       = get_operand(align);
           if (!aptr || !aalign || align->getType()->getIntegerBitWidth() > 64)
             return error(i);
 
@@ -738,24 +815,26 @@ public:
             assert(bundle.Inputs.size() == 3);
             auto gep = make_unique<GEP>(
                 aptr->getType(),
-                "#align_adjustedptr" + to_string(alignopbundle_idx++),
-                *aptr, false);
+                "%#align_adjustedptr" + to_string(alignopbundle_idx++),
+                *aptr, false, false, false);
             gep->addIdx(-1ull, *get_operand(bundle.Inputs[2].get()));
 
             aptr = gep.get();
-            BB->addInstr(move(gep));
+            BB->addInstr(std::move(gep));
           }
 
-          vector<Value *> args = {aptr, aalign};
-          BB->addInstr(make_unique<Assume>(move(args), Assume::Align));
-        } else if (name == "nonnull") {
-          llvm::Value *ptr = bundle.Inputs[0].get();
-          auto *aptr = get_operand(ptr);
-          if (!aptr)
+          BB->addInstr(make_unique<Assume>(vector<Value*>{aptr, aalign},
+                                           Assume::Align));
+        }
+        else if (name == "nonnull") {
+          auto *ptr = get_operand(bundle.Inputs[0].get());
+          if (!ptr)
             return error(i);
 
-          BB->addInstr(
-            make_unique<Assume>(*aptr, Assume::NonNull));
+          BB->addInstr(make_unique<Assume>(*ptr, Assume::NonNull));
+        }
+        else if (name == "cold" || name == "ignore") {
+          // Not relevant for correctness
         } else {
           return error(i);
         }
@@ -782,8 +861,15 @@ public:
     case llvm::Intrinsic::smin:
     case llvm::Intrinsic::smax:
     case llvm::Intrinsic::abs:
-    {
+    case llvm::Intrinsic::ucmp:
+    case llvm::Intrinsic::scmp:
+    case llvm::Intrinsic::clmul:
+    case llvm::Intrinsic::pext:
+    case llvm::Intrinsic::pdep:
+    case llvm::Intrinsic::umulh:
+    case llvm::Intrinsic::smulh: {
       PARSE_BINOP();
+      addNoundefAssumes(i, {a, b});
       BinOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::sadd_with_overflow: op=BinOp::SAdd_Overflow; break;
@@ -805,47 +891,43 @@ public:
       case llvm::Intrinsic::smin:     op = BinOp::SMin; break;
       case llvm::Intrinsic::smax:     op = BinOp::SMax; break;
       case llvm::Intrinsic::abs:      op = BinOp::Abs; break;
-      default:
-        UNREACHABLE();
+      case llvm::Intrinsic::ucmp:     op = BinOp::UCmp; break;
+      case llvm::Intrinsic::scmp:     op = BinOp::SCmp; break;
+      case llvm::Intrinsic::clmul:    op = BinOp::Clmul; break;
+      case llvm::Intrinsic::pext:     op = BinOp::PExt; break;
+      case llvm::Intrinsic::pdep:     op = BinOp::PDep; break;
+      case llvm::Intrinsic::umulh:    op = BinOp::UMulH; break;
+      case llvm::Intrinsic::smulh:    op = BinOp::SMulH; break;
+      default: UNREACHABLE();
       }
-      RETURN_IDENTIFIER(make_unique<BinOp>(*ty, value_name(i), *a, *b, op));
+      ret = make_unique<BinOp>(*ty, value_name(i), *a, *b, op);
+      break;
     }
     case llvm::Intrinsic::bitreverse:
     case llvm::Intrinsic::bswap:
-    case llvm::Intrinsic::ceil:
     case llvm::Intrinsic::ctpop:
+    case llvm::Intrinsic::arithmetic_fence:
     case llvm::Intrinsic::expect:
     case llvm::Intrinsic::expect_with_probability:
-    case llvm::Intrinsic::fabs:
-    case llvm::Intrinsic::floor:
     case llvm::Intrinsic::is_constant:
-    //case llvm::Intrinsic::isnan:
-    case llvm::Intrinsic::round:
-    case llvm::Intrinsic::roundeven:
-    case llvm::Intrinsic::sqrt:
-    case llvm::Intrinsic::trunc: {
+    case llvm::Intrinsic::riscv_orc_b: {
       PARSE_UNOP();
+      addNoundefAssumes(i, {val});
       UnaryOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::bitreverse:  op = UnaryOp::BitReverse; break;
       case llvm::Intrinsic::bswap:       op = UnaryOp::BSwap; break;
-      case llvm::Intrinsic::ceil:        op = UnaryOp::Ceil; break;
       case llvm::Intrinsic::ctpop:       op = UnaryOp::Ctpop; break;
+      case llvm::Intrinsic::arithmetic_fence:
       case llvm::Intrinsic::expect:
       case llvm::Intrinsic::expect_with_probability:
         op = UnaryOp::Copy; break;
-      case llvm::Intrinsic::fabs:        op = UnaryOp::FAbs; break;
-      case llvm::Intrinsic::floor:       op = UnaryOp::Floor; break;
       case llvm::Intrinsic::is_constant: op = UnaryOp::IsConstant; break;
-      ///case llvm::Intrinsic::isnan:       op = UnaryOp::IsNaN; break;
-      case llvm::Intrinsic::round:       op = UnaryOp::Round; break;
-      case llvm::Intrinsic::roundeven:   op = UnaryOp::RoundEven; break;
-      case llvm::Intrinsic::sqrt:        op = UnaryOp::Sqrt; break;
-      case llvm::Intrinsic::trunc:       op = UnaryOp::Trunc; break;
+      case llvm::Intrinsic::riscv_orc_b: op = UnaryOp::OrcB; break;
       default: UNREACHABLE();
       }
-      RETURN_IDENTIFIER(make_unique<UnaryOp>(*ty, value_name(i), *val, op,
-                                             parse_fmath(i)));
+      ret = make_unique<UnaryOp>(*ty, value_name(i), *val, op);
+      break;
     }
     case llvm::Intrinsic::vector_reduce_add:
     case llvm::Intrinsic::vector_reduce_mul:
@@ -857,6 +939,7 @@ public:
     case llvm::Intrinsic::vector_reduce_umax:
     case llvm::Intrinsic::vector_reduce_umin: {
       PARSE_UNOP();
+      addNoundefAssumes(i, {val});
       UnaryReductionOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::vector_reduce_add: op = UnaryReductionOp::Add; break;
@@ -870,210 +953,740 @@ public:
       case llvm::Intrinsic::vector_reduce_umin: op = UnaryReductionOp::UMin; break;
       default: UNREACHABLE();
       }
-      RETURN_IDENTIFIER(
-        make_unique<UnaryReductionOp>(*ty, value_name(i), *val, op));
+      ret = make_unique<UnaryReductionOp>(*ty, value_name(i), *val, op);
+      break;
+    }
+    case llvm::Intrinsic::vector_reduce_fmin:
+    case llvm::Intrinsic::vector_reduce_fmax:
+    case llvm::Intrinsic::vector_reduce_fminimum:
+    case llvm::Intrinsic::vector_reduce_fmaximum:
+    case llvm::Intrinsic::vector_reduce_fminimumnum:
+    case llvm::Intrinsic::vector_reduce_fmaximumnum: {
+      PARSE_UNOP();
+      addNoundefAssumes(i, {val});
+      FpUnaryReductionOp::Op op;
+      switch (i.getIntrinsicID()) {
+      case llvm::Intrinsic::vector_reduce_fmin:     op = FpUnaryReductionOp::FMin; break;
+      case llvm::Intrinsic::vector_reduce_fmax:     op = FpUnaryReductionOp::FMax; break;
+      case llvm::Intrinsic::vector_reduce_fminimum: op = FpUnaryReductionOp::FMinimum; break;
+      case llvm::Intrinsic::vector_reduce_fmaximum: op = FpUnaryReductionOp::FMaximum; break;
+      case llvm::Intrinsic::vector_reduce_fminimumnum:
+        op = FpUnaryReductionOp::FMinimumnum;
+        break;
+      case llvm::Intrinsic::vector_reduce_fmaximumnum:
+        op = FpUnaryReductionOp::FMaximumnum;
+        break;
+      default: UNREACHABLE();
+      }
+      ret = make_unique<FpUnaryReductionOp>(*ty, value_name(i), *val, op,
+                                            parse_fmath(i), parse_rounding(i),
+                                            parse_exceptions(i));
+      break;
     }
     case llvm::Intrinsic::fshl:
     case llvm::Intrinsic::fshr:
-    case llvm::Intrinsic::fma:
+    case llvm::Intrinsic::smul_fix:
+    case llvm::Intrinsic::umul_fix:
+    case llvm::Intrinsic::smul_fix_sat:
+    case llvm::Intrinsic::umul_fix_sat:
+    case llvm::Intrinsic::objectsize:
     {
       PARSE_TRIOP();
+      addNoundefAssumes(i, {a, b, c});
       TernaryOp::Op op;
       switch (i.getIntrinsicID()) {
-      case llvm::Intrinsic::fshl: op = TernaryOp::FShl; break;
-      case llvm::Intrinsic::fshr: op = TernaryOp::FShr; break;
-      case llvm::Intrinsic::fma:  op = TernaryOp::FMA; break;
+      case llvm::Intrinsic::fshl:         op = TernaryOp::FShl; break;
+      case llvm::Intrinsic::fshr:         op = TernaryOp::FShr; break;
+      case llvm::Intrinsic::smul_fix:     op = TernaryOp::SMulFix; break;
+      case llvm::Intrinsic::umul_fix:     op = TernaryOp::UMulFix; break;
+      case llvm::Intrinsic::smul_fix_sat: op = TernaryOp::SMulFixSat; break;
+      case llvm::Intrinsic::umul_fix_sat: op = TernaryOp::UMulFixSat; break;
+      case llvm::Intrinsic::objectsize:   op = TernaryOp::ObjectSize; break;
       default: UNREACHABLE();
       }
-      RETURN_IDENTIFIER(make_unique<TernaryOp>(*ty, value_name(i), *a, *b, *c,
-                                               op, parse_fmath(i)));
+      ret = make_unique<TernaryOp>(*ty, value_name(i), *a, *b, *c, op);
+      break;
     }
+    case llvm::Intrinsic::fma:
+    case llvm::Intrinsic::fmuladd:
+    case llvm::Intrinsic::experimental_constrained_fma:
+    case llvm::Intrinsic::experimental_constrained_fmuladd:
+    {
+      PARSE_TRIOP();
+      addNoundefAssumes(i, {a, b, c});
+      FpTernaryOp::Op op;
+      switch (i.getIntrinsicID()) {
+      case llvm::Intrinsic::fma:
+      case llvm::Intrinsic::experimental_constrained_fma:     op = FpTernaryOp::FMA; break;
+      case llvm::Intrinsic::fmuladd:
+      case llvm::Intrinsic::experimental_constrained_fmuladd: op = FpTernaryOp::MulAdd; break;
+      default: UNREACHABLE();
+      }
+      ret = make_unique<FpTernaryOp>(*ty, value_name(i), *a, *b, *c, op,
+                                     parse_fmath(i), parse_rounding(i),
+                                     parse_exceptions(i), is_constrained(i));
+      break;
+    }
+    case llvm::Intrinsic::copysign:
     case llvm::Intrinsic::minnum:
     case llvm::Intrinsic::maxnum:
     case llvm::Intrinsic::minimum:
     case llvm::Intrinsic::maximum:
+    case llvm::Intrinsic::minimumnum:
+    case llvm::Intrinsic::maximumnum:
+    case llvm::Intrinsic::experimental_constrained_fadd:
+    case llvm::Intrinsic::experimental_constrained_fsub:
+    case llvm::Intrinsic::experimental_constrained_fmul:
+    case llvm::Intrinsic::experimental_constrained_fdiv:
+    case llvm::Intrinsic::experimental_constrained_minnum:
+    case llvm::Intrinsic::experimental_constrained_maxnum:
+    case llvm::Intrinsic::experimental_constrained_minimum:
+    case llvm::Intrinsic::experimental_constrained_maximum:
     {
       PARSE_BINOP();
-      BinOp::Op op;
+      addNoundefAssumes(i, {a, b});
+      FpBinOp::Op op;
       switch (i.getIntrinsicID()) {
-      case llvm::Intrinsic::minnum:   op = BinOp::FMin; break;
-      case llvm::Intrinsic::maxnum:   op = BinOp::FMax; break;
-      case llvm::Intrinsic::minimum:  op = BinOp::FMinimum; break;
-      case llvm::Intrinsic::maximum:  op = BinOp::FMaximum; break;
+      case llvm::Intrinsic::copysign:                         op = FpBinOp::CopySign; break;
+      case llvm::Intrinsic::minnum:
+      case llvm::Intrinsic::experimental_constrained_minnum:  op = FpBinOp::FMinnum; break;
+      case llvm::Intrinsic::maxnum:
+      case llvm::Intrinsic::experimental_constrained_maxnum:  op = FpBinOp::FMaxnum; break;
+      case llvm::Intrinsic::minimum:
+      case llvm::Intrinsic::experimental_constrained_minimum: op = FpBinOp::FMinimum; break;
+      case llvm::Intrinsic::maximum:
+      case llvm::Intrinsic::experimental_constrained_maximum: op = FpBinOp::FMaximum; break;
+      case llvm::Intrinsic::minimumnum:                       op = FpBinOp::FMinimumnum; break;
+      case llvm::Intrinsic::maximumnum:                       op = FpBinOp::FMaximumnum; break;
+      case llvm::Intrinsic::experimental_constrained_fadd:    op = FpBinOp::FAdd; break;
+      case llvm::Intrinsic::experimental_constrained_fsub:    op = FpBinOp::FSub; break;
+      case llvm::Intrinsic::experimental_constrained_fmul:    op = FpBinOp::FMul; break;
+      case llvm::Intrinsic::experimental_constrained_fdiv:    op = FpBinOp::FDiv; break;
       default: UNREACHABLE();
       }
-      RETURN_IDENTIFIER(make_unique<BinOp>(*ty, value_name(i), *a, *b,
-                                           op, BinOp::None, parse_fmath(i)));
+      ret = make_unique<FpBinOp>(*ty, value_name(i), *a, *b, op, parse_fmath(i),
+                                 parse_rounding(i), parse_exceptions(i),
+                                 is_constrained(i));
+      break;
+    }
+    case llvm::Intrinsic::canonicalize:
+    case llvm::Intrinsic::fabs:
+    case llvm::Intrinsic::ceil:
+    case llvm::Intrinsic::experimental_constrained_ceil:
+    case llvm::Intrinsic::floor:
+    case llvm::Intrinsic::experimental_constrained_floor:
+    case llvm::Intrinsic::rint:
+    case llvm::Intrinsic::experimental_constrained_rint:
+    case llvm::Intrinsic::nearbyint:
+    case llvm::Intrinsic::experimental_constrained_nearbyint:
+    case llvm::Intrinsic::round:
+    case llvm::Intrinsic::experimental_constrained_round:
+    case llvm::Intrinsic::roundeven:
+    case llvm::Intrinsic::experimental_constrained_roundeven:
+    case llvm::Intrinsic::sqrt:
+    case llvm::Intrinsic::experimental_constrained_sqrt:
+    case llvm::Intrinsic::trunc:
+    case llvm::Intrinsic::experimental_constrained_trunc:
+    {
+      PARSE_UNOP();
+      addNoundefAssumes(i, {val});
+      FpUnaryOp::Op op;
+      switch (i.getIntrinsicID()) {
+      case llvm::Intrinsic::canonicalize:                       op = FpUnaryOp::Canonicalize; break;
+      case llvm::Intrinsic::fabs:                               op = FpUnaryOp::FAbs; break;
+      case llvm::Intrinsic::ceil:
+      case llvm::Intrinsic::experimental_constrained_ceil:      op = FpUnaryOp::Ceil; break;
+      case llvm::Intrinsic::floor:
+      case llvm::Intrinsic::experimental_constrained_floor:     op = FpUnaryOp::Floor; break;
+      case llvm::Intrinsic::rint:
+      case llvm::Intrinsic::experimental_constrained_rint:      op = FpUnaryOp::RInt; break;
+      case llvm::Intrinsic::nearbyint:
+      case llvm::Intrinsic::experimental_constrained_nearbyint: op = FpUnaryOp::NearbyInt; break;
+      case llvm::Intrinsic::round:
+      case llvm::Intrinsic::experimental_constrained_round:     op = FpUnaryOp::Round; break;
+      case llvm::Intrinsic::roundeven:
+      case llvm::Intrinsic::experimental_constrained_roundeven: op = FpUnaryOp::RoundEven; break;
+      case llvm::Intrinsic::sqrt:
+      case llvm::Intrinsic::experimental_constrained_sqrt:      op = FpUnaryOp::Sqrt; break;
+      case llvm::Intrinsic::trunc:
+      case llvm::Intrinsic::experimental_constrained_trunc:     op = FpUnaryOp::Trunc; break;
+      default: UNREACHABLE();
+      }
+      ret = make_unique<FpUnaryOp>(*ty, value_name(i), *val, op, parse_fmath(i),
+                                   parse_rounding(i), parse_exceptions(i),
+                                   is_constrained(i));
+      break;
+    }
+    case llvm::Intrinsic::frexp:
+    {
+      PARSE_UNOP();
+      addNoundefAssumes(i, {val});
+      FpUnaryOpVerticalZip::Op op;
+      switch (i.getIntrinsicID()) {
+      case llvm::Intrinsic::frexp: op = FpUnaryOpVerticalZip::FrExp; break;
+      default: UNREACHABLE();
+      }
+      ret = make_unique<FpUnaryOpVerticalZip>(*ty, value_name(i), *val, op);
+      break;
+    }
+    case llvm::Intrinsic::experimental_constrained_sitofp:
+    case llvm::Intrinsic::experimental_constrained_uitofp:
+    case llvm::Intrinsic::experimental_constrained_fptosi:
+    case llvm::Intrinsic::experimental_constrained_fptoui:
+    case llvm::Intrinsic::experimental_constrained_fpext:
+    case llvm::Intrinsic::fptrunc_round:
+    case llvm::Intrinsic::experimental_constrained_fptrunc:
+    case llvm::Intrinsic::lrint:
+    case llvm::Intrinsic::experimental_constrained_lrint:
+    case llvm::Intrinsic::llrint:
+    case llvm::Intrinsic::experimental_constrained_llrint:
+    case llvm::Intrinsic::lround:
+    case llvm::Intrinsic::experimental_constrained_lround:
+    case llvm::Intrinsic::llround:
+    case llvm::Intrinsic::experimental_constrained_llround:
+    case llvm::Intrinsic::fptoui_sat:
+    case llvm::Intrinsic::fptosi_sat:
+    {
+      PARSE_UNOP();
+      addNoundefAssumes(i, {val});
+      FpConversionOp::Op op;
+      switch (i.getIntrinsicID()) {
+      case llvm::Intrinsic::experimental_constrained_sitofp:  op = FpConversionOp::SIntToFP; break;
+      case llvm::Intrinsic::experimental_constrained_uitofp:  op = FpConversionOp::UIntToFP; break;
+      case llvm::Intrinsic::experimental_constrained_fptosi:  op = FpConversionOp::FPToSInt; break;
+      case llvm::Intrinsic::experimental_constrained_fptoui:  op = FpConversionOp::FPToUInt; break;
+      case llvm::Intrinsic::experimental_constrained_fpext:   op = FpConversionOp::FPExt; break;
+      case llvm::Intrinsic::fptrunc_round:
+      case llvm::Intrinsic::experimental_constrained_fptrunc: op = FpConversionOp::FPTrunc; break;
+      case llvm::Intrinsic::lrint:
+      case llvm::Intrinsic::experimental_constrained_lrint:
+      case llvm::Intrinsic::llrint:
+      case llvm::Intrinsic::experimental_constrained_llrint:  op = FpConversionOp::LRInt; break;
+      case llvm::Intrinsic::lround:
+      case llvm::Intrinsic::experimental_constrained_lround:
+      case llvm::Intrinsic::llround:
+      case llvm::Intrinsic::experimental_constrained_llround: op = FpConversionOp::LRound; break;
+      case llvm::Intrinsic::fptosi_sat:                       op = FpConversionOp::FPToSInt_Sat; break;
+      case llvm::Intrinsic::fptoui_sat:                       op = FpConversionOp::FPToUInt_Sat; break;
+      default: UNREACHABLE();
+      }
+      ret = make_unique<FpConversionOp>(*ty, value_name(i), *val, op,
+                                        parse_rounding(i), parse_exceptions(i),
+                                        FpConversionOp::None, parse_fmath(i),
+                                        is_constrained(i));
+      break;
+    }
+    case llvm::Intrinsic::experimental_constrained_fcmp:
+    case llvm::Intrinsic::experimental_constrained_fcmps:
+    {
+      PARSE_BINOP();
+      addNoundefAssumes(i, {a, b});
+      auto *fcmp = cast<llvm::ConstrainedFPCmpIntrinsic>(&i);
+      auto cond = parse_fcmp_cond(fcmp->getPredicate());
+      ret = make_unique<FCmp>(*ty, value_name(i), cond, *a, *b, FastMathFlags(),
+                              parse_exceptions(i), fcmp->isSignaling(),
+                              is_constrained(i));
+      break;
+    }
+    case llvm::Intrinsic::is_fpclass:
+    {
+      PARSE_BINOP();
+      addNoundefAssumes(i, {a, b});
+      TestOp::Op op;
+      switch (i.getIntrinsicID()) {
+      case llvm::Intrinsic::is_fpclass: op = TestOp::Is_FPClass; break;
+      default: UNREACHABLE();
+      }
+      ret = make_unique<TestOp>(*ty, value_name(i), *a, *b, op);
+      break;
     }
     case llvm::Intrinsic::lifetime_start:
     case llvm::Intrinsic::lifetime_end:
     {
-      PARSE_BINOP();
-      switch(getLifetimeKind(i)) {
-      case LIFETIME_START:
-        RETURN_IDENTIFIER(make_unique<StartLifetime>(*b));
-      case LIFETIME_START_FILLPOISON:
-        BB->addInstr(make_unique<StartLifetime>(*b));
-        RETURN_IDENTIFIER(make_unique<FillPoison>(*b));
-      case LIFETIME_FREE:
-        RETURN_IDENTIFIER(make_unique<Free>(*b, false));
-      case LIFETIME_FILLPOISON:
-        RETURN_IDENTIFIER(make_unique<FillPoison>(*b));
-      case LIFETIME_NOP:
+      PARSE_UNOP();
+      addNoundefAssumes(i, {val});
+      if (isa<llvm::PoisonValue>(i.getOperand(1)))
         return NOP(i);
-      case LIFETIME_UNKNOWN:
-        return error(i);
-      }
+      if (i.getIntrinsicID() == llvm::Intrinsic::lifetime_end)
+        return make_unique<EndLifetime>(*val);
+
+      vector<llvm::Value*> todo = { i.getOperand(0) };
+      unordered_set<llvm::Value*> seen;
+      do {
+        auto Ptr = todo.back()->stripPointerCasts();
+        todo.pop_back();
+        if (!seen.emplace(Ptr).second)
+          continue;
+
+        if (auto *Sel = dyn_cast<llvm::SelectInst>(Ptr)) {
+          todo.emplace_back(Sel->getTrueValue());
+          todo.emplace_back(Sel->getFalseValue());
+        } else if (auto *Phi = dyn_cast<llvm::PHINode>(Ptr)) {
+          for (auto &U : Phi->incoming_values())
+            todo.emplace_back(U.get());
+        } else if (auto *alloca = dyn_cast<llvm::AllocaInst>(Ptr)) {
+          auto it = allocs.find(alloca);
+          if (it != allocs.end())
+            it->second->markAsInitiallyDead();
+        }
+      } while (!todo.empty());
+
+      return make_unique<StartLifetime>(*val);
+    }
+    case llvm::Intrinsic::ptrmask:
+    {
+      PARSE_BINOP();
+      addNoundefAssumes(i, {a, b});
+      ret = make_unique<PtrMask>(*ty, value_name(i), *a, *b);
+      break;
     }
     case llvm::Intrinsic::sideeffect: {
       FnAttrs attrs;
-      attrs.set(FnAttrs::InaccessibleMemOnly);
+      parse_fn_attrs(i, attrs);
       attrs.set(FnAttrs::WillReturn);
       attrs.set(FnAttrs::NoThrow);
-      return make_unique<FnCall>(Type::voidTy, "", "#sideeffect", move(attrs));
+      return
+        make_unique<FnCall>(Type::voidTy, "", "#sideeffect", std::move(attrs));
     }
     case llvm::Intrinsic::trap: {
       FnAttrs attrs;
+      parse_fn_attrs(i, attrs);
       attrs.set(FnAttrs::NoReturn);
       attrs.set(FnAttrs::NoThrow);
-      return make_unique<FnCall>(Type::voidTy, "", "#trap", move(attrs));
+      attrs.mem.setCanOnlyWrite(MemoryAccess::Inaccessible);
+      return make_unique<FnCall>(Type::voidTy, "", "#trap", std::move(attrs));
     }
     case llvm::Intrinsic::vastart: {
       PARSE_UNOP();
+      addNoundefAssumes(i, {val});
       return make_unique<VaStart>(*val);
     }
     case llvm::Intrinsic::vaend: {
       PARSE_UNOP();
+      addNoundefAssumes(i, {val});
       return make_unique<VaEnd>(*val);
     }
     case llvm::Intrinsic::vacopy: {
       PARSE_BINOP();
+      addNoundefAssumes(i, {a, b});
       return make_unique<VaCopy>(*a, *b);
+    }
+    case llvm::Intrinsic::vscale: {
+      auto ty = llvm_type2alive(i.getType());
+      if (!ty)
+        return error(i);
+      auto vscale = make_unique<VScaleConst>(*ty);
+      auto *val = vscale.get();
+      alive_fn->addConstant(std::move(vscale));
+      ret = make_unique<UnaryOp>(*ty, value_name(i), *val, UnaryOp::Copy);
+      break;
+    }
+    case llvm::Intrinsic::vector_interleave2:
+    case llvm::Intrinsic::vector_interleave3:
+    case llvm::Intrinsic::vector_interleave4:
+    case llvm::Intrinsic::vector_interleave5:
+    case llvm::Intrinsic::vector_interleave6:
+    case llvm::Intrinsic::vector_interleave7:
+    case llvm::Intrinsic::vector_interleave8:
+    case llvm::Intrinsic::vector_deinterleave2:
+    case llvm::Intrinsic::vector_deinterleave3:
+    case llvm::Intrinsic::vector_deinterleave4:
+    case llvm::Intrinsic::vector_deinterleave5:
+    case llvm::Intrinsic::vector_deinterleave6:
+    case llvm::Intrinsic::vector_deinterleave7:
+    case llvm::Intrinsic::vector_deinterleave8: {
+      auto id = i.getIntrinsicID();
+      unsigned factor = llvm::getInterleaveIntrinsicFactor(id);
+      auto op = VectorInterleave::Interleave;
+      if (factor == 0) {
+        factor = llvm::getDeinterleaveIntrinsicFactor(id);
+        op = VectorInterleave::Deinterleave;
+      }
+      assert(factor >= 2);
+
+      auto ty = llvm_type2alive(i.getType());
+      if (!ty)
+        return error(i);
+      vector<Value*> args;
+      for (auto &arg : i.args()) {
+        auto *a = get_operand(arg);
+        if (!a)
+          return error(i);
+        args.emplace_back(a);
+      }
+      for (unsigned idx = 0; idx < args.size(); ++idx) {
+        if (i.paramHasAttr(idx, llvm::Attribute::NoUndef))
+          BB->addInstr(make_unique<Assume>(*args[idx], Assume::WellDefined));
+      }
+      return make_unique<VectorInterleave>(*ty, value_name(i), std::move(args),
+                                           factor, op);
+    }
+    case llvm::Intrinsic::vector_reverse: {
+      PARSE_UNOP();
+      ret = make_unique<ShuffleVector>(*ty, value_name(i), *val, *val,
+                                       vector<unsigned>(), true);
+      break;
+    }
+    case llvm::Intrinsic::vector_splice_left:
+    case llvm::Intrinsic::vector_splice_right: {
+      PARSE_TRIOP();
+      auto dir = i.getIntrinsicID() == llvm::Intrinsic::vector_splice_left
+                   ? VectorSplice::Left : VectorSplice::Right;
+      ret = make_unique<VectorSplice>(*ty, value_name(i), *a, *b, *c, dir);
+      break;
+    }
+    case llvm::Intrinsic::vp_merge: {
+      PARSE_QUADOP();
+      addNoundefAssumes(i, {a, b, c, d});
+      auto mask = make_unique<VPMask>(a->getType(), value_name(i) + "#mask",
+                                      *a, *d);
+      ret = make_unique<Select>(*ty, value_name(i), *mask, *b, *c,
+                                parse_fmath(i));
+      BB->addInstr(std::move(mask));
+      break;
     }
 
     // do nothing intrinsics
-    case llvm::Intrinsic::dbg_addr:
     case llvm::Intrinsic::dbg_declare:
     case llvm::Intrinsic::dbg_label:
     case llvm::Intrinsic::dbg_value:
     case llvm::Intrinsic::donothing:
+    case llvm::Intrinsic::fake_use:
     case llvm::Intrinsic::instrprof_increment:
     case llvm::Intrinsic::instrprof_increment_step:
     case llvm::Intrinsic::instrprof_value_profile:
     case llvm::Intrinsic::prefetch:
       return NOP(i);
 
+      // Intel X86 intrinsics
+#define PROCESS(NAME, A, B, C, D, E, F) case llvm::Intrinsic::NAME:
+#include "ir/x86_intrinsics_binop.inc"
+#undef PROCESS
+      {
+        PARSE_BINOP();
+        addNoundefAssumes(i, {a, b});
+        X86IntrinBinOp::Op op;
+        switch (i.getIntrinsicID()) {
+#define PROCESS(NAME, A, B, C, D, E, F)                                        \
+  case llvm::Intrinsic::NAME:                                                  \
+    op = X86IntrinBinOp::NAME;                                                 \
+    break;
+#include "ir/x86_intrinsics_binop.inc"
+#undef PROCESS
+        default:
+          UNREACHABLE();
+        }
+        return make_unique<X86IntrinBinOp>(*ty, value_name(i), *a, *b, op);
+      }
+
+#define PROCESS(NAME, A, B, C, D, E, F, G, H) case llvm::Intrinsic::NAME:
+#include "ir/x86_intrinsics_terop.inc"
+#undef PROCESS
+      {
+        PARSE_TRIOP();
+        addNoundefAssumes(i, {a, b, c});
+        X86IntrinTerOp::Op op;
+        switch (i.getIntrinsicID()) {
+#define PROCESS(NAME, A, B, C, D, E, F, G, H)                                  \
+  case llvm::Intrinsic::NAME:                                                  \
+    op = X86IntrinTerOp::NAME;                                                 \
+    break;
+#include "ir/x86_intrinsics_terop.inc"
+#undef PROCESS
+        default:
+          UNREACHABLE();
+        }
+        return make_unique<X86IntrinTerOp>(*ty, value_name(i), *a, *b, *c, op);
+      }
+
+#define PROCESS(NAME) case llvm::Intrinsic::NAME:
+#include "ir/x86_intrinsics_quadop.inc"
+#undef PROCESS
+      {
+        PARSE_QUADOP();
+        addNoundefAssumes(i, {a, b, c, d});
+        X86IntrinQuadOp::Op op;
+        switch (i.getIntrinsicID()) {
+#define PROCESS(NAME)                                                          \
+  case llvm::Intrinsic::NAME:                                                  \
+    op = X86IntrinQuadOp::NAME;                                                \
+    break;
+#include "ir/x86_intrinsics_quadop.inc"
+#undef PROCESS
+        default:
+          UNREACHABLE();
+        }
+        return
+          make_unique<X86IntrinQuadOp>(*ty, value_name(i), *a, *b, *c, *d, op);
+      }
+
     default:
       break;
+    }
+    if (ret) {
+      FnAttrs attrs;
+      parse_fn_attrs(i, attrs);
+      if (i.hasRetAttr(llvm::Attribute::Range)) {
+        auto &ptr = *ret;
+        BB->addInstr(std::move(ret));
+        ret =
+            handleRangeAttrNoInsert(i.getRetAttr(llvm::Attribute::Range), ptr);
+      }
+      add_identifier(i, *ret.get());
+      if (attrs.has(FnAttrs::NoUndef)) {
+        auto &ptr = *ret;
+        BB->addInstr(std::move(ret));
+        return make_unique<Assume>(ptr, Assume::WellDefined);
+      }
+      return ret;
     }
     return visitCallInst(i, true);
   }
 
   RetTy visitExtractElementInst(llvm::ExtractElementInst &i) {
     PARSE_BINOP();
-    RETURN_IDENTIFIER(make_unique<ExtractElement>(*ty, value_name(i), *a, *b));
+    return make_unique<ExtractElement>(*ty, value_name(i), *a, *b);
   }
 
   RetTy visitInsertElementInst(llvm::InsertElementInst &i) {
     PARSE_TRIOP();
-    RETURN_IDENTIFIER(make_unique<InsertElement>(*ty, value_name(i), *a, *b,
-                                                 *c));
+    return make_unique<InsertElement>(*ty, value_name(i), *a, *b, *c);
   }
 
   RetTy visitShuffleVectorInst(llvm::ShuffleVectorInst &i) {
     PARSE_BINOP();
-    vector<unsigned> mask;
-    for (auto m : i.getShuffleMask())
-      mask.push_back(m);
-    RETURN_IDENTIFIER(make_unique<ShuffleVector>(*ty, value_name(i), *a, *b,
-                                                 move(mask)));
+    auto sm = i.getShuffleMask();
+    vector<unsigned> mask(sm.begin(), sm.end());
+    return
+      make_unique<ShuffleVector>(*ty, value_name(i), *a, *b, std::move(mask));
   }
 
   RetTy visitVAArg(llvm::VAArgInst &i) {
     PARSE_UNOP();
-    RETURN_IDENTIFIER(make_unique<VaArg>(*ty, value_name(i), *val));
+    return make_unique<VaArg>(*ty, value_name(i), *val);
   }
 
   RetTy visitInstruction(llvm::Instruction &i) { return error(i); }
 
-  RetTy error(llvm::Instruction &i) {
-    *out << "ERROR: Unsupported instruction: " << i << '\n';
+  template <typename RetType = RetTy>
+  RetType error(llvm::Instruction &i) {
+    if (hit_limits)
+      return {};
+    stringstream ss;
+    ss << i;
+
+    *out << "ERROR: Unsupported instruction: "
+         << string_view(std::move(ss).str()).substr(0, 80) << '\n';
     return {};
   }
+
   RetTy errorAttr(const llvm::Attribute &attr) {
     *out << "ERROR: Unsupported attribute: " << attr.getAsString() << '\n';
     return {};
   }
 
-  bool handleMetadata(llvm::Instruction &llvm_i, Instr &i) {
+  bool handleMetadata(Function &Fn, llvm::Instruction &llvm_i, Instr *i) {
     llvm::SmallVector<pair<unsigned, llvm::MDNode*>, 8> MDs;
     llvm_i.getAllMetadataOtherThanDebugLoc(MDs);
 
     for (auto &[ID, Node] : MDs) {
       switch (ID) {
+      case LLVMContext::MD_align:
+      case LLVMContext::MD_nonnull:
       case LLVMContext::MD_range:
       {
-        Value *range = nullptr;
-        auto &boolTy = get_int_type(1);
-        for (unsigned op = 0, e = Node->getNumOperands(); op < e; ++op) {
-          auto *low =
-            llvm::mdconst::extract<llvm::ConstantInt>(Node->getOperand(op));
-          auto *high =
-            llvm::mdconst::extract<llvm::ConstantInt>(Node->getOperand(++op));
-
-          auto op_name = to_string(op / 2);
-          auto l = make_unique<ICmp>(boolTy,
-                                     "%range_l#" + op_name + value_name(llvm_i),
-                                     ICmp::SGE, i, *get_operand(low));
-
-          auto h = make_unique<ICmp>(boolTy,
-                                     "%range_h#" + op_name + value_name(llvm_i),
-                                     ICmp::SLT, i, *get_operand(high));
-
-          bool wrap = low->getValue().sgt(high->getValue());
-          auto r = make_unique<BinOp>(boolTy,
-                                      "%range#" + op_name + value_name(llvm_i),
-                                      *l.get(), *h.get(),
-                                      wrap ? BinOp::Or : BinOp::And);
-
-          auto r_ptr = r.get();
-          BB->addInstr(move(l));
-          BB->addInstr(move(h));
-          BB->addInstr(move(r));
-
-          if (range) {
-            auto range_or = make_unique<BinOp>(boolTy,
-                                               "$rangeOR$" + op_name +
-                                                 value_name(llvm_i),
-                                               *range, *r_ptr, BinOp::Or);
-            range = range_or.get();
-            BB->addInstr(move(range_or));
-          } else {
-            range = r_ptr;
-          }
+        vector<Value*> args;
+        for (auto &Op : Node->operands()) {
+          args.emplace_back(get_operand(
+            llvm::mdconst::extract<llvm::ConstantInt>(Op)));
         }
 
-        if (range)
-          BB->addInstr(make_unique<Assume>(*range, Assume::IfNonPoison));
+        AssumeVal::Kind op;
+        const char *str = nullptr;
+        switch (ID) {
+        case LLVMContext::MD_align:
+          op = AssumeVal::Align;
+          str = "_align";
+          break;
+        case LLVMContext::MD_nonnull:
+          op = AssumeVal::NonNull;
+          str = "_nonnull";
+        break;
+        case LLVMContext::MD_range:
+          op = AssumeVal::Range;
+          str = "_range";
+          break;
+        default:
+          UNREACHABLE();
+        }
+
+        auto assume
+          = make_unique<AssumeVal>(i->getType(), i->getName() + str, *i,
+                                   std::move(args), op);
+        replace_identifier(llvm_i, *assume);
+        i = assume.get();
+        BB->addInstr(std::move(assume));
         break;
       }
 
-      case LLVMContext::MD_tbaa:
-        // skip this for now
+      // these need to go last
+      case LLVMContext::MD_noundef:
+      case LLVMContext::MD_dereferenceable:
+      case LLVMContext::MD_dereferenceable_or_null:
         break;
+
+      case LLVMContext::MD_callees: {
+        auto *fn_call = dynamic_cast<FnCall*>(i);
+        assert(fn_call);
+        auto &i1_type = *get_int_type(1);
+        Value *last_value = nullptr;
+
+        for (auto &Op : Node->operands()) {
+          auto fn = llvm::mdconst::dyn_extract_or_null<llvm::Function>(Op);
+          if (!fn)
+            continue;
+
+          auto *callee = get_operand(fn);
+          if (!callee) {
+            *out << "ERROR: Unsupported !callee metadata\n";
+            return false;
+          }
+
+          auto icmp = make_unique<ICmp>(i1_type,
+                                        "%#cmp#" + to_string(metadata_idx),
+                                        ICmp::EQ, *fn_call->getFnPtr(),
+                                        *callee);
+          auto *icmp_ptr = icmp.get();
+          BB->addInstrAt(std::move(icmp), fn_call, true);
+
+          if (last_value) {
+            auto or_i
+              = make_unique<BinOp>(i1_type,
+                                   "%#or#" + to_string(metadata_idx),
+                                   *last_value, *icmp_ptr, BinOp::Or);
+            last_value = or_i.get();
+            BB->addInstrAt(std::move(or_i), fn_call, true);
+          } else {
+            last_value = icmp_ptr;
+          }
+          ++metadata_idx;
+        }
+        auto val = last_value ? last_value : make_intconst(0, 1);
+        BB->addInstrAt(make_unique<Assume>(*val, Assume::AndNonPoison),
+                       fn_call, true);
+        break;
+      }
 
       // non-relevant for correctness
       case LLVMContext::MD_loop:
+      case LLVMContext::MD_nosanitize:
       case LLVMContext::MD_prof:
       case LLVMContext::MD_unpredictable:
         break;
 
       default:
+        // non-relevant for correctness
+        if (ID == Node->getContext().getMDKindID("irce.loop.clone"))
+          break;
+
+        // For the target, dropping metadata is fine as metadata will never turn
+        // a incorrect function into a correct one.
+        if (!IsSrc)
+          break;
         *out << "ERROR: Unsupported metadata: " << ID << '\n';
         return false;
       }
     }
+
+    auto get_md = [&](unsigned id) -> llvm::MDNode* {
+      for (auto &[node_id, node] : MDs) {
+        if (id == node_id)
+          return node;
+      }
+      return nullptr;
+    };
+
+    // these produce UB, so need to go after the value transformers above
+    if (get_md(LLVMContext::MD_noundef))
+      BB->addInstr(make_unique<Assume>(*i, Assume::WellDefined));
+
+    if (auto *Node = get_md(LLVMContext::MD_dereferenceable)) {
+      auto kind = Assume::Dereferenceable;
+      auto bytes = get_operand(
+        llvm::mdconst::extract<llvm::ConstantInt>(Node->getOperand(0)));
+      BB->addInstr(make_unique<Assume>(vector<Value*>{i, bytes}, kind));
+    }
+
+    if (auto *Node = get_md(LLVMContext::MD_dereferenceable_or_null)) {
+      auto kind = Assume::DereferenceableOrNull;
+      auto bytes = get_operand(
+        llvm::mdconst::extract<llvm::ConstantInt>(Node->getOperand(0)));
+      BB->addInstr(make_unique<Assume>(vector<Value*>{i, bytes}, kind));
+    }
+
     return true;
+  }
+
+  bool handleOpBundles(llvm::Instruction &llvm_i, Instr *i) {
+    auto *call = dyn_cast<llvm::CallBase>(&llvm_i);
+    if (!call)
+      return true;
+
+    for (auto &bundle0 : call->bundle_op_infos()) {
+      auto bundle = call->operandBundleFromBundleOpInfo(bundle0);
+      if (bundle.getTagName() == "clang.arc.attachedcall") {
+        assert(bundle.Inputs.size() == 1);
+        auto *fn = dyn_cast<llvm::Function>(bundle.Inputs[0].get());
+        auto ty = llvm_type2alive(fn->getReturnType());
+        if (!ty)
+          return error<bool>(llvm_i);
+
+        FnAttrs attrs;
+        parse_fn_decl_attrs(fn, attrs);
+
+        auto call
+          = make_unique<FnCall>(*ty, i->getName() + "#arc",
+                                '@' + fn->getName().str(), std::move(attrs));
+
+        if (fn->isIntrinsic())
+          call->setApproximated(true);
+
+        BB->addInstr(std::move(call));
+      }
+    }
+
+    return true;
+  }
+
+  unique_ptr<Instr>
+  handleRangeAttrNoInsert(const llvm::Attribute &attr, Value &val,
+                          bool is_welldefined = false) {
+    auto &CR = attr.getValueAsConstantRange();
+    vector<Value*> bounds{ make_intconst(CR.getLower()),
+                           make_intconst(CR.getUpper()) };
+    string name = "%#range_" + to_string(range_idx++) + "_" + val.getName();
+    return
+      make_unique<AssumeVal>(val.getType(), std::move(name), val,
+                             std::move(bounds), AssumeVal::Range,
+                             is_welldefined);
+  }
+
+  Value* handleRangeAttr(const llvm::Attribute &attr, Value &val,
+                         bool is_welldefined = false) {
+    auto assume = handleRangeAttrNoInsert(attr, val, is_welldefined);
+    auto ret = assume.get();
+    BB->addInstr(std::move(assume));
+    return ret;
+  }
+
+  // The alignment of a byval argument is that of its type, unless there's an
+  // explicit align attribute. Must be called after handling all the attributes
+  // of the parameter (from both the call site & the function declaration).
+  void setDefaultByValAlign(ParamAttrs &attrs, llvm::Type *byval_ty) {
+    if (!byval_ty || attrs.has(ParamAttrs::Align))
+      return;
+    attrs.set(ParamAttrs::Align);
+    attrs.align = DL().getABITypeAlign(byval_ty).value();
   }
 
   // If is_callsite is true, encode attributes at call sites' params
@@ -1081,85 +1694,142 @@ public:
   // TODO: Once attributes at a call site are fully supported, we should
   // remove is_callsite flag
   bool handleParamAttrs(const llvm::AttributeSet &aset, ParamAttrs &attrs,
-                        bool is_callsite) {
+                        Value **val, bool is_callsite) {
     bool precise = true;
     for (const llvm::Attribute &llvmattr : aset) {
-      // To call getKindAsEnum, llvmattr should be enum or int attribute
-      // llvm/include/llvm/IR/Attributes.td has attribute types
-      if (!llvmattr.isEnumAttribute() && // e.g. nonnull
-          !llvmattr.isIntAttribute() &&  // e.g. dereferenceable
-          !llvmattr.isTypeAttribute())   // e.g. byval
+      // String attributes have no enum kind, so skip them. Every other kind
+      // must reach the switch, including the constant range ones (range and
+      // initializes).
+      if (llvmattr.isStringAttribute())
         continue;
 
       switch (llvmattr.getKindAsEnum()) {
       case llvm::Attribute::InReg:
+        attrs.set(ParamAttrs::InReg);
+        break;
+
       case llvm::Attribute::SExt:
+        attrs.set(ParamAttrs::SignExt);
+        break;
+
       case llvm::Attribute::ZExt:
-        // TODO: not important for IR verification, but we should check that
-        // they don't change
-        continue;
+        attrs.set(ParamAttrs::ZeroExt);
+        break;
 
       case llvm::Attribute::ByVal: {
         attrs.set(ParamAttrs::ByVal);
         auto ty = aset.getByValType();
         auto asz = DL().getTypeAllocSize(ty);
-        attrs.blockSize = max(attrs.blockSize, asz.getKnownMinSize());
-
-        attrs.set(ParamAttrs::Align);
-        attrs.align = max(attrs.align, DL().getABITypeAlignment(ty));
-        continue;
+        attrs.blockSize = max(attrs.blockSize, asz.getFixedValue());
+        // the alignment is set by setDefaultByValAlign() if not explicit
+        break;
       }
 
       case llvm::Attribute::NonNull:
         attrs.set(ParamAttrs::NonNull);
-        continue;
+        break;
 
-      case llvm::Attribute::NoCapture:
-        attrs.set(ParamAttrs::NoCapture);
-        continue;
+      case llvm::Attribute::Captures:
+        if (capturesNothing(llvmattr.getCaptureInfo()))
+          attrs.set(ParamAttrs::NoCapture);
+        else
+          errorAttr(llvmattr); // TODO: support other captures
+        break;
 
       case llvm::Attribute::ReadOnly:
-        if (!is_callsite)
-          attrs.set(ParamAttrs::NoWrite);
-        continue;
+        attrs.set(ParamAttrs::NoWrite);
+        break;
 
       case llvm::Attribute::WriteOnly:
-        if (!is_callsite)
-          attrs.set(ParamAttrs::NoRead);
-        continue;
+        attrs.set(ParamAttrs::NoRead);
+        break;
 
       case llvm::Attribute::ReadNone:
-        if (!is_callsite) {
-          // TODO: can this pointer be freed?
-          attrs.set(ParamAttrs::NoRead);
-          attrs.set(ParamAttrs::NoWrite);
-        }
-        continue;
+        // TODO: can this pointer be freed?
+        attrs.set(ParamAttrs::NoRead);
+        attrs.set(ParamAttrs::NoWrite);
+        break;
 
       case llvm::Attribute::Dereferenceable:
         attrs.set(ParamAttrs::Dereferenceable);
         attrs.derefBytes = max(attrs.derefBytes,
                                llvmattr.getDereferenceableBytes());
-        continue;
+        break;
 
       case llvm::Attribute::DereferenceableOrNull:
         attrs.set(ParamAttrs::DereferenceableOrNull);
         attrs.derefOrNullBytes = max(attrs.derefOrNullBytes,
                                      llvmattr.getDereferenceableOrNullBytes());
-        continue;
+        break;
+
+      case llvm::Attribute::Writable:
+        attrs.set(ParamAttrs::Writable);
+        break;
 
       case llvm::Attribute::Alignment:
         attrs.set(ParamAttrs::Align);
         attrs.align = max(attrs.align, llvmattr.getAlignment()->value());
-        continue;
+        break;
 
       case llvm::Attribute::NoUndef:
         attrs.set(ParamAttrs::NoUndef);
-        continue;
+        break;
+
+      case llvm::Attribute::Range:
+        if (val)
+          *val = handleRangeAttr(llvmattr, **val,
+                                 aset.hasAttribute(llvm::Attribute::NoUndef));
+        break;
+
+      case llvm::Attribute::NoFPClass:
+        attrs.set(ParamAttrs::NoFPClass);
+        attrs.nofpclass = (uint16_t)llvmattr.getNoFPClass();
+        break;
 
       case llvm::Attribute::Returned:
         attrs.set(ParamAttrs::Returned);
-        continue;
+        break;
+
+      case llvm::Attribute::AllocatedPointer:
+        attrs.set(ParamAttrs::AllocPtr);
+        break;
+
+      case llvm::Attribute::AllocAlign:
+        attrs.set(ParamAttrs::AllocAlign);
+        break;
+
+      case llvm::Attribute::DeadOnUnwind:
+        attrs.set(ParamAttrs::DeadOnUnwind);
+        break;
+
+      case llvm::Attribute::DeadOnReturn: {
+        attrs.set(ParamAttrs::DeadOnReturn);
+        const auto &info = llvmattr.getDeadOnReturnInfo();
+        if (!info.coversAllReachableMemory())
+          attrs.deadOnReturnBytes = info.getNumberOfDeadBytes();
+        break;
+      }
+
+      case llvm::Attribute::Initializes:
+        for (auto &CR : llvmattr.getInitializes()) {
+          auto l = CR.getLower().tryZExtValue();
+          auto h = CR.getUpper().tryZExtValue();
+          if (!l || !h) {
+            errorAttr(llvmattr);
+            return false;
+          }
+          attrs.initializes.emplace_back(*l, *h);
+        }
+        ranges::sort(attrs.initializes);
+        break;
+
+      case llvm::Attribute::NoFree:
+        attrs.set(ParamAttrs::NoFree);
+        break;
+
+      case llvm::Attribute::NoFreeObj:
+        attrs.set(ParamAttrs::NoFreeObj);
+        break;
 
       default:
         // If it is call site, it should be added at approximation list
@@ -1171,13 +1841,15 @@ public:
     return precise;
   }
 
-  void handleRetAttrs(const llvm::AttributeSet &aset, FnAttrs &attrs) {
+  static void handleRetAttrs(const llvm::AttributeSet &aset, FnAttrs &attrs) {
     for (const llvm::Attribute &llvmattr : aset) {
       if (!llvmattr.isEnumAttribute() && !llvmattr.isIntAttribute() &&
           !llvmattr.isTypeAttribute())
         continue;
 
       switch (llvmattr.getKindAsEnum()) {
+      case llvm::Attribute::SExt: attrs.set(FnAttrs::SignExt); break;
+      case llvm::Attribute::ZExt: attrs.set(FnAttrs::ZeroExt); break;
       case llvm::Attribute::NoAlias: attrs.set(FnAttrs::NoAlias); break;
       case llvm::Attribute::NonNull: attrs.set(FnAttrs::NonNull); break;
       case llvm::Attribute::NoUndef: attrs.set(FnAttrs::NoUndef); break;
@@ -1195,8 +1867,12 @@ public:
 
       case llvm::Attribute::Alignment:
         attrs.set(FnAttrs::Align);
-        attrs.align = max(attrs.align,
-                          (unsigned)llvmattr.getAlignment()->value());
+        attrs.align = max(attrs.align, llvmattr.getAlignment()->value());
+        break;
+
+      case llvm::Attribute::NoFPClass:
+        attrs.set(FnAttrs::NoFPClass);
+        attrs.nofpclass = (uint16_t)llvmattr.getNoFPClass();
         break;
 
       default: break;
@@ -1204,40 +1880,79 @@ public:
     }
   }
 
-  void handleFnAttrs(const llvm::AttributeSet &aset, FnAttrs &attrs) {
+  static FPDenormalAttrs::Type parse_fp_denormal(llvm::DenormalMode::DenormalModeKind mode) {
+    switch (mode) {
+    case llvm::DenormalMode::IEEE:
+      return FPDenormalAttrs::IEEE;
+    case llvm::DenormalMode::PositiveZero:
+      return FPDenormalAttrs::PositiveZero;
+    case llvm::DenormalMode::PreserveSign:
+      return FPDenormalAttrs::PreserveSign;
+    case llvm::DenormalMode::Dynamic:
+      return FPDenormalAttrs::Dynamic;
+    default:
+      UNREACHABLE();
+    }
+  }
+
+  static FPDenormalAttrs parse_fp_denormal(llvm::DenormalMode mode) {
+    return {
+      .input = parse_fp_denormal(mode.Input),
+      .output = parse_fp_denormal(mode.Output),
+    };
+  }
+
+  static void handleFnAttrs(const llvm::AttributeSet &aset, FnAttrs &attrs) {
     for (const llvm::Attribute &llvmattr : aset) {
+      if (llvmattr.isStringAttribute()) {
+        auto str = llvmattr.getKindAsString();
+        auto val = llvmattr.getValueAsString();
+        if (str == "alloc-family") {
+          attrs.allocfamily = val;
+        }
+      }
+
       if (!llvmattr.isEnumAttribute() && !llvmattr.isIntAttribute() &&
           !llvmattr.isTypeAttribute())
         continue;
 
       switch (llvmattr.getKindAsEnum()) {
-      case llvm::Attribute::ReadOnly:
-        attrs.set(FnAttrs::NoWrite);
-        attrs.set(FnAttrs::NoFree);
-        break;
-
-      case llvm::Attribute::ReadNone:
-        attrs.set(FnAttrs::NoRead);
-        attrs.set(FnAttrs::NoWrite);
-        attrs.set(FnAttrs::NoFree);
-        break;
-
-      case llvm::Attribute::WriteOnly:
-        attrs.set(FnAttrs::NoRead);
-        break;
-
-      case llvm::Attribute::ArgMemOnly:
-        attrs.set(FnAttrs::ArgMemOnly);
-        break;
-
-      case llvm::Attribute::InaccessibleMemOnly:
-        attrs.set(FnAttrs::InaccessibleMemOnly);
-        break;
-
       case llvm::Attribute::NoFree:
         attrs.set(FnAttrs::NoFree);
         break;
 
+      case llvm::Attribute::AllocSize: {
+        attrs.set(FnAttrs::AllocSize);
+        auto args = llvmattr.getAllocSizeArgs();
+        attrs.allocsize_0 = args.first;
+        if (args.second)
+          attrs.allocsize_1 = *args.second;
+        break;
+      }
+      case llvm::Attribute::DenormalFPEnv: {
+        auto fp_env = llvmattr.getDenormalFPEnv();
+        attrs.setFPDenormal(parse_fp_denormal(fp_env.DefaultMode));
+        if (fp_env.F32Mode != fp_env.DefaultMode)
+          attrs.setFPDenormal(parse_fp_denormal(fp_env.F32Mode), 32);
+        break;
+      }
+      case llvm::Attribute::AllocKind: {
+        auto kind = llvmattr.getAllocKind();
+        if ((kind & llvm::AllocFnKind::Alloc) != llvm::AllocFnKind::Unknown)
+          attrs.add(AllocKind::Alloc);
+        if ((kind & llvm::AllocFnKind::Realloc) != llvm::AllocFnKind::Unknown)
+          attrs.add(AllocKind::Realloc);
+        if ((kind & llvm::AllocFnKind::Free) != llvm::AllocFnKind::Unknown)
+          attrs.add(AllocKind::Free);
+        if ((kind & llvm::AllocFnKind::Uninitialized)
+              != llvm::AllocFnKind::Unknown)
+          attrs.add(AllocKind::Uninitialized);
+        if ((kind & llvm::AllocFnKind::Zeroed) != llvm::AllocFnKind::Unknown)
+          attrs.add(AllocKind::Zeroed);
+        if ((kind & llvm::AllocFnKind::Aligned) != llvm::AllocFnKind::Unknown)
+          attrs.add(AllocKind::Aligned);
+        break;
+      }
       case llvm::Attribute::NoReturn:
         attrs.set(FnAttrs::NoReturn);
         break;
@@ -1246,17 +1961,101 @@ public:
         attrs.set(FnAttrs::WillReturn);
         break;
 
+      case llvm::Attribute::NullPointerIsValid:
+        attrs.set(FnAttrs::NullPointerIsValid);
+        break;
+
       default:
         break;
       }
     }
   }
 
+  static MemoryAccess handleMemAttrs(const llvm::MemoryEffects &e) {
+    MemoryAccess attrs;
+    attrs.setNoAccess();
+
+    array<pair<llvm::IRMemLocation, MemoryAccess::AccessType>, 5> tys
+    {
+      make_pair(llvm::IRMemLocation::ArgMem,          MemoryAccess::Args),
+      make_pair(llvm::IRMemLocation::InaccessibleMem,
+                MemoryAccess::Inaccessible),
+      make_pair(llvm::IRMemLocation::Other,           MemoryAccess::Other),
+      make_pair(llvm::IRMemLocation::Other,           MemoryAccess::Globals),
+      make_pair(llvm::IRMemLocation::Other,           MemoryAccess::Errno),
+    };
+
+    for (auto &[ef, ty] : tys) {
+      auto modref = e.getModRef(ef);
+      if (isModSet(modref))
+        attrs.setCanAlsoWrite(ty);
+      if (isRefSet(modref))
+        attrs.setCanAlsoRead(ty);
+    }
+    return attrs;
+  }
+
+  static void parse_fn_decl_attrs(const llvm::Function *fn, FnAttrs &attrs) {
+    llvm::AttributeList attrs_fndef = fn->getAttributes();
+    auto ret = llvm::AttributeList::ReturnIndex;
+    auto fnidx = llvm::AttributeList::FunctionIndex;
+    handleRetAttrs(attrs_fndef.getAttributes(ret), attrs);
+    handleFnAttrs(attrs_fndef.getAttributes(fnidx), attrs);
+    attrs.mem.setFullAccess();
+    attrs.mem &= handleMemAttrs(fn->getMemoryEffects());
+    attrs.inferImpliedAttributes();
+  }
+
+  static void parse_fn_attrs(const llvm::CallInst &i, FnAttrs &attrs) {
+    attrs.mem.setFullAccess();
+
+    if (auto fn = i.getCalledFunction())
+      parse_fn_decl_attrs(fn, attrs);
+
+    llvm::AttributeList attrs_callsite = i.getAttributes();
+    auto ret = llvm::AttributeList::ReturnIndex;
+    auto fnidx = llvm::AttributeList::FunctionIndex;
+    handleRetAttrs(attrs_callsite.getAttributes(ret), attrs);
+    handleFnAttrs(attrs_callsite.getAttributes(fnidx), attrs);
+    attrs.mem &= handleMemAttrs(i.getMemoryEffects());
+    attrs.inferImpliedAttributes();
+  }
+
+  bool register_fn_decl(llvm::Function *fn, vector<Value*> *args) {
+    Function::FnDecl decl;
+    decl.name       = '@' + fn->getName().str();
+    decl.is_varargs = fn->isVarArg();
+    if (!(decl.output = llvm_type2alive(fn->getReturnType())))
+      return false;
+
+    parse_fn_decl_attrs(fn, decl.attrs);
+
+    const auto &attrs_fndef = fn->getAttributes();
+    for (uint64_t idx = 0, nargs = fn->arg_size(); idx < nargs; ++idx) {
+      auto ty = llvm_type2alive(fn->getArg(idx)->getType());
+      if (!ty)
+        return false;
+
+      unsigned attr_argidx = llvm::AttributeList::FirstArgIndex + idx;
+      auto **arg = args ? &args->at(idx) : nullptr;
+      ParamAttrs pattr;
+      handleParamAttrs(attrs_fndef.getAttributes(attr_argidx), pattr, arg,
+                       true);
+      setDefaultByValAlign(pattr, fn->getParamByValType(idx));
+      decl.inputs.emplace_back(ty, std::move(pattr));
+    }
+    alive_fn->addFnDecl(std::move(decl));
+    return true;
+  }
+
 
   optional<Function> run() {
+    hit_limits = false;
     constexpr_idx = 0;
     copy_idx = 0;
     alignopbundle_idx = 0;
+    metadata_idx = 0;
+    range_idx = 0;
 
     // don't even bother if number of BBs or instructions is huge..
     if (distance(f.begin(), f.end()) > 5000 ||
@@ -1274,6 +2073,11 @@ public:
                 f.isVarArg());
     reset_state(Fn);
 
+    alive_fn = &Fn;
+    BB = &Fn.getBB("#init", true);
+
+    auto &attrs = Fn.getFnAttrs();
+    vector<ParamAttrs> param_attrs;
     llvm::AttributeList attrlist = f.getAttributes();
 
     for (unsigned idx = 0; idx < f.arg_size(); ++idx) {
@@ -1282,25 +2086,47 @@ public:
           attrlist.getAttributes(llvm::AttributeList::FirstArgIndex + idx);
 
       auto ty = llvm_type2alive(arg.getType());
-      ParamAttrs attrs;
-      if (!ty || !handleParamAttrs(argattr, attrs, false))
+      if (!ty)
         return {};
-      auto val = make_unique<Input>(*ty, value_name(arg), move(attrs));
-      add_identifier(arg, *val.get());
+      ParamAttrs attrs;
+      auto val = make_unique<Input>(*ty, value_name(arg));
+      Value *newval = val.get();
+
+      if (!handleParamAttrs(argattr, attrs, &newval, false))
+        return {};
+      setDefaultByValAlign(attrs, argattr.getByValType());
+      val->setAttributes(std::move(attrs));
+      add_identifier(arg, *newval);
 
       if (arg.hasReturnedAttr()) {
         // Cache this to avoid linear lookup at return
         assert(Fn.getReturnedInput() == nullptr);
-        Fn.setReturnedInput(val.get());
+        Fn.setReturnedInput(newval);
       }
-      Fn.addInput(move(val));
+      Fn.addInput(std::move(val));
     }
+    {
+      vector<Value*> args;
+      for (auto &in : Fn.getInputs()) {
+        args.emplace_back(const_cast<Value*>(&in));
+      }
+      vector<ParamAttrs> param_attrs;
+      (void)llvm_implict_attrs(f, TLI, attrs, param_attrs, args);
 
-    auto &attrs = Fn.getFnAttrs();
+      // merge param attrs computed above
+      unsigned idx = 0;
+      for (auto *in : args) {
+        if (idx == param_attrs.size())
+          break;
+        static_cast<Input*>(in)->merge(param_attrs[idx++]);
+      }
+    }
     const auto &ridx = llvm::AttributeList::ReturnIndex;
     const auto &fnidx = llvm::AttributeList::FunctionIndex;
     handleRetAttrs(attrlist.getAttributes(ridx), attrs);
     handleFnAttrs(attrlist.getAttributes(fnidx), attrs);
+    attrs.mem = handleMemAttrs(f.getMemoryEffects());
+    attrs.inferImpliedAttributes();
 
     // create all BBs upfront in topological order
     vector<pair<BasicBlock*, llvm::BasicBlock*>> sorted_bbs;
@@ -1336,10 +2162,19 @@ public:
       for (auto &i : *llvm_bb) {
         if (auto I = visit(i)) {
           auto alive_i = I.get();
-          BB->addInstr(move(I));
+          BB->addInstr(std::move(I));
+
+          if (!alive_i->isVoid()) {
+            add_identifier(i, *alive_i);
+          } else if (auto *ptr = static_cast<Instr*>(get_identifier(i))) {
+            alive_i = ptr;
+          }
 
           if (i.hasMetadataOtherThanDebugLoc() &&
-              !handleMetadata(i, *alive_i))
+              !handleMetadata(Fn, i, alive_i))
+            return {};
+
+          if (!handleOpBundles(i, alive_i))
             return {};
         } else
           return {};
@@ -1347,24 +2182,27 @@ public:
     }
 
     // patch phi nodes for recursive defs
-    for (auto &[phi, llvm_i, idx] : todo_phis) {
-      auto op = get_operand(llvm_i->getIncomingValue(idx));
-      if (!op) {
-        error(*llvm_i);
-        return {};
+    for (auto &[phi, i] : todo_phis) {
+      insert_constexpr_before = phi;
+      BB = const_cast<BasicBlock*>(&Fn.bbOf(*phi));
+      for (unsigned idx = 0, e = i->getNumIncomingValues(); idx != e; ++idx) {
+        if (auto op = get_operand(i->getIncomingValue(idx))) {
+          phi->addValue(*op, value_name(*i->getIncomingBlock(idx)));
+        } else {
+          error(*i);
+          return {};
+        }
       }
-      phi->addValue(*op, value_name(*llvm_i->getIncomingBlock(idx)));
     }
 
     auto getGlobalVariable =
-      [this](const string &name) -> llvm::GlobalVariable* {
+      [this](const string_view name) -> llvm::GlobalVariable* {
       auto M = f.getParent();
       // If name is a numeric value, the result should be manually found
       const char *chrs = name.data();
       char *end_ptr;
       auto numeric_id = strtoul(chrs, &end_ptr, 10);
-
-      if ((unsigned)(end_ptr - chrs) != (unsigned)name.size())
+      if (end_ptr != name.end())
         return M->getGlobalVariable(name, true);
       else {
         auto itr = M->global_begin(), end = M->global_end();
@@ -1380,52 +2218,69 @@ public:
     };
 
     // If there is a global variable with initializer, put them at init block.
-    auto &entry_name = Fn.getFirstBB().getName();
+    auto &entry_name = Fn.getBB(1).getName();
     BB = &Fn.getBB("#init", true);
-
-    for (auto &gvname : gvnamesInSrc) {
-      auto gv = getGlobalVariable(string(gvname));
-      if (!gv) {
-        // global variable removed or renamed
-        *out << "ERROR: Unsupported interprocedural transformation\n";
-        return {};
-      }
-      // If gvname already exists in tgt, get_operand will immediately return
-      get_operand(gv);
-    }
+    insert_constexpr_before = nullptr;
 
     map<string, unique_ptr<Store>> stores;
-    // Converting initializer may add new global variables to Fn
-    // (Fn.numConstants() increases in that case)
-    for (unsigned i = 0; i != Fn.numConstants(); ++i) {
-      auto GV = dynamic_cast<GlobalVariable *>(&Fn.getConstant(i));
-      if (!GV)
-        continue;
-      auto gv = getGlobalVariable(GV->getName().substr(1));
-      if (!gv->isConstant() || !gv->hasDefinitiveInitializer())
-        continue;
+    auto gen_initializer = [&](GlobalVariable *GV) {
+      auto gv = getGlobalVariable(string_view(GV->getName()).substr(1));
+      if (!gv || !gv->isConstant() || !gv->hasDefinitiveInitializer())
+        return true;
 
       auto storedval = get_operand(gv->getInitializer());
       if (!storedval) {
-        *out << "ERROR: Unsupported constant: " << *gv->getInitializer()
-             << '\n';
-        return {};
+        *out << "ERROR: Unsupported constant: ";
+        stringstream s;
+        s << *gv->getInitializer();
+        auto str = std::move(s).str();
+        if (str.size() > 250)
+          *out << "[too large]\n";
+        else
+          *out << str << '\n';
+        return false;
       }
 
       stores.emplace(GV->getName(),
                      make_unique<Store>(*GV, *storedval, GV->getAlignment()));
+      return true;
+    };
+
+    // Ensure all src globals exist in target as well
+    for (auto *gv : gvsInSrc) {
+      auto name = string_view(gv->getName()).substr(1);
+      if (Fn.getGlobalVar(gv->getName())) {
+        // ok
+      } else if (auto *tgt_gv = getGlobalVariable(name)) {
+        if (!get_operand(tgt_gv))
+          return {};
+      } else {
+        // import from src
+        // FIXME: this is wrong for IPO
+        auto new_var = make_unique<GlobalVariable>(*gv);
+        gen_initializer(new_var.get());
+        Fn.addConstant(std::move(new_var));
+      }
+    }
+
+    // Converting initializer may add new global variables to Fn
+    // (Fn.numConstants() increases in that case)
+    for (unsigned i = 0; i != Fn.numConstants(); ++i) {
+      auto GV = dynamic_cast<GlobalVariable *>(&Fn.getConstant(i));
+      if (GV && !gen_initializer(GV))
+        return {};
     }
 
     for (auto &itm : stores)
       // Insert stores in lexicographical order of global var's names
-      BB->addInstr(move(itm.second));
+      BB->addInstr(std::move(itm.second));
 
     if (BB->empty())
       Fn.removeBB(*BB);
     else
       BB->addInstr(make_unique<Branch>(Fn.getBB(entry_name)));
 
-    return move(Fn);
+    return Fn;
   }
 };
 }
@@ -1436,10 +2291,9 @@ initializer::initializer(ostream &os, const llvm::DataLayout &DL) {
   init_llvm_utils(os, DL);
 }
 
-optional<IR::Function> llvm2alive(llvm::Function &F,
-                                  const llvm::TargetLibraryInfo &TLI,
-                                  const vector<string_view> &gvnamesInSrc) {
-  return llvm2alive_(F, TLI, gvnamesInSrc).run();
+optional<IR::Function>
+llvm2alive(llvm::Function &F, const llvm::TargetLibraryInfo &TLI, bool IsSrc,
+           const vector<GlobalVariable*> &gvsInSrc) {
+  return llvm2alive_(F, TLI, IsSrc, gvsInSrc).run();
 }
-
 }

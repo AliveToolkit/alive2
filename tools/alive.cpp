@@ -10,7 +10,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <string_view>
-#include <vector>
 
 using namespace IR;
 using namespace tools;
@@ -29,13 +28,15 @@ static void show_help() {
           " -smt-stats\t\tShow SMT statistics\n"
           " -smt-to:x\t\tTimeout for SMT queries in ms\n"
           " -smt-random-seed:x\tRandom seed for the SMT solver\n"
-          " -max-mem:x\t\tMax memory consumption in MB (aprox)\n"
+          " -max-mem:x\t\tMax memory consumption in MB (approx)\n"
           " -smt-verbose\t\tPrint all SMT queries\n"
           " -tactic-verbose\tDebug SMT tactics\n"
           " -smt-log\t\tLog interactions with the SMT solver\n"
           " -skip-smt\t\tSkip all SMT queries\n"
           " -disable-poison-input\tAssume input variables can never be poison\n"
           " -disable-undef-input\tAssume input variables can never be undef\n"
+          " -single-vscale:x\tCheck scalable vectors at this one concrete vscale,\n"
+          "\t\t\ta power of two (default: 2)\n"
           " -h / --help / -v / --version\tShow this help\n";
 }
 
@@ -76,6 +77,15 @@ int main(int argc, char **argv) {
       config::disable_undef_input = true;
     else if (arg == "-disable-poison-input")
       config::disable_poison_input = true;
+    else if (arg.compare(0, 15, "-single-vscale:") == 0 && arg.size() > 15) {
+      config::vscale_value = strtoul(arg.substr(15).data(), nullptr, 10);
+      if (config::vscale_value == 0 ||
+          (config::vscale_value & (config::vscale_value - 1)) != 0) {
+        cerr << "single-vscale must be a positive power of two!\n\n";
+        show_help();
+        return -1;
+      }
+    }
     else if (arg == "-h" || arg == "--help" || arg == "-v" ||
              arg == "--version") {
       show_help();
@@ -119,7 +129,8 @@ int main(int argc, char **argv) {
         TransformVerify tv(t, !root_only);
         auto types = tv.getTypings();
         if (!types) {
-          cerr << "Doesn't type check!\n";
+          cerr << (types.hasError() ? "Could not solve typing constraints\n"
+                                    : "Doesn't type check!\n");
           continue;
         }
 
@@ -127,12 +138,18 @@ int main(int argc, char **argv) {
         bool correct = true;
         for (; types; ++types) {
           tv.fixupTypes(types);
-          if (auto errs = tv.verify()) {
+          auto errs = tv.verify();
+          errs.printWarnings(cerr);
+          if (errs) {
             cerr << errs;
             correct = false;
             break;
           }
           cout << "\rDone: " << ++i << flush;
+        }
+        if (types.hasError()) {
+          cerr << "Could not solve typing constraints\n";
+          correct = false;
         }
         cout << '\n';
         if (correct)

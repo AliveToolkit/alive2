@@ -31,11 +31,18 @@ public:
 };
 
 
+class VScaleConst final : public Constant {
+public:
+  VScaleConst(Type &type) : Constant(type, "vscale") {}
+  StateValue toSMT(State &s) const override;
+  smt::expr getTypeConstraints() const override;
+};
+
+
 class FloatConst final : public Constant {
-  std::variant<double, std::string> val;
+  std::string val;
   bool bit_value;
 public:
-  FloatConst(Type &type, double val);
   FloatConst(Type &type, std::string val, bool bit_value);
 
   StateValue toSMT(State &s) const override;

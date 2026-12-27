@@ -8,14 +8,17 @@
 #include "smt/solver.h"
 #include "util/errors.h"
 #include <memory>
-#include <string>
 #include <ostream>
+#include <string>
 #include <unordered_map>
+
+class Cache;
 
 namespace tools {
 
 struct TransformPrintOpts {
   bool print_fn_header = true;
+  bool skip_tgt = false;
 };
 
 
@@ -25,7 +28,7 @@ struct Transform {
   IR::Predicate *precondition = nullptr;
 
   void preprocess();
-  void print(std::ostream &os, const TransformPrintOpts &opt) const;
+  void print(std::ostream &os, const TransformPrintOpts &opt = {}) const;
   friend std::ostream& operator<<(std::ostream &os, const Transform &t);
 };
 
@@ -35,13 +38,16 @@ class TypingAssignments {
   smt::Result r;
   bool has_only_one_solution = false;
   bool is_unsat = false;
-  TypingAssignments(const smt::expr &e);
 
 public:
+  TypingAssignments(const smt::expr &e);
   bool operator!() const { return !(bool)*this; }
   operator bool() const;
   void operator++(void);
   bool hasSingleTyping() const { return has_only_one_solution; }
+  bool hasError() const {
+    return !has_only_one_solution && !r.isSat() && !r.isUnsat();
+  }
 
   friend class TransformVerify;
 };
@@ -61,7 +67,7 @@ public:
 };
 
 
-void print_model_val(std::ostream &os, const IR::State &st, const smt::Model &m,
+void print_model_val(std::ostream &os, IR::State &st, const smt::Model &m,
                      const IR::Value *var, const IR::Type &type,
                      const IR::StateValue &val, unsigned child = 0);
 

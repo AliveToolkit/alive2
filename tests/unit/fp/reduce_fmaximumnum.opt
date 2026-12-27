@@ -1,0 +1,42 @@
+; TEST-ARGS: -disable-undef-input -disable-poison-input
+
+Name: single lane
+%r = extractelement <1 x float> %x, i8 0
+  =>
+%r = reduce_fmaximumnum <1 x float> %x
+
+Name: two lanes
+%v0 = extractelement <2 x float> %x, i8 0
+%v1 = extractelement <2 x float> %x, i8 1
+%r = fmaximumnum float %v0, %v1
+  =>
+%r = reduce_fmaximumnum <2 x float> %x
+
+Name: two lanes, commuted
+%v0 = extractelement <2 x float> %x, i8 1
+%v1 = extractelement <2 x float> %x, i8 0
+%r = fmaximumnum float %v0, %v1
+  =>
+%r = reduce_fmaximumnum <2 x float> %x
+
+Name: four lanes, tree order
+%v0 = extractelement <4 x float> %x, i8 0
+%v1 = extractelement <4 x float> %x, i8 1
+%v2 = extractelement <4 x float> %x, i8 2
+%v3 = extractelement <4 x float> %x, i8 3
+%a = fmaximumnum float %v3, %v1
+%b = fmaximumnum float %v2, %v0
+%r = fmaximumnum float %b, %a
+  =>
+%r = reduce_fmaximumnum <4 x float> %x
+
+Name: four lanes, reverse
+%r = reduce_fmaximumnum <4 x float> %x
+  =>
+%v0 = extractelement <4 x float> %x, i8 0
+%v1 = extractelement <4 x float> %x, i8 1
+%v2 = extractelement <4 x float> %x, i8 2
+%v3 = extractelement <4 x float> %x, i8 3
+%a = fmaximumnum float %v3, %v2
+%b = fmaximumnum float %a, %v1
+%r = fmaximumnum float %b, %v0

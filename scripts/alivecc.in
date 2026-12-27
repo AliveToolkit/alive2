@@ -30,7 +30,31 @@ if ($0 =~ /alivecc$/) {
     die "Unexpected invocation as '$0'";
 }
 
+# there's a bug in LLVM's CloneModule that causes, over time, a severe
+# memory leak; we can work around it by dropping debug info, which
+# should never have any effect on translation validation
+my @keepers = grep(!/^\-g/, @ARGV);
+@ARGV = @keepers;
+
+my $print_cmd = 0;
+
 if (compiling()) {
+
+    if (getenv("ALIVECC_CACHE")) {
+        push @ARGV, ("-mllvm", "-tv-cache=true");
+    }
+
+    if (getenv("ALIVECC_CACHE_ALLOW_VERSION_MISMATCH")) {
+        push @ARGV, ("-mllvm", "-tv-cache-allow-version-mismatch=true");
+    }
+
+    if (getenv("ALIVECC_PRINT_COMMAND")) {
+        $print_cmd = 1;
+    }
+
+    if (my $pass = getenv("ALIVECC_CHECK_PASS")) {
+        push @ARGV, ("-mllvm", "-tv-check-pass=".$pass);
+    }
 
     if (getenv("ALIVECC_QUIET")) {
         push @ARGV, ("-mllvm", "-tv-quiet");
@@ -80,6 +104,18 @@ if (compiling()) {
         push @ARGV, ("-mllvm", "-tv-report-dir=".$dir);
     }
 
+    if (my $logir = getenv("ALIVECC_SAVE_IR")) {
+        push @ARGV, ("-mllvm", "-tv-save-ir");
+    }
+
+    if (my $unroll = getenv("ALIVECC_SRC_UNROLL")) {
+        push @ARGV, ("-mllvm", "-tv-src-unroll=".$unroll);
+    }
+
+    if (my $unroll = getenv("ALIVECC_TGT_UNROLL")) {
+        push @ARGV, ("-mllvm", "-tv-tgt-unroll=".$unroll);
+    }
+
     # sanity check: make sure we intercepted all environment variables
     # of the form ALIVECC_*
     foreach my $e (keys %ENV) {
@@ -91,6 +127,9 @@ if (compiling()) {
     # Alive2 doesn't yet understand TBAA info
     push @ARGV, "-fno-strict-aliasing";
 
+    # Alive2 doesn't support global analyses
+    push @ARGV, ("-mllvm", "-enable-global-analyses=0");
+
     my $TV_SHAREDLIB;
     if ($^O =~ /darwin*/) {
         # Mac
@@ -100,8 +139,15 @@ if (compiling()) {
         $TV_SHAREDLIB = "tv.so";
     }
 
-    push @ARGV, "-fpass-plugin=@CMAKE_BINARY_DIR@/tv/${TV_SHAREDLIB}";
-    push @ARGV, ("-Xclang", "-load", "-Xclang", "@CMAKE_BINARY_DIR@/tv/${TV_SHAREDLIB}");
+    push @ARGV, "-fpass-plugin=@PROJECT_BINARY_DIR@/tv/${TV_SHAREDLIB}";
+    push @ARGV, ("-Xclang", "-load", "-Xclang", "@PROJECT_BINARY_DIR@/tv/${TV_SHAREDLIB}");
+}
+
+if ($print_cmd) {
+    foreach my $arg (@ARGV) {
+        print "$arg ";
+    }
+    print "\n\n";
 }
 
 exec @ARGV;

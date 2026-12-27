@@ -1,15 +1,19 @@
 // Copyright (c) 2018-present The Alive2 Authors.
 // Distributed under the MIT license that can be found in the LICENSE file.
 
+#include <bit>
+
 #ifdef ARGS_SRC_TGT
 config::src_unroll_cnt = opt_src_unrolling_factor;
 config::tgt_unroll_cnt = opt_tgt_unrolling_factor;
 #else
 config::src_unroll_cnt = opt_unrolling_factor;
-config::src_unroll_cnt = opt_unrolling_factor;
+config::tgt_unroll_cnt = opt_unrolling_factor;
 #endif
 config::disable_undef_input = opt_disable_undef;
 config::disable_poison_input = opt_disable_poison;
+config::tgt_is_asm = opt_tgt_is_asm;
+config::fail_if_src_is_ub = opt_fail_if_src_is_ub;
 config::symexec_print_each_value = opt_se_verbose;
 smt::set_query_timeout(to_string(opt_smt_to));
 smt::set_memory_limit((uint64_t)opt_smt_max_mem * 1024 * 1024);
@@ -19,7 +23,21 @@ config::smt_benchmark_dir = opt_smt_bench_dir;
 smt::solver_print_queries(opt_smt_verbose);
 smt::solver_tactic_verbose(opt_tactic_verbose);
 config::debug = opt_debug;
+config::quiet = opt_quiet;
 config::max_offset_bits = opt_max_offset_in_bits;
+config::max_sizet_bits  = opt_max_sizet_in_bits;
+
+if (!std::has_single_bit(unsigned(opt_single_vscale))) {
+  cerr << "Alive2: " LLVM_ARGS_PREFIX
+          "single-vscale must be a positive power of two!" << endl;
+  exit(1);
+}
+config::vscale_value = opt_single_vscale;
+
+if ((config::disallow_ub_exploitation = opt_disallow_ub_exploitation)) {
+  config::disable_undef_input = true;
+  config::disable_poison_input = true;
+}
 
 func_names.insert(opt_funcs.begin(), opt_funcs.end());
 
@@ -38,6 +56,8 @@ if (!report_dir_created && !opt_report_dir.empty()) {
   if (!opt_overwrite_reports) {
     do {
       auto newname = fname.stem();
+      if (newname.compare("-") == 0 || newname.compare("<stdin>") == 0)
+        newname = "in";
       newname += "_" + get_random_str(8) + ".txt";
       path.replace_filename(newname);
     } while (fs::exists(path));
@@ -57,7 +77,7 @@ if (!report_dir_created && !opt_report_dir.empty()) {
   if (opt_smt_log) {
     fs::path path_z3log = path;
     path_z3log.replace_extension("z3_log.txt");
-    smt::start_logging(path_z3log.c_str());
+    smt::start_logging(path_z3log.string().c_str());
   }
 } else if (opt_report_dir.empty()) {
   out = &cout;
@@ -75,3 +95,13 @@ if (!opt_outputfile.empty()) {
 }
 
 util::config::set_debug(*out);
+
+
+if (opt_cache) {
+#ifdef NO_REDIS_SUPPORT
+  cerr << "REDIS support not compiled in!\n";
+  exit(1);
+#else
+  cache = make_unique<Cache>(opt_cache_port, opt_cache_allow_version_mismatch);
+#endif
+}

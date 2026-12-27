@@ -1,9 +1,10 @@
 // Copyright (c) 2018-present The Alive2 Authors.
 // Distributed under the MIT license that can be found in the LICENSE file.
 
+#include "ir/value.h"
+#include "ir/function.h"
 #include "ir/instr.h"
 #include "ir/globals.h"
-#include "ir/value.h"
 #include "smt/expr.h"
 #include "util/compiler.h"
 #include "util/config.h"
@@ -17,8 +18,8 @@ namespace IR {
 
 VoidValue Value::voidVal;
 
-bool Value::isVoid() const {
-  return &getType() == &Type::voidTy;
+void Value::rauw(const Value &what, Value &with) {
+  UNREACHABLE();
 }
 
 expr Value::getTypeConstraints() const {
@@ -63,7 +64,7 @@ void VoidValue::print(ostream &os) const {
 }
 
 StateValue VoidValue::toSMT(State &s) const {
-  return { false, false };
+  return { false, true };
 }
 
 
@@ -72,18 +73,31 @@ void NullPointerValue::print(ostream &os) const {
 }
 
 StateValue NullPointerValue::toSMT(State &s) const {
-  auto nullp = Pointer::mkNullPointer(s.getMemory());
-  return { nullp.release(), true };
+  return { Pointer::mkNullPointer(s.getMemory()).release(), true };
 }
 
+
+void GlobalVariable::increaseSize(uint64_t newsize) {
+  assert(!arbitrary_size);
+  assert(newsize >= allocsize);
+  allocsize = newsize;
+}
 
 void GlobalVariable::print(ostream &os) const {
-  os << getName() << " = " << (isconst ? "constant " : "global ") << allocsize
-     << " bytes, align " << align;
+  os << getName() << " = " << (isconst ? "constant " : "global ");
+  if (arbitrary_size)
+    os << '?';
+  else
+    os << allocsize;
+  os << " bytes";
+  if (is_function)
+    os << ", exec";
+  os << ", align " << align;
 }
 
-static expr get_global(State &s, const string &name, const expr &size,
-                       unsigned align, bool isconst, unsigned &bid) {
+static expr get_global(State &s, const string &name, const expr *size,
+                       unsigned align, bool isconst, bool is_function,
+                       unsigned &bid) {
   expr ptr;
   bool allocated;
   auto blkkind = isconst ? Memory::CONSTGLOBAL : Memory::GLOBAL;
@@ -92,14 +106,15 @@ static expr get_global(State &s, const string &name, const expr &size,
     if (!allocated) {
       // Use the same block id that is used by src
       assert(!s.isSource());
-      ptr = s.getMemory().alloc(size, align, blkkind, true, true, bid).first;
+      ptr = s.getMemory().alloc(size, align, blkkind, true, true, bid, nullptr,
+                                is_function).first;
       s.markGlobalAsAllocated(name);
     } else {
       ptr = Pointer(s.getMemory(), bid, false).release();
     }
   } else {
     ptr = s.getMemory().alloc(size, align, blkkind, true, true, nullopt,
-                              &bid).first;
+                              &bid, is_function).first;
     s.addGlobalVarBid(name, bid);
   }
   return ptr;
@@ -108,11 +123,15 @@ static expr get_global(State &s, const string &name, const expr &size,
 StateValue GlobalVariable::toSMT(State &s) const {
   unsigned bid;
   expr size = expr::mkUInt(allocsize, bits_size_t);
-  return { get_global(s, getName(), size, align, isconst, bid), true };
+  return { get_global(s, getName(), arbitrary_size ? nullptr : &size, align,
+                      isconst, is_function, bid),
+           true };
 }
 
 
-static string agg_str(const Type &ty, vector<Value*> &vals) {
+static string agg_str(const Type &ty, vector<Value*> &vals, bool splat) {
+  if (splat)
+    return "splat (" + vals[0]->getName() + ')';
   auto agg = ty.getAsAggregateType();
   string r = "{ ";
   unsigned j = 0;
@@ -127,15 +146,31 @@ static string agg_str(const Type &ty, vector<Value*> &vals) {
   return r + " }";
 }
 
-AggregateValue::AggregateValue(Type &type, vector<Value*> &&vals)
-  : Value(type, agg_str(type, vals)), vals(move(vals)) {}
+AggregateValue::AggregateValue(Type &type, vector<Value*> &&vals, bool splat)
+  : Value(type, agg_str(type, vals, splat)), vals(std::move(vals)),
+    splat(splat) {
+  assert(!splat || this->vals.size() == 1);
+}
 
 StateValue AggregateValue::toSMT(State &s) const {
+  auto *aty = getType().getAsAggregateType();
   vector<StateValue> state_vals;
-  for (auto *val : vals) {
-    state_vals.emplace_back(val->toSMT(s));
+  if (splat) {
+    state_vals.resize(aty->numElementsConst(), vals[0]->toSMT(s));
+  } else {
+    for (auto *val : vals) {
+      state_vals.emplace_back(val->toSMT(s));
+    }
   }
-  return getType().getAsAggregateType()->aggregateVals(state_vals);
+  return aty->aggregateVals(state_vals);
+}
+
+void AggregateValue::rauw(const Value &what, Value &with) {
+  for (auto &val : vals) {
+    if (val == &what)
+      val = &with;
+  }
+  setName(agg_str(getType(), vals, splat));
 }
 
 expr AggregateValue::getTypeConstraints() const {
@@ -149,6 +184,10 @@ expr AggregateValue::getTypeConstraints() const {
       continue;
     r &= val->getTypeConstraints();
   }
+  if (splat)
+    return r && getType().enforceVectorType([&](auto &ty) {
+      return ty == *types[0];
+    });
   return r && getType().enforceAggregateType(&types);
 }
 
@@ -160,12 +199,16 @@ void AggregateValue::print(std::ostream &os) const {
 static string attr_str(const ParamAttrs &attr) {
   stringstream ss;
   ss << attr;
-  return ss.str();
+  return std::move(ss).str();
 }
 
-Input::Input(Type &type, string &&name, ParamAttrs &&attributes)
-  : Value(type, attr_str(attributes) + name), smt_name(move(name)),
-    attrs(move(attributes)) {}
+Input::Input(Type &type, string &&name)
+  : Value(type, std::string(name)), smt_name(std::move(name)) {}
+
+void Input::setAttributes(ParamAttrs &&new_attrs) {
+  attrs = std::move(new_attrs);
+  setName(attr_str(attrs) + getName());
+}
 
 void Input::copySMTName(const Input &other) {
   smt_name = other.smt_name;
@@ -182,65 +225,81 @@ string Input::getSMTName(unsigned child) const {
   return smt_name;
 }
 
-StateValue Input::mkInput(State &s, const Type &ty, unsigned child) const {
+StateValue Input::mkInput(State &s, const Type &ty, unsigned &next_child) const {
   if (auto agg = ty.getAsAggregateType()) {
     vector<StateValue> vals;
     for (unsigned i = 0, e = agg->numElementsConst(); i < e; ++i) {
       if (agg->isPadding(i))
         continue;
-      auto name = getSMTName(child + i);
-      vals.emplace_back(mkInput(s, agg->getChild(i), child + i));
+      vals.emplace_back(mkInput(s, agg->getChild(i), next_child));
     }
     return agg->aggregateVals(vals);
   }
 
+  // Number non-padding scalar leaves in depth-first order.
+  unsigned child = next_child++;
   expr val;
   if (hasAttribute(ParamAttrs::ByVal)) {
     unsigned bid;
     expr size = expr::mkUInt(attrs.blockSize, bits_size_t);
-    val = get_global(s, getName(), size, attrs.align, false, bid);
-    s.getMemory().markByVal(bid);
+    val = Pointer(s.getMemory(),
+                  get_global(s, smt_name, &size, attrs.align, false, false,bid))
+          .setAttrs(attrs)
+          .setIsBasedOnArg()
+          .release();
+    bool is_const = hasAttribute(ParamAttrs::NoWrite) ||
+                    !s.getFn().getFnAttrs().mem.canWrite(MemoryAccess::Args);
+    s.getMemory().markByVal(bid, is_const);
   } else {
     auto name = getSMTName(child);
     val = ty.mkInput(s, name.c_str(), attrs);
   }
 
   auto undef_mask = getUndefVar(ty, child);
-  if (undef_mask.isValid()) {
+  if (config::disable_undef_input || attrs.poisonImpliesUB()) {
+    s.addUB(undef_mask == 0);
+  } else if (s.isAsmMode()) {
+    // do nothing; there's no undef in assembly
+  } else {
     auto [undef, var] = ty.mkUndefInput(s, attrs);
     if (undef_mask.bits() == 1)
       val = expr::mkIf(undef_mask == 0, val, undef);
     else
       val = (~undef_mask & val) | (undef_mask & undef);
-    s.addUndefVar(move(var));
+    s.addUndefVar(std::move(var));
   }
 
-  auto [UB, non_poison] = attrs.encode(s, {expr(val), expr(true)}, ty);
-  s.addUB(move(UB));
+  auto state_val = attrs.encode(s, {std::move(val), expr(true)}, ty, true);
 
   bool never_poison = config::disable_poison_input || attrs.poisonImpliesUB();
-  string np_name = "np_" + getSMTName(child);
+  expr np = expr::mkBoolVar(("np_" + getSMTName(child)).c_str());
+  if (never_poison) {
+    s.addUB(std::move(np));
+  } else if (s.isAsmMode()) {
+    // There's no poison in assembly
+    state_val.non_poison = true;
+  } else {
+    state_val.non_poison &= np;
+  }
 
-  return { move(val),
-           move(non_poison) && (never_poison ? true :
-                                  expr::mkBoolVar(np_name.c_str())) };
+  return state_val;
 }
 
-bool Input::isUndefMask(const expr &e, const expr &var) {
-  auto ty_name = e.fn_name();
-  auto var_name = var.fn_name();
-  return string_view(ty_name).substr(0, 8) == "isundef_" &&
-         string_view(ty_name).substr(8, var_name.size()) == var_name;
+bool Input::isUndefMask(const expr &e) {
+  return e.fn_name().starts_with("isundef_");
 }
 
 StateValue Input::toSMT(State &s) const {
-  return mkInput(s, getType(), 0);
+  unsigned next_child = 0;
+  return mkInput(s, getType(), next_child);
+}
+
+void Input::merge(const ParamAttrs &other) {
+  attrs.merge(other);
+  setName(attr_str(attrs) + smt_name);
 }
 
 expr Input::getUndefVar(const Type &ty, unsigned child) const {
-  if (config::disable_undef_input || attrs.undefImpliesUB())
-    return {};
-
   string tyname = "isundef_" + getSMTName(child);
   //return expr::mkVar(tyname.c_str(), ty.getDummyValue(false).value);
   // FIXME: only whole value undef or non-undef for now

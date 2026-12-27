@@ -5,7 +5,6 @@
 #include "llvm_util/utils.h"
 #include "ir/function.h"
 #include "ir/instr.h"
-#include "llvm/IR/Constants.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include <vector>
@@ -13,67 +12,12 @@
 using namespace IR;
 using namespace std;
 
-#define RETURN_VAL(op) \
-  return { op, move(attrs), move(param_attrs), false }
-#define RETURN_EXACT() \
-  return { nullptr, move(attrs), move(param_attrs), false }
-#define RETURN_APPROX() \
-  return { nullptr, move(attrs), move(param_attrs), true }
+#define RETURN_EXACT()  return false
+#define RETURN_APPROX() return true
 
-static unsigned align(llvm::CallInst &i) {
-  auto a = i.getRetAlign();
-  return a.hasValue() ? a.getValue().value() : 0;
-}
-
-namespace llvm_util {
-
-tuple<unique_ptr<Instr>, FnAttrs, vector<ParamAttrs>, bool>
-known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
-           BasicBlock &BB, const vector<Value*> &args) {
-  FnAttrs attrs;
-  vector<ParamAttrs> param_attrs;
-
-  auto ty = llvm_type2alive(i.getType());
-  if (!ty)
-    RETURN_EXACT();
-
-  // TODO: add support for checking mismatch of C vs C++ alloc fns
-  if (llvm::isMallocOrCallocLikeFn(&i, &TLI)) {
-    // aligned malloc
-    if (auto *algn = llvm::getAllocAlignment(&i, &TLI)) {
-      if (auto algnint = dyn_cast<llvm::ConstantInt>(algn)) {
-        RETURN_VAL(
-          make_unique<Malloc>(*ty, value_name(i), *args[1], false,
-                              algnint->getZExtValue()));
-      } else {
-        // TODO: add support for non-const alignments
-        RETURN_APPROX();
-      }
-    }
-
-    // calloc
-    if (auto *init = llvm::getInitialValueOfAllocation(&i, &TLI, i.getType());
-        init && init->isNullValue())
-      RETURN_VAL(
-        make_unique<Calloc>(*ty, value_name(i), *args[0], *args[1], align(i)));
-
-    // malloc or new
-    bool isNonNull = i.getCalledFunction()->getName() != "malloc";
-    RETURN_VAL(
-      make_unique<Malloc>(*ty, value_name(i), *args[0], isNonNull, align(i)));
-  }
-  if (llvm::isReallocLikeFn(&i, &TLI)) {
-    RETURN_VAL(
-      make_unique<Malloc>(*ty, value_name(i), *args[0], *args[1], align(i)));
-  }
-  if (llvm::isFreeCall(&i, &TLI)) {
-    if (i.hasFnAttr(llvm::Attribute::NoFree)) {
-      auto zero = make_intconst(0, 1);
-      RETURN_VAL(make_unique<Assume>(*zero, Assume::AndNonPoison));
-    }
-    RETURN_VAL(make_unique<Free>(*args[0]));
-  }
-
+static bool implict_attrs_(llvm::LibFunc libfn, FnAttrs &attrs,
+                           vector<ParamAttrs> &param_attrs, bool is_void,
+                           const vector<Value*> &args) {
   auto set_param = [&](unsigned i, ParamAttrs::Attribute attr) {
     if (param_attrs.size() <= i)
       param_attrs.resize(i+1);
@@ -86,147 +30,153 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
   };
 
   auto ret_and_args_no_undef = [&]() {
-    if (!dynamic_cast<VoidType*>(ty))
+    if (!is_void)
       attrs.set(FnAttrs::NoUndef);
     for (unsigned i = 0, e = args.size(); i < e; ++i) {
       set_param(i, ParamAttrs::NoUndef);
     }
   };
 
-  auto fputc_attr = [&]() {
-    ret_and_args_no_undef();
-    attrs.set(FnAttrs::NoThrow);
-    attrs.set(FnAttrs::NoFree);
-    set_param(1, ParamAttrs::NoCapture);
+  auto set_align = [&](uint64_t align) {
+    attrs.align = max(attrs.align, align);
   };
 
-  auto decl = i.getCalledFunction();
-  llvm::LibFunc libfn;
-  if (!decl || !TLI.getLibFunc(*decl, libfn) || !TLI.has(libfn))
-    RETURN_EXACT();
+  auto alloc_fns = [&](unsigned idx1, unsigned idx2 = -1u) {
+    ret_and_args_no_undef();
+    attrs.mem.setCanOnlyAccess(MemoryAccess::Inaccessible);
+    attrs.set(FnAttrs::NoAlias);
+    attrs.set(FnAttrs::WillReturn);
+    attrs.set(FnAttrs::AllocSize);
+    attrs.allocsize_0 = idx1;
+    attrs.allocsize_1 = idx2;
+    attrs.derefOrNullBytes = getIntOr(*args[idx1], 0);
+    if (idx2 != -1u)
+      attrs.derefOrNullBytes *= getIntOr(*args[idx2], 0);
+    if (attrs.derefOrNullBytes > 0)
+      attrs.set(FnAttrs::DereferenceableOrNull);
+  };
 
   switch (libfn) {
-  case llvm::LibFunc_memset: // void* memset(void *ptr, int val, size_t bytes)
-    BB.addInstr(make_unique<Memset>(*args[0], *args[1], *args[2], 1));
-    RETURN_VAL(make_unique<UnaryOp>(*ty, value_name(i), *args[0],
-                                    UnaryOp::Copy));
-  case llvm::LibFunc_strlen:
-    if (auto BI = llvm::dyn_cast<llvm::BitCastInst>(i.getArgOperand(0))) {
-      auto G = llvm::dyn_cast<llvm::GlobalVariable>(BI->getOperand(0));
-      if (G && G->isConstant() && G->hasDefinitiveInitializer()) {
-        auto C = llvm::dyn_cast<llvm::ConstantDataArray>(G->getInitializer());
-        if (C && C->isCString()) {
-          RETURN_VAL(make_unique<UnaryOp>(*ty, value_name(i),
-              *make_intconst(C->getAsCString().size(), ty->bits()),
-              UnaryOp::Copy));
-        }
-      }
-    }
-    RETURN_VAL(make_unique<Strlen>(*ty, value_name(i), *args[0]));
-  case llvm::LibFunc_memcmp:
-  case llvm::LibFunc_bcmp: {
-    RETURN_VAL(
-      make_unique<Memcmp>(*ty, value_name(i), *args[0], *args[1], *args[2],
-                          libfn == llvm::LibFunc_bcmp));
-  }
-  case llvm::LibFunc_ffs:
-  case llvm::LibFunc_ffsl:
-  case llvm::LibFunc_ffsll: {
-    bool needs_trunc = &args[0]->getType() != ty;
-    auto *Op = new UnaryOp(args[0]->getType(),
-                           value_name(i) + (needs_trunc ? "#beftrunc" : ""),
-                           *args[0], UnaryOp::FFS);
-    if (!needs_trunc)
-      RETURN_VAL(unique_ptr<UnaryOp>(Op));
+  case llvm::LibFunc_valloc:
+    set_align(4096); // page size
+    [[fallthrough]];
+  case llvm::LibFunc_malloc:
+    alloc_fns(0);
+    attrs.set(FnAttrs::NoThrow);
+    attrs.set(FnAttrs::NoFree);
+    attrs.allocfamily = "malloc";
+    attrs.add(AllocKind::Alloc);
+    attrs.add(AllocKind::Uninitialized);
+    RETURN_EXACT();
 
-    BB.addInstr(unique_ptr<UnaryOp>(Op));
-    RETURN_VAL(
-      make_unique<ConversionOp>(*ty, value_name(i), *Op, ConversionOp::Trunc));
-  }
+  case llvm::LibFunc_aligned_alloc:
+  case llvm::LibFunc_memalign:
+    alloc_fns(1);
+    attrs.set(FnAttrs::NoThrow);
+    attrs.set(FnAttrs::NoFree);
+    attrs.allocfamily = "malloc";
+    attrs.add(AllocKind::Alloc);
+    attrs.add(AllocKind::Uninitialized);
+    set_param(0, ParamAttrs::AllocAlign);
+    RETURN_EXACT();
 
-  case llvm::LibFunc_abs:
-  case llvm::LibFunc_labs:
-  case llvm::LibFunc_llabs:
-    RETURN_VAL(make_unique<BinOp>(*ty, value_name(i), *args[0],
-                                  *make_intconst(1, 1), BinOp::Abs));
+  case llvm::LibFunc_calloc:
+    alloc_fns(0, 1);
+    attrs.set(FnAttrs::NoThrow);
+    attrs.set(FnAttrs::NoFree);
+    attrs.allocfamily = "malloc";
+    attrs.add(AllocKind::Alloc);
+    attrs.add(AllocKind::Zeroed);
+    RETURN_EXACT();
 
-  case llvm::LibFunc_fabs:
-  case llvm::LibFunc_fabsf:
-    RETURN_VAL(make_unique<UnaryOp>(*ty, value_name(i), *args[0], UnaryOp::FAbs,
-                                    parse_fmath(i)));
+  case llvm::LibFunc_realloc:
+  case llvm::LibFunc_reallocf:
+    alloc_fns(1);
+    attrs.set(FnAttrs::NoThrow);
+    attrs.allocfamily = "malloc";
+    attrs.add(AllocKind::Realloc);
+    attrs.add(AllocKind::Uninitialized);
+    set_param(0, ParamAttrs::AllocPtr);
+    set_param(0, ParamAttrs::NoCapture);
+    RETURN_EXACT();
 
-  case llvm::LibFunc_ceil:
-  case llvm::LibFunc_ceilf:
-    RETURN_VAL(
-      make_unique<UnaryOp>(*ty, value_name(i), *args[0], UnaryOp::Ceil));
+  case llvm::LibFunc_free:
+    ret_and_args_no_undef();
+    attrs.mem.setCanOnlyAccess(MemoryAccess::Inaccessible);
+    attrs.set(FnAttrs::NoThrow);
+    attrs.set(FnAttrs::WillReturn);
+    attrs.allocfamily = "malloc";
+    attrs.add(AllocKind::Free);
+    set_param(0, ParamAttrs::AllocPtr);
+    RETURN_EXACT();
 
-  case llvm::LibFunc_floor:
-  case llvm::LibFunc_floorf:
-    RETURN_VAL(
-      make_unique<UnaryOp>(*ty, value_name(i), *args[0], UnaryOp::Floor));
+  case llvm::LibFunc_Znwj: // new(unsigned int)
+  case llvm::LibFunc_Znwm: // new(unsigned long)
+    alloc_fns(0);
+    attrs.set(FnAttrs::NoFree);
+    attrs.allocfamily = "_Znwm";
+    attrs.add(AllocKind::Alloc);
+    attrs.add(AllocKind::Uninitialized);
+    RETURN_EXACT();
 
-  case llvm::LibFunc_round:
-  case llvm::LibFunc_roundf:
-    RETURN_VAL(
-      make_unique<UnaryOp>(*ty, value_name(i), *args[0], UnaryOp::Round));
+  case llvm::LibFunc_vec_malloc:
+    alloc_fns(0);
+    attrs.set(FnAttrs::NoThrow);
+    attrs.set(FnAttrs::NoFree);
+    attrs.allocfamily = "vecmalloc";
+    attrs.add(AllocKind::Alloc);
+    attrs.add(AllocKind::Uninitialized);
+    set_align(16);
+    RETURN_EXACT();
 
-  case llvm::LibFunc_roundeven:
-  case llvm::LibFunc_roundevenf:
-    RETURN_VAL(
-      make_unique<UnaryOp>(*ty, value_name(i), *args[0], UnaryOp::RoundEven));
+  case llvm::LibFunc_vec_calloc:
+    alloc_fns(0, 1);
+    attrs.set(FnAttrs::NoThrow);
+    attrs.set(FnAttrs::NoFree);
+    attrs.allocfamily = "vecmalloc";
+    attrs.add(AllocKind::Alloc);
+    attrs.add(AllocKind::Zeroed);
+    set_align(16);
+    RETURN_EXACT();
 
-  case llvm::LibFunc_trunc:
-  case llvm::LibFunc_truncf:
-    RETURN_VAL(
-      make_unique<UnaryOp>(*ty, value_name(i), *args[0], UnaryOp::Trunc));
+  case llvm::LibFunc_vec_realloc:
+    alloc_fns(1);
+    attrs.set(FnAttrs::NoThrow);
+    attrs.allocfamily = "vecmalloc";
+    attrs.add(AllocKind::Realloc);
+    attrs.add(AllocKind::Uninitialized);
+    set_param(0, ParamAttrs::AllocPtr);
+    set_param(0, ParamAttrs::NoCapture);
+    set_align(16);
+    RETURN_EXACT();
 
-  case llvm::LibFunc_sqrt:
-  case llvm::LibFunc_sqrtf:
-    BB.addInstr(make_unique<Assume>(*args[0], Assume::WellDefined));
-    RETURN_VAL(
-      make_unique<UnaryOp>(*ty, value_name(i), *args[0], UnaryOp::Sqrt));
+  case llvm::LibFunc_vec_free:
+    ret_and_args_no_undef();
+    attrs.mem.setCanOnlyAccess(MemoryAccess::Inaccessible);
+    attrs.set(FnAttrs::NoThrow);
+    attrs.set(FnAttrs::WillReturn);
+    attrs.allocfamily = "vecmalloc";
+    attrs.add(AllocKind::Free);
+    set_param(0, ParamAttrs::AllocPtr);
+    RETURN_EXACT();
 
-  case llvm::LibFunc_fwrite: {
-    auto size = getInt(*args[1]);
-    auto count = getInt(*args[2]);
-    if (size || count) {
-      // size_t fwrite(const void *ptr, 0, 0, FILE *stream) -> 0
-      if ((size && *size == 0) || (count && *count == 0))
-        RETURN_VAL(
-          make_unique<UnaryOp>(*ty, value_name(i),
-                               *make_intconst(0, ty->bits()), UnaryOp::Copy));
-    }
-    if (size && count) {
-      auto bytes = *size * *count;
-      // (void)fwrite(const void *ptr, 1, 1, FILE *stream) ->
-      //   (void)fputc(int c, FILE *stream))
-      if (bytes == 1 && i.use_empty() && TLI.has(llvm::LibFunc_fputc)) {
-        fputc_attr();
-        auto &byteTy = get_int_type(8); // FIXME
-        auto &i32 = get_int_type(32);
-        auto call
-          = make_unique<FnCall>(i32, value_name(i), "@fputc", move(attrs));
-        auto load
-          = make_unique<Load>(byteTy, value_name(i) + "#load", *args[0], 1);
-        auto load_zext
-           = make_unique<ConversionOp>(i32, value_name(i) + "#zext", *load,
-                                       ConversionOp::ZExt);
-        call->addArg(*load_zext, move(param_attrs[0]));
-        call->addArg(*args[3], move(param_attrs[1]));
-        BB.addInstr(move(load));
-        BB.addInstr(move(load_zext));
-        RETURN_VAL(move(call));
-      }
-    }
-  }
-  [[fallthrough]];
-  case llvm::LibFunc_fwrite_unlocked:
   case llvm::LibFunc_fread:
   case llvm::LibFunc_fread_unlocked:
     ret_and_args_no_undef();
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
     set_param(0, ParamAttrs::NoCapture);
+    set_param(0, ParamAttrs::NoRead);
+    set_param(3, ParamAttrs::NoCapture);
+    RETURN_EXACT();
+
+  case llvm::LibFunc_fwrite:
+  case llvm::LibFunc_fwrite_unlocked:
+    ret_and_args_no_undef();
+    attrs.set(FnAttrs::NoThrow);
+    attrs.set(FnAttrs::NoFree);
+    set_param(0, ParamAttrs::NoCapture);
+    set_param(0, ParamAttrs::NoWrite);
     set_param(3, ParamAttrs::NoCapture);
     RETURN_EXACT();
 
@@ -253,7 +203,10 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
   case llvm::LibFunc_fputc:
   case llvm::LibFunc_fputc_unlocked:
   case llvm::LibFunc_fstat:
-    fputc_attr();
+    ret_and_args_no_undef();
+    attrs.set(FnAttrs::NoThrow);
+    attrs.set(FnAttrs::NoFree);
+    set_param(1, ParamAttrs::NoCapture);
     RETURN_EXACT();
 
   case llvm::LibFunc_fputs_unlocked:
@@ -397,14 +350,17 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
   case llvm::LibFunc_getenv:
     ret_and_args_no_undef();
     attrs.set(FnAttrs::NoThrow);
-    attrs.set(FnAttrs::NoWrite);
     attrs.set(FnAttrs::NoFree);
+    attrs.mem.setCanOnlyRead();
     set_param(0, ParamAttrs::NoCapture);
     RETURN_EXACT();
 
   case llvm::LibFunc_frexp:
   case llvm::LibFunc_frexpf:
   case llvm::LibFunc_frexpl:
+    attrs.set(FnAttrs::WillReturn);
+    attrs.mem.setCanOnlyWrite(MemoryAccess::Args);
+    [[fallthrough]];
   case llvm::LibFunc_putc:
   case llvm::LibFunc_putc_unlocked:
   case llvm::LibFunc_ungetc:
@@ -420,7 +376,7 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
     ret_and_args_no_undef();
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
-    attrs.set(FnAttrs::NoRead);
+    attrs.mem.setCanOnlyWrite(MemoryAccess::Errno);
     attrs.set(FnAttrs::WillReturn);
     RETURN_EXACT();
 
@@ -433,7 +389,7 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
     ret_and_args_no_undef();
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
-    attrs.set(FnAttrs::NoWrite);
+    attrs.mem.setCanOnlyRead(MemoryAccess::Args);
     attrs.set(FnAttrs::WillReturn);
     set_param(0, ParamAttrs::NoCapture);
     set_param(1, ParamAttrs::NoCapture);
@@ -480,7 +436,7 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
   case llvm::LibFunc_strncat:
   case llvm::LibFunc_strncpy:
     ret_and_args_no_undef();
-    attrs.set(FnAttrs::ArgMemOnly);
+    attrs.mem.setCanOnlyAccess(MemoryAccess::Args);
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
     attrs.set(FnAttrs::WillReturn);
@@ -499,10 +455,9 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
     [[fallthrough]];
   case llvm::LibFunc_strncmp:
     ret_and_args_no_undef();
-    attrs.set(FnAttrs::ArgMemOnly);
+    attrs.mem.setCanOnlyRead(MemoryAccess::Args);
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
-    attrs.set(FnAttrs::NoWrite);
     attrs.set(FnAttrs::WillReturn);
     set_param(0, ParamAttrs::NoCapture);
     set_param(1, ParamAttrs::NoCapture);
@@ -521,28 +476,214 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
   case llvm::LibFunc_memchr:
   case llvm::LibFunc_memrchr:
     ret_and_args_no_undef();
-    attrs.set(FnAttrs::ArgMemOnly);
+    attrs.mem.setCanOnlyRead(MemoryAccess::Args);
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
-    attrs.set(FnAttrs::NoWrite);
     attrs.set(FnAttrs::WillReturn);
     RETURN_APPROX();
 
   case llvm::LibFunc_strstr:
   case llvm::LibFunc_strpbrk:
-    attrs.set(FnAttrs::ArgMemOnly);
+    attrs.mem.setCanOnlyRead(MemoryAccess::Args);
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
-    attrs.set(FnAttrs::NoWrite);
     attrs.set(FnAttrs::WillReturn);
     set_param_deref(0, 1);
     set_param_deref(1, 1);
     set_param(1, ParamAttrs::NoCapture);
     RETURN_APPROX();
 
+  case llvm::LibFunc_abort:
+    attrs.set(FnAttrs::NoFree);
+    attrs.set(FnAttrs::NoReturn);
+    attrs.set(FnAttrs::NoThrow);
+    RETURN_EXACT();
+
   default:
     RETURN_APPROX();
   }
+}
+
+namespace llvm_util {
+
+bool llvm_implict_attrs(llvm::Function &f, const llvm::TargetLibraryInfo &TLI,
+                        FnAttrs &attrs, vector<ParamAttrs> &param_attrs,
+                        const vector<Value*> &args) {
+  llvm::LibFunc libfn = TLI.getLibFunc(f);
+  if (!TLI.has(libfn))
+    return false;
+  return implict_attrs_(libfn, attrs, param_attrs,
+                        f.getReturnType()->isVoidTy(), args);
+}
+
+#undef RETURN_EXACT
+#undef RETURN_APPROX
+
+#define RETURN_VAL(op)  return { op, false }
+#define RETURN_EXACT()  return { nullptr, false }
+#define RETURN_APPROX() return { nullptr, true }
+
+pair<unique_ptr<Instr>, bool>
+known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
+           BasicBlock &BB, const vector<Value*> &args, FnAttrs &&attrs,
+           vector<ParamAttrs> &param_attrs) {
+
+  auto ty = llvm_type2alive(i.getType());
+  if (!ty)
+    RETURN_EXACT();
+
+  auto decl = i.getCalledFunction();
+  if (!decl)
+    RETURN_EXACT();
+
+  llvm::LibFunc libfn = TLI.getLibFunc(*decl);
+  if (libfn == llvm::NotLibFunc)
+    RETURN_EXACT();
+
+  auto tci = parse_fn_tailcall(i);
+
+  switch (libfn) {
+  case llvm::LibFunc_memset: // void* memset(void *ptr, int val, size_t bytes)
+    BB.addInstr(make_unique<Memset>(*args[0], *args[1], *args[2], 1, tci));
+    RETURN_VAL(make_unique<UnaryOp>(*ty, value_name(i), *args[0],
+                                    UnaryOp::Copy));
+
+  // void memset_pattern4(void *ptr, void *pattern, size_t bytes)
+  case llvm::LibFunc_memset_pattern4:
+    RETURN_VAL(make_unique<MemsetPattern>(*args[0], *args[1], *args[2], 4, tci));
+  case llvm::LibFunc_memset_pattern8:
+    RETURN_VAL(make_unique<MemsetPattern>(*args[0], *args[1], *args[2], 8, tci));
+  case llvm::LibFunc_memset_pattern16:
+    RETURN_VAL(make_unique<MemsetPattern>(*args[0], *args[1], *args[2], 16, tci));
+  case llvm::LibFunc_strlen:
+    RETURN_VAL(make_unique<Strlen>(*ty, value_name(i), *args[0], tci));
+  case llvm::LibFunc_memcmp:
+  case llvm::LibFunc_bcmp: {
+    RETURN_VAL(make_unique<Memcmp>(*ty, value_name(i), *args[0], *args[1],
+                                   *args[2], libfn == llvm::LibFunc_bcmp, tci));
+  }
+  case llvm::LibFunc_ffs:
+  case llvm::LibFunc_ffsl:
+  case llvm::LibFunc_ffsll: {
+    bool needs_trunc = &args[0]->getType() != ty;
+    auto *Op = new UnaryOp(args[0]->getType(),
+                           value_name(i) + (needs_trunc ? "#beftrunc" : ""),
+                           *args[0], UnaryOp::FFS);
+    if (!needs_trunc)
+      RETURN_VAL(unique_ptr<UnaryOp>(Op));
+
+    BB.addInstr(unique_ptr<UnaryOp>(Op));
+    RETURN_VAL(
+      make_unique<ConversionOp>(*ty, value_name(i), *Op, ConversionOp::Trunc));
+  }
+
+  case llvm::LibFunc_abs:
+  case llvm::LibFunc_labs:
+  case llvm::LibFunc_llabs:
+    RETURN_VAL(make_unique<BinOp>(*ty, value_name(i), *args[0],
+                                  *make_intconst(1, 1), BinOp::Abs));
+
+  case llvm::LibFunc_fabs:
+  case llvm::LibFunc_fabsf:
+    RETURN_VAL(make_unique<FpUnaryOp>(*ty, value_name(i), *args[0],
+                                      FpUnaryOp::FAbs, parse_fmath(i),
+                                      FpRoundingMode(), FpExceptionMode()));
+
+  case llvm::LibFunc_ceil:
+  case llvm::LibFunc_ceilf:
+    RETURN_VAL(make_unique<FpUnaryOp>(*ty, value_name(i), *args[0],
+                                      FpUnaryOp::Ceil, parse_fmath(i),
+                                      FpRoundingMode(), FpExceptionMode()));
+
+  case llvm::LibFunc_floor:
+  case llvm::LibFunc_floorf:
+    RETURN_VAL(make_unique<FpUnaryOp>(*ty, value_name(i), *args[0],
+                                      FpUnaryOp::Floor, parse_fmath(i),
+                                      FpRoundingMode(), FpExceptionMode()));
+
+  case llvm::LibFunc_nearbyint:
+  case llvm::LibFunc_nearbyintf:
+    RETURN_VAL(make_unique<FpUnaryOp>(*ty, value_name(i), *args[0],
+                                      FpUnaryOp::NearbyInt, parse_fmath(i),
+                                      FpRoundingMode(), FpExceptionMode()));
+
+  case llvm::LibFunc_rint:
+  case llvm::LibFunc_rintf:
+    RETURN_VAL(make_unique<FpUnaryOp>(*ty, value_name(i), *args[0],
+                                      FpUnaryOp::RInt, parse_fmath(i),
+                                      FpRoundingMode(), FpExceptionMode()));
+
+  case llvm::LibFunc_round:
+  case llvm::LibFunc_roundf:
+    RETURN_VAL(make_unique<FpUnaryOp>(*ty, value_name(i), *args[0],
+                                      FpUnaryOp::Round, parse_fmath(i),
+                                      FpRoundingMode(), FpExceptionMode()));
+
+  case llvm::LibFunc_roundeven:
+  case llvm::LibFunc_roundevenf:
+    RETURN_VAL(make_unique<FpUnaryOp>(*ty, value_name(i), *args[0],
+                                      FpUnaryOp::RoundEven, parse_fmath(i),
+                                      FpRoundingMode(), FpExceptionMode()));
+
+  case llvm::LibFunc_trunc:
+  case llvm::LibFunc_truncf:
+    RETURN_VAL(make_unique<FpUnaryOp>(*ty, value_name(i), *args[0],
+                                      FpUnaryOp::Trunc, parse_fmath(i),
+                                      FpRoundingMode(), FpExceptionMode()));
+
+  case llvm::LibFunc_copysign:
+  case llvm::LibFunc_copysignf:
+    RETURN_VAL(make_unique<FpBinOp>(*ty, value_name(i), *args[0], *args[1],
+                                    FpBinOp::CopySign, parse_fmath(i),
+                                    FpRoundingMode(), FpExceptionMode()));
+
+  case llvm::LibFunc_sqrt:
+  case llvm::LibFunc_sqrtf:
+    BB.addInstr(make_unique<Assume>(*args[0], Assume::WellDefined));
+    RETURN_VAL(make_unique<FpUnaryOp>(*ty, value_name(i), *args[0],
+                                      FpUnaryOp::Sqrt, parse_fmath(i),
+                                      FpRoundingMode(), FpExceptionMode()));
+  case llvm::LibFunc_fwrite: {
+    auto size = getInt(*args[1]);
+    auto count = getInt(*args[2]);
+    if (size || count) {
+      // size_t fwrite(const void *ptr, 0, 0, FILE *stream) -> 0
+      if ((size && *size == 0) || (count && *count == 0))
+        RETURN_VAL(
+          make_unique<UnaryOp>(*ty, value_name(i),
+                               *make_intconst(0, ty->bits()), UnaryOp::Copy));
+    }
+    if (size && count) {
+      auto bytes = *size * *count;
+      // (void)fwrite(const void *ptr, 1, 1, FILE *stream) ->
+      //   (void)fputc(int c, FILE *stream))
+      if (bytes == 1 && i.use_empty() && TLI.has(llvm::LibFunc_fputc)) {
+        auto &byteTy = *get_int_type(8); // FIXME
+        auto &i32 = *get_int_type(32);
+        auto load
+          = make_unique<Load>(byteTy, value_name(i) + "#load", *args[0], 1);
+        auto load_zext
+           = make_unique<ConversionOp>(i32, value_name(i) + "#zext", *load,
+                                       ConversionOp::ZExt);
+
+        ENSURE(!implict_attrs_(llvm::LibFunc_fputc, attrs, param_attrs, false,
+                               {load_zext.get(), args[3]}));
+        auto call
+          = make_unique<FnCall>(i32, value_name(i), "@fputc", std::move(attrs));
+        call->addArg(*load_zext, std::move(param_attrs[0]));
+        call->addArg(*args[3], std::move(param_attrs[1]));
+        BB.addInstr(std::move(load));
+        BB.addInstr(std::move(load_zext));
+        RETURN_VAL(std::move(call));
+      }
+    }
+    break;
+  }
+  default:
+    break;
+  }
+
+  return { nullptr, llvm_implict_attrs(*decl, TLI, attrs, param_attrs, args) };
 }
 
 }

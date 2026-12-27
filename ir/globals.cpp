@@ -10,45 +10,45 @@ using namespace std;
 
 namespace IR {
 
-unsigned num_locals_src;
-unsigned num_locals_tgt;
-unsigned num_consts_src;
-unsigned num_globals_src;
-unsigned num_ptrinputs;
-unsigned num_inaccessiblememonly_fns;
-unsigned num_nonlocals;
-unsigned num_nonlocals_src;
-unsigned bits_poison_per_byte;
-unsigned bits_for_ptrattrs;
-unsigned bits_for_bid;
-unsigned bits_for_offset;
-unsigned bits_program_pointer;
-unsigned bits_size_t;
-unsigned bits_ptr_address;
-unsigned bits_byte;
-unsigned strlen_unroll_cnt;
-unsigned memcmp_unroll_cnt;
-bool little_endian;
-bool observes_addresses;
-bool has_malloc;
-bool has_free;
-bool has_alloca;
-bool has_fncall;
-bool has_write_fncall;
-bool has_nocapture;
-bool has_noread;
-bool has_nowrite;
-bool has_dead_allocas;
-bool has_null_block;
-bool does_int_mem_access;
-bool does_ptr_mem_access;
-bool does_ptr_store;
-unsigned heap_block_alignment;
-
-
-bool isUndef(const expr &e) {
-  auto name = e.fn_name();
-  return string_view(name).substr(0, 6) == "undef!";
-}
+unsigned num_locals_src = 128;
+unsigned num_locals_tgt = 128;
+unsigned num_consts_src = 128;
+unsigned num_globals_src = 128;
+unsigned num_ptrinputs = 64;
+unsigned num_inaccessiblememonly_fns = 32;
+unsigned num_nonlocals = 256;
+unsigned num_nonlocals_src = 256;
+unsigned bits_poison_per_byte = 8;
+unsigned bits_for_ptrattrs = 8;
+unsigned bits_for_bid = 64;
+unsigned bits_for_offset = 64;
+unsigned bits_program_pointer = 64;
+unsigned bits_size_t = 64;
+unsigned bits_ptr_address = 64;
+unsigned bits_byte = 8;
+unsigned strlen_unroll_cnt = 8;
+unsigned memcmp_unroll_cnt = 8;
+bool little_endian = true;
+bool observes_addresses = true;
+bool has_int2ptr = true;
+bool has_alloca = true;
+bool has_fncall = true;
+bool has_write_fncall = true;
+bool has_nocapture = true;
+bool has_noread = true;
+bool has_nowrite = true;
+bool has_ptr_arg = true;
+bool has_initializes_attr = true;
+bool has_null_block = true;
+bool null_is_dereferenceable = false;
+bool has_globals_diff_align = true;
+bool does_int_mem_access = true;
+bool does_ptr_mem_access = true;
+bool does_int_load = true;
+bool does_int_store = true;
+bool does_ptr_load = true;
+bool does_ptr_store = true;
+unsigned heap_block_alignment = 8;
+bool has_indirect_fncalls = true;
 
 }

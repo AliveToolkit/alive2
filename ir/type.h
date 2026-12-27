@@ -18,8 +18,11 @@ namespace smt { class Model; }
 
 namespace IR {
 
+static constexpr unsigned max_vector_elements = 65535;
+
 class AggregateType;
 class FloatType;
+class IntType;
 class StructType;
 class SymbolicType;
 class VectorType;
@@ -43,7 +46,7 @@ protected:
 public:
   Type(std::string &&name) : name(std::move(name)) {}
   virtual unsigned bits() const = 0;
-  virtual unsigned np_bits() const;
+  virtual unsigned np_bits(bool fromInt) const;
 
   // to use when one needs the corresponding SMT type
   virtual IR::StateValue getDummyValue(bool non_poison) const = 0;
@@ -61,6 +64,7 @@ public:
   virtual bool isStructType() const;
   virtual bool isVectorType() const;
   bool isAggregateType() const;
+  bool isVoid() const;
 
   virtual smt::expr enforceIntType(unsigned bits = 0) const;
   smt::expr enforceIntOrPtrType() const;
@@ -87,6 +91,7 @@ public:
   smt::expr enforceFloatOrVectorType() const;
   smt::expr enforcePtrOrVectorType() const;
 
+  virtual const IntType* getAsIntType() const;
   virtual const FloatType* getAsFloatType() const;
   virtual const AggregateType* getAsAggregateType() const;
   virtual const StructType* getAsStructType() const;
@@ -107,7 +112,7 @@ public:
 
   // returns pair of refinement constraints for <poison, !poison && value>
   virtual std::pair<smt::expr, smt::expr>
-    refines(const State &src_s, const State &tgt_s, const StateValue &src,
+    refines(State &src_s, State &tgt_s, const StateValue &src,
             const StateValue &tgt) const = 0;
 
   virtual StateValue mkUndef(State &s) const;
@@ -137,7 +142,7 @@ public:
   smt::expr getTypeConstraints() const override;
   void fixup(const smt::Model &m) override;
   std::pair<smt::expr, smt::expr>
-    refines(const State &src_s, const State &tgt_s, const StateValue &src,
+    refines(State &src_s, State &tgt_s, const StateValue &src,
             const StateValue &tgt) const override;
   smt::expr
     mkInput(State &s, const char *name, const ParamAttrs &attrs) const override;
@@ -164,8 +169,9 @@ public:
   void fixup(const smt::Model &m) override;
   bool isIntType() const override;
   smt::expr enforceIntType(unsigned bits = 0) const override;
+  const IntType* getAsIntType() const override;
   std::pair<smt::expr, smt::expr>
-    refines(const State &src_s, const State &tgt_s, const StateValue &src,
+    refines(State &src_s, State &tgt_s, const StateValue &src,
             const StateValue &tgt) const override;
   smt::expr
     mkInput(State &s, const char *name, const ParamAttrs &attrs) const override;
@@ -185,6 +191,8 @@ private:
   FpType fpType = Unknown;
   bool defined = false;
 
+  unsigned expBits() const;
+  unsigned fractionBits() const;
   bool isNaNInt(const smt::expr &e) const;
 
 public:
@@ -194,6 +202,14 @@ public:
   unsigned bits() const override;
   FpType getFpType() const { return fpType; };
 
+  smt::expr getDummyFloat() const;
+  smt::expr getFloat(const smt::expr &v) const;
+  smt::expr fromFloat(State &s, const smt::expr &fp, const Type &from_type,
+                      unsigned nary, const smt::expr &a,
+                      const smt::expr &b = {}, const smt::expr &c = {},
+                      bool quiets_nans = false) const;
+  smt::expr isNaN(const smt::expr &v, bool signalling) const;
+
   IR::StateValue getDummyValue(bool non_poison) const override;
   smt::expr getTypeConstraints() const override;
   smt::expr sizeVar() const override;
@@ -202,16 +218,8 @@ public:
   bool isFloatType() const override;
   smt::expr enforceFloatType() const override;
   const FloatType* getAsFloatType() const override;
-  smt::expr toBV(smt::expr e) const override;
-  IR::StateValue toBV(IR::StateValue v) const override;
-  smt::expr fromBV(smt::expr e) const override;
-  IR::StateValue fromBV(IR::StateValue v) const override;
-  smt::expr toInt(State &s, smt::expr v) const override;
-  IR::StateValue toInt(State &s, IR::StateValue v) const override;
-  smt::expr fromInt(smt::expr v) const override;
-  IR::StateValue fromInt(IR::StateValue v) const override;
   std::pair<smt::expr, smt::expr>
-    refines(const State &src_s, const State &tgt_s, const StateValue &src,
+    refines(State &src_s, State &tgt_s, const StateValue &src,
             const StateValue &tgt) const override;
   smt::expr
     mkInput(State &s, const char *name, const ParamAttrs &attrs) const override;
@@ -231,7 +239,7 @@ public:
 
   PtrType(unsigned addr_space);
   unsigned bits() const override;
-  unsigned np_bits() const override;
+  unsigned np_bits(bool fromInt) const override;
   IR::StateValue getDummyValue(bool non_poison) const override;
   smt::expr getTypeConstraints() const override;
   smt::expr sizeVar() const override;
@@ -244,7 +252,7 @@ public:
   smt::expr fromInt(smt::expr v) const override;
   IR::StateValue fromInt(IR::StateValue v) const override;
   std::pair<smt::expr, smt::expr>
-    refines(const State &src_s, const State &tgt_s, const StateValue &src,
+    refines(State &src_s, State &tgt_s, const StateValue &src,
             const StateValue &tgt) const override;
   StateValue mkUndef(State &s) const override;
   smt::expr
@@ -281,10 +289,11 @@ public:
                      bool fromInt = false) const;
   Type& getChild(unsigned index) const { return *children[index]; }
   bool isPadding(unsigned i) const { return is_padding[i]; }
-  unsigned countPaddings(unsigned to_idx) const;
+  // Maps an index that ignores paddings to the index in children.
+  unsigned paddedIndex(unsigned idx) const;
 
   unsigned bits() const override;
-  unsigned np_bits() const override;
+  unsigned np_bits(bool fromInt) const override;
   // Padding is filled with poison regardless of non_poison.
   IR::StateValue getDummyValue(bool non_poison) const override;
   smt::expr getTypeConstraints() const override;
@@ -302,7 +311,7 @@ public:
   smt::expr fromInt(smt::expr v) const override;
   IR::StateValue fromInt(IR::StateValue v) const override;
   std::pair<smt::expr, smt::expr>
-    refines(const State &src_s, const State &tgt_s, const StateValue &src,
+    refines(State &src_s, State &tgt_s, const StateValue &src,
             const StateValue &tgt) const override;
   StateValue mkUndef(State &s) const override;
   smt::expr
@@ -326,16 +335,20 @@ public:
 
 
 class VectorType final : public AggregateType {
+  bool scalable = false;
+
 public:
   VectorType(std::string &&name) : AggregateType(std::move(name)) {}
-  VectorType(std::string &&name, unsigned elements, Type &elementTy);
+  VectorType(std::string &&name, unsigned elements, Type &elementTy,
+             bool scalable = false);
+
+  bool isScalable() const { return scalable; }
 
   IR::StateValue extract(const IR::StateValue &vector,
                          const smt::expr &index) const;
   IR::StateValue update(const IR::StateValue &vector,
                         const IR::StateValue &val,
                         const smt::expr &idx) const;
-  unsigned np_bits() const override;
   smt::expr getTypeConstraints() const override;
   smt::expr scalarSize() const override;
   bool isVectorType() const override;
@@ -377,7 +390,7 @@ public:
   SymbolicType(std::string &&name, unsigned type_mask);
 
   unsigned bits() const override;
-  unsigned np_bits() const override;
+  unsigned np_bits(bool fromInt) const override;
   IR::StateValue getDummyValue(bool non_poison) const override;
   smt::expr getTypeConstraints() const override;
   smt::expr sizeVar() const override;
@@ -398,6 +411,7 @@ public:
   smt::expr enforceFloatType() const override;
   smt::expr enforceVectorType(
     const std::function<smt::expr(const Type&)> &enforceElem) const override;
+  const IntType* getAsIntType() const override;
   const FloatType* getAsFloatType() const override;
   const AggregateType* getAsAggregateType() const override;
   const StructType* getAsStructType() const override;
@@ -410,7 +424,7 @@ public:
   smt::expr fromInt(smt::expr v) const override;
   IR::StateValue fromInt(IR::StateValue v) const override;
   std::pair<smt::expr, smt::expr>
-    refines(const State &src_s, const State &tgt_s, const StateValue &src,
+    refines(State &src_s, State &tgt_s, const StateValue &src,
             const StateValue &tgt) const override;
   StateValue mkUndef(State &s) const override;
   smt::expr

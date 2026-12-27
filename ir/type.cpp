@@ -6,8 +6,12 @@
 #include "ir/state.h"
 #include "smt/solver.h"
 #include "util/compiler.h"
+#include "util/config.h"
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <charconv>
+#include <cstring>
 #include <numeric>
 #include <sstream>
 
@@ -17,14 +21,18 @@ using namespace std;
 
 static constexpr unsigned var_type_bits = 3;
 static constexpr unsigned var_bw_bits = 11;
-static constexpr unsigned var_vector_elements = 10;
+static constexpr unsigned var_size_bits = 64;
+static constexpr unsigned var_elements_bits = 16;
+static_assert(IR::max_vector_elements == (1u << var_elements_bits) - 1);
 
 
 namespace IR {
 
 VoidType Type::voidTy;
 
-unsigned Type::np_bits() const {
+unsigned Type::np_bits(bool fromInt) const {
+  if (!fromInt)
+    return 1;
   auto bw = bits();
   return min(bw, (unsigned)divide_up(bw * bits_poison_per_byte, bits_byte));
 }
@@ -39,7 +47,7 @@ expr Type::typeVar() const {
 }
 
 expr Type::sizeVar() const {
-  return var("bw", var_bw_bits);
+  return var("bw", var_bw_bits).zext(var_size_bits - var_bw_bits);
 }
 
 expr Type::scalarSize() const {
@@ -110,6 +118,10 @@ bool Type::isVectorType() const {
 
 bool Type::isAggregateType() const {
   return isArrayType() || isStructType() || isVectorType();
+}
+
+bool Type::isVoid() const {
+  return this == &voidTy;
 }
 
 expr Type::enforceIntType(unsigned bits) const {
@@ -198,6 +210,10 @@ expr Type::enforcePtrOrVectorType() const {
            [&](auto &ty) { return ty.enforcePtrType(); });
 }
 
+const IntType* Type::getAsIntType() const {
+  return nullptr;
+}
+
 const FloatType* Type::getAsFloatType() const {
   return nullptr;
 }
@@ -215,9 +231,7 @@ expr Type::toBV(expr e) const {
 }
 
 StateValue Type::toBV(StateValue v) const {
-  auto bw = np_bits();
-  return { toBV(move(v.value)),
-           expr::mkIf(v.non_poison, expr::mkInt(-1, bw), expr::mkUInt(0, bw)) };
+  return { toBV(std::move(v.value)), v.non_poison.toBVBool() };
 }
 
 expr Type::fromBV(expr e) const {
@@ -225,26 +239,26 @@ expr Type::fromBV(expr e) const {
 }
 
 StateValue Type::fromBV(StateValue v) const {
-  return { fromBV(move(v.value)),
+  return { fromBV(std::move(v.value)),
            v.non_poison == expr::mkInt(-1, v.non_poison) };
 }
 
 expr Type::toInt(State &s, expr v) const {
-  return toBV(move(v));
+  return toBV(std::move(v));
 }
 
 StateValue Type::toInt(State &s, StateValue v) const {
-  auto bw = np_bits();
-  return { toInt(s, move(v.value)),
+  auto bw = np_bits(true);
+  return { toInt(s, std::move(v.value)),
            expr::mkIf(v.non_poison, expr::mkInt(-1, bw), expr::mkUInt(0, bw)) };
 }
 
 expr Type::fromInt(expr e) const {
-  return fromBV(move(e));
+  return fromBV(std::move(e));
 }
 
 StateValue Type::fromInt(StateValue v) const {
-  return { fromInt(move(v.value)),
+  return { fromInt(std::move(v.value)),
            v.non_poison.isBool()
              ? expr(v.non_poison)
              : v.non_poison == expr::mkInt(-1, v.non_poison) };
@@ -259,7 +273,7 @@ StateValue Type::mkUndef(State &s) const {
   auto val = getDummyValue(true);
   expr var = expr::mkFreshVar("undef", val.value);
   s.addUndefVar(expr(var));
-  return { move(var), move(val.non_poison) };
+  return { std::move(var), std::move(val.non_poison) };
 }
 
 pair<expr, expr> Type::mkUndefInput(State &s, const ParamAttrs &attrs) const {
@@ -298,7 +312,7 @@ void VoidType::fixup(const Model &m) {
 }
 
 pair<expr, expr>
-VoidType::refines(const State &src_s, const State &tgt_s, const StateValue &src,
+VoidType::refines(State &src_s, State &tgt_s, const StateValue &src,
                   const StateValue &tgt) const {
   return { true, true };
 }
@@ -335,7 +349,7 @@ expr IntType::getTypeConstraints() const {
 }
 
 expr IntType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 expr IntType::operator==(const IntType &rhs) const {
@@ -355,8 +369,12 @@ expr IntType::enforceIntType(unsigned bits) const {
   return bits ? sizeVar() == bits : true;
 }
 
+const IntType* IntType::getAsIntType() const {
+  return this;
+}
+
 pair<expr, expr>
-IntType::refines(const State &src_s, const State &tgt_s, const StateValue &src,
+IntType::refines(State &src_s, State &tgt_s, const StateValue &src,
                  const StateValue &tgt) const {
   return { src.non_poison.implies(tgt.non_poison),
            (src.non_poison && tgt.non_poison).implies(src.value == tgt.value) };
@@ -393,117 +411,161 @@ static array<pair<unsigned, unsigned>, 5> float_sizes = {
   /* BFloat */ make_pair(16, 8),
 };
 
-unsigned FloatType::bits() const {
-  assert(fpType != Unknown);
-  return float_sizes[fpType].first;
+expr FloatType::getDummyFloat() const {
+  expr ty;
+  switch (fpType) {
+  case Half:    ty = expr::mkHalf(0); break;
+  case Float:   ty = expr::mkFloat(0); break;
+  case Double:  ty = expr::mkDouble(0); break;
+  case Quad:    ty = expr::mkQuad(0); break;
+  case BFloat:  ty = expr::mkBFloat(0); break;
+  case Unknown: UNREACHABLE();
+  }
+  return ty;
 }
 
-const FloatType* FloatType::getAsFloatType() const {
-  return this;
-}
+expr FloatType::getFloat(const expr &v) const {
+  expr ty = getDummyFloat();
 
-expr FloatType::toBV(expr e) const {
-  return e.float2BV();
-}
-
-StateValue FloatType::toBV(StateValue v) const {
-  return Type::toBV(move(v));
-}
-
-expr FloatType::fromBV(expr e) const {
-  return e.BV2float(getDummyValue(true).value);
-}
-
-StateValue FloatType::fromBV(StateValue v) const {
-  return Type::fromBV(move(v));
-}
-
-expr FloatType::toInt(State &s, expr fp) const {
-  expr isnan = fp.isNaN();
-  expr val = fp.float2BV();
-
-  if (isnan.isFalse())
-    return val;
-
-  unsigned exp_bits = float_sizes[fpType].second;
-  unsigned fraction_bits = bits() - exp_bits - 1;
-  unsigned var_bits = fraction_bits + 1;
-
-  expr var = expr::mkFreshVar("NaN", expr::mkUInt(0, var_bits));
-  expr fraction = var.extract(fraction_bits - 1, 0);
-
-  // sign bit, exponent (-1), fraction (non-zero)
-  expr nan = var.extract(fraction_bits, fraction_bits)
-                .concat(expr::mkInt(-1, exp_bits))
-                .concat(fraction);
-  s.addPre(fraction != 0);
-  s.addQuantVar(var);
-
-  return expr::mkIf(isnan, nan, val);
-}
-
-StateValue FloatType::toInt(State &s, StateValue v) const {
-  return Type::toInt(s, move(v));
-}
-
-bool FloatType::isNaNInt(const expr &e) const {
-  if (!e.isValid())
-    return false;
-
-  auto bw = e.bits();
-  unsigned exp_bits = float_sizes[fpType].second;
-  unsigned fraction_bits = bw - exp_bits - 1;
-
-  expr sign = e.extract(bw - 1, bw - 1);
-  expr exponent = e.extract(bw - 2, fraction_bits);
-  expr fraction = e.extract(fraction_bits - 1, 0);
-  assert(exponent.bits() == exp_bits);
-
-  expr nan, nan2;
-  unsigned h, l;
-  bool ok = sign.isExtract(nan, h, l) && fraction.isExtract(nan2, h, l) &&
-            nan.eq(nan2);
-  auto nan_name = nan.fn_name();
-  ok &= string_view(nan_name).substr(0, 4) == "NaN!";
-
-  return ok && exponent.isAllOnes();
-}
-
-expr FloatType::fromInt(expr e) const {
-  if (isNaNInt(e))
-    return expr::mkNaN(getDummyValue(true).value);
+  if (isNaNInt(v))
+    return expr::mkNaN(ty);
 
   expr cond, then, els, n, n2;
   // match (ite (isNaN x) int_nan (fp.to_ieee_bv x))
-  if (e.isIf(cond, then, els) &&
+  if (v.isIf(cond, then, els) &&
       cond.isNaNCheck(n) &&
       isNaNInt(then) &&
       els.isfloat2BV(n2) &&
       n.eq(n2))
     return n;
 
-  return fromBV(move(e));
+  return v.BV2float(ty);
 }
 
-StateValue FloatType::fromInt(StateValue v) const {
-  return Type::fromInt(move(v));
+expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
+                          unsigned nary, const expr &a, const expr &b,
+                          const expr &c, bool quiets_nans) const {
+  expr isnan = fp.isNaN();
+  expr val = fp.float2BV();
+
+  if (isnan.isFalse())
+    return val;
+
+  unsigned fraction_bits = fractionBits();
+
+  // sign bit, exponent (-1), qnan bit (1) or snan (0), rest of fraction
+  expr var = s.getFreshNondetVar("#NaN", expr::mkUInt(0, 2));
+
+  ChoiceExpr<expr> exprs;
+
+  // 1) preferred QNaN (1000..00)
+  exprs.add(expr::mkUInt(1, 1).concat_zeros(fraction_bits-1), expr(true));
+
+  // 2) input NaN (unless quiets_nans)
+  // 3) quieted input NaN
+  const FloatType *from_type = from_type0.getAsFloatType();
+
+  auto add_maybe_quiet = [&](const expr &e) {
+    // account for fpext/fptruc
+    auto orig_bw = from_type->fractionBits();
+    expr fraction = e.trunc(orig_bw);
+    expr truncated_is_nan = true;
+
+    if (orig_bw > fraction_bits) {
+      fraction = fraction.extract(orig_bw-1, orig_bw - fraction_bits);
+      truncated_is_nan = fraction != 0;
+    } else if (orig_bw < fraction_bits) {
+      fraction = fraction.concat_zeros(fraction_bits - fraction.bits());
+    }
+    assert(!fraction.isValid() || fraction.bits() == fraction_bits);
+
+    expr qnan = fraction.sign();
+    expr quieted = quiets_nans ? expr::mkUInt(1, 1) : var.extract(0, 0);
+    qnan = expr::mkIf(truncated_is_nan, qnan | quieted, expr::mkUInt(1, 1));
+    exprs.add(qnan.concat(fraction.trunc(fraction_bits - 1)),
+              from_type->getFloat(e).isNaN());
+  };
+  if (nary >= 1) {
+    add_maybe_quiet(a);
+    if (nary >= 2) {
+      add_maybe_quiet(b);
+      if (nary >= 3)
+        add_maybe_quiet(c);
+    }
+  }
+
+  // 4) target specific preferred QNaN (a set, possibly empty)
+  // approximated by adding just one more value
+  auto preferred_qnan_fraction
+    = expr::mkVar("#preferred_qnan", expr::mkUInt(0, fraction_bits - 1));
+  exprs.add(expr::mkUInt(1, 1).concat(preferred_qnan_fraction), expr(true));
+
+  auto [fraction, domain, choice_var, pre] = std::move(exprs)();
+  assert(!domain.isValid() || domain.isTrue());
+  expr nan = var.sign().concat(expr::mkInt(-1, expBits())).concat(fraction);
+  assert(isNaNInt(nan));
+
+  s.addNonDetVar(std::move(choice_var));
+  s.addPre(std::move(pre));
+
+  return expr::mkIf(isnan, nan, val);
+}
+
+expr FloatType::isNaN(const expr &v, bool signalling) const {
+  unsigned fraction_bits = fractionBits();
+
+  expr bits = v.extract(fraction_bits + expBits() - 1, fraction_bits - 1);
+  if (signalling) {
+    expr fraction = v.extract(fraction_bits - 2, 0);
+    return bits == (UINT64_MAX << 1ull) && fraction != 0;
+  } else {
+    return bits == UINT64_MAX;
+  }
+}
+
+unsigned FloatType::bits() const {
+  assert(fpType != Unknown);
+  return float_sizes[fpType].first;
+}
+
+unsigned FloatType::expBits() const {
+  assert(fpType != Unknown);
+  return float_sizes[fpType].second;
+}
+
+unsigned FloatType::fractionBits() const {
+  return bits() - expBits() - 1 /* sign bit */;
+}
+
+const FloatType* FloatType::getAsFloatType() const {
+  return this;
+}
+
+bool FloatType::isNaNInt(const expr &e) const {
+  if (!e.isValid())
+    return false;
+
+  // expr var = s.getFreshNondetVar("#NaN", expr::mkUInt(0, 2));
+  // var.sign().concat(expr::mkInt(-1, exp_bits)).concat(fraction)
+  auto bw = bits();
+
+  expr exponent = e.extract(bw - 2, fractionBits());
+  assert(exponent.bits() == expBits());
+
+  expr nan;
+  unsigned h, l;
+  return exponent.isAllOnes() &&
+         e.sign().isExtract(nan, h, l) &&
+         h == 1 && h == 1 &&
+         nan.fn_name().starts_with("#NaN");
 }
 
 expr FloatType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 StateValue FloatType::getDummyValue(bool non_poison) const {
-  expr e;
-  switch (fpType) {
-  case Half:    e = expr::mkHalf(0); break;
-  case Float:   e = expr::mkFloat(0); break;
-  case Double:  e = expr::mkDouble(0); break;
-  case Quad:    e = expr::mkQuad(0); break;
-  case BFloat:  e = expr::mkBFloat(0); break;
-  case Unknown: UNREACHABLE();
-  }
-  return { move(e), non_poison };
+  return { expr::mkUInt(0, bits()), non_poison };
 }
 
 expr FloatType::getTypeConstraints() const {
@@ -544,8 +606,8 @@ expr FloatType::enforceFloatType() const {
 }
 
 pair<expr, expr>
-FloatType::refines(const State &src_s, const State &tgt_s,
-                   const StateValue &src, const StateValue &tgt) const {
+FloatType::refines(State &src_s, State &tgt_s, const StateValue &src,
+                   const StateValue &tgt) const {
   expr non_poison = src.non_poison && tgt.non_poison;
   return { src.non_poison.implies(tgt.non_poison),
            (src.non_poison && tgt.non_poison).implies(src.value == tgt.value) };
@@ -553,30 +615,44 @@ FloatType::refines(const State &src_s, const State &tgt_s,
 
 expr FloatType::mkInput(State &s, const char *name,
                         const ParamAttrs &attrs) const {
-  switch (fpType) {
-  case Half:    return expr::mkHalfVar(name);
-  case Float:   return expr::mkFloatVar(name);
-  case Double:  return expr::mkDoubleVar(name);
-  case Quad:    return expr::mkQuadVar(name);
-  case BFloat:  return expr::mkBFloatVar(name);
-  case Unknown: UNREACHABLE();
-  }
-  UNREACHABLE();
+  return expr::mkVar(name, bits());
 }
 
 void FloatType::printVal(ostream &os, const State &s, const expr &e) const {
-  if (e.isNaN().isTrue()) {
-    os << "NaN";
-    return;
-  }
-  e.float2BV().printHexadecimal(os);
+  e.printHexadecimal(os);
+  auto f = getFloat(e);
   os << " (";
-  if (e.isFPZero().isTrue()) {
-    os << (e.isFPNegative().isTrue() ? "-0.0" : "+0.0");
-  } else if (e.isInf().isTrue()) {
-    os << (e.isFPNegative().isTrue() ? "-oo" : "+oo");
+  if (isNaN(e, true).isTrue()) {
+    os << "SNaN";
+  } else if (isNaN(e, false).isTrue()) {
+    os << "QNaN";
+  } else if (f.isNaN().isTrue()) {
+    os << "NaN";
+  } else if (f.isFPZero().isTrue()) {
+    os << (f.isFPNegative().isTrue() ? "-0.0" : "+0.0");
+  } else if (f.isInf().isTrue()) {
+    os << (f.isFPNegative().isTrue() ? "-oo" : "+oo");
   } else {
-    os << e.float2Real().numeral_string();
+    uint64_t bits = strtoull(e.numeral_string().data(), nullptr, 10);
+    if (fpType == Float) {
+      float fp;
+      memcpy(&fp, &bits, sizeof(fp));
+      char buf[64];
+      auto [p, ec] = to_chars(buf, buf + sizeof(buf), fp,
+                              chars_format::scientific);
+      *p = '\0';
+      os << buf;
+    } else if (fpType == Double) {
+      double fp;
+      memcpy(&fp, &bits, sizeof(fp));
+      char buf[64];
+      auto [p, ec] = to_chars(buf, buf + sizeof(buf), fp,
+                              chars_format::scientific);
+      *p = '\0';
+      os << buf;
+    } else {
+      os << f.float2Real().numeral_string();
+    }
   }
   os << ')';
 }
@@ -596,7 +672,8 @@ void FloatType::print(ostream &os) const {
 
 
 PtrType::PtrType(unsigned addr_space)
-  : Type(addr_space == 0 ? "*" : "as(" + to_string(addr_space) + ")*"),
+  : Type(addr_space == 0 ? "ptr"
+                         : "ptr addrspace(" + to_string(addr_space) + ')'),
     addr_space(addr_space), defined(true) {}
 
 expr PtrType::ASVar() const {
@@ -607,7 +684,7 @@ unsigned PtrType::bits() const {
   return Pointer::totalBits();
 }
 
-unsigned PtrType::np_bits() const {
+unsigned PtrType::np_bits(bool fromInt) const {
   return 1;
 }
 
@@ -620,7 +697,7 @@ expr PtrType::getTypeConstraints() const {
 }
 
 expr PtrType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 expr PtrType::operator==(const PtrType &rhs) const {
@@ -646,7 +723,7 @@ expr PtrType::toInt(State &s, expr v) const {
 }
 
 StateValue PtrType::toInt(State &s, StateValue v) const {
-  return Type::toInt(s, move(v));
+  return Type::toInt(s, std::move(v));
 }
 
 expr PtrType::fromInt(expr v) const {
@@ -654,13 +731,13 @@ expr PtrType::fromInt(expr v) const {
 }
 
 StateValue PtrType::fromInt(StateValue v) const {
-  return Type::fromInt(move(v));
+  return Type::fromInt(std::move(v));
 }
 
 pair<expr, expr>
-PtrType::refines(const State &src_s, const State &tgt_s, const StateValue &src,
+PtrType::refines(State &src_s, State &tgt_s, const StateValue &src,
                  const StateValue &tgt) const {
-  auto sm = src_s.returnMemory(), tm = tgt_s.returnMemory();
+  auto &sm = src_s.returnMemory(), &tm = tgt_s.returnMemory();
   Pointer p(sm, src.value);
   Pointer q(tm, tgt.value);
 
@@ -683,14 +760,13 @@ PtrType::mkUndefInput(State &s, const ParamAttrs &attrs) const {
 }
 
 void PtrType::printVal(ostream &os, const State &s, const expr &e) const {
-  os << Pointer(s.getMemory(), e);
+  os << Pointer(const_cast<State&>(s).returnMemory(), e);
 }
 
 void PtrType::print(ostream &os) const {
+  os << "ptr";
   if (addr_space != 0)
-    os << "as(" << addr_space << ")*";
-  else
-    os << '*';
+    os << " addrspace(" << addr_space << ')';
 }
 
 
@@ -717,25 +793,30 @@ AggregateType::AggregateType(string &&name, bool symbolic)
 
 AggregateType::AggregateType(string &&name, vector<Type*> &&vchildren,
                              vector<bool> &&vis_padding)
-: Type(move(name)), children(move(vchildren)), is_padding(move(vis_padding)) {
+: Type(std::move(name)), children(std::move(vchildren)), is_padding(std::move(vis_padding)) {
   assert(children.size() == is_padding.size());
   elements = children.size();
 }
 
 expr AggregateType::numElements() const {
-  return defined ? expr::mkUInt(elements, var_vector_elements) :
-                   var("elements", var_vector_elements);
+  return defined ? expr::mkUInt(elements, var_elements_bits) :
+                   var("elements", var_elements_bits);
 }
 
 unsigned AggregateType::numPaddingsConst() const {
-  return is_padding.empty() ? 0 : countPaddings(is_padding.size() - 1);
+  return std::count(is_padding.begin(), is_padding.end(), true);
 }
 
-unsigned AggregateType::countPaddings(unsigned to_idx) const {
-  unsigned count = 0;
-  for (unsigned i = 0; i <= to_idx; ++i)
-    count += is_padding[i];
-  return count;
+unsigned AggregateType::paddedIndex(unsigned idx) const {
+  unsigned seen = 0;
+  for (unsigned i = 0; i < elements; ++i) {
+    if (is_padding[i])
+      continue;
+    if (seen == idx)
+      return i;
+    ++seen;
+  }
+  UNREACHABLE();
 }
 
 expr AggregateType::numElementsExcludingPadding() const {
@@ -764,20 +845,19 @@ StateValue AggregateType::aggregateVals(const vector<StateValue> &vals) const {
       vv = children[idx]->getDummyValue(false);
     else
       vv = vals[val_idx++];
-    vv = children[idx]->toBV(move(vv));
-    v = first ? move(vv) : v.concat(vv);
+    vv = children[idx]->toBV(std::move(vv));
+    v = first ? std::move(vv) : v.concat(vv);
     first = false;
   }
   return v;
 }
 
-StateValue
-AggregateType::extract(const StateValue &val, unsigned index, bool fromInt)
-    const {
+StateValue AggregateType::extract(const StateValue &val, unsigned index,
+                                  bool fromInt) const {
   unsigned total_value = 0, total_np = 0;
   for (unsigned i = 0; i < index; ++i) {
     total_value += children[i]->bits();
-    total_np += children[i]->np_bits();
+    total_np += children[i]->np_bits(fromInt);
   }
 
   unsigned h_val, l_val, h_np, l_np;
@@ -785,22 +865,22 @@ AggregateType::extract(const StateValue &val, unsigned index, bool fromInt)
     h_val = total_value + children[index]->bits() - 1;
     l_val = total_value;
 
-    h_np = total_np + children[index]->np_bits() - 1;
+    h_np = total_np + children[index]->np_bits(fromInt) - 1;
     l_np = total_np;
   } else {
     unsigned high_val = bits() - total_value;
     h_val = high_val - 1;
     l_val = high_val - children[index]->bits();
 
-    unsigned high_np = np_bits() - total_np;
+    unsigned high_np = np_bits(fromInt) - total_np;
     h_np = high_np - 1;
-    l_np = high_np - children[index]->np_bits();
+    l_np = high_np - children[index]->np_bits(fromInt);
   }
 
   StateValue sv(val.value.extract(h_val, l_val),
                 val.non_poison.extract(h_np, l_np));
-  return fromInt ? children[index]->fromInt(move(sv)) :
-                   children[index]->fromBV(move(sv));
+  return fromInt ? children[index]->fromInt(std::move(sv)) :
+                   children[index]->fromBV(std::move(sv));
 }
 
 unsigned AggregateType::bits() const {
@@ -815,14 +895,14 @@ unsigned AggregateType::bits() const {
   return bw;
 }
 
-unsigned AggregateType::np_bits() const {
+unsigned AggregateType::np_bits(bool fromInt) const {
   if (elements == 0)
     // It is set as 1 because zero-width bitvector is invalid.
     return 1;
 
   unsigned bw = 0;
   for (unsigned i = 0; i < elements; ++i) {
-    bw += children[i]->np_bits();
+    bw += children[i]->np_bits(fromInt);
   }
   return bw;
 }
@@ -848,7 +928,7 @@ expr AggregateType::getTypeConstraints() const {
 
 expr AggregateType::sizeVar() const {
   expr elems = numElements();
-  expr sz = expr::mkUInt(0, var_bw_bits);
+  expr sz = expr::mkUInt(0, var_size_bits);
 
   for (unsigned i = 0; i < elements; ++i) {
     sz = expr::mkIf(elems.ugt(i), sz + children[i]->sizeVar(), sz);
@@ -892,7 +972,7 @@ expr AggregateType::enforceAggregateType(vector<Type*> *element_types) const {
 }
 
 expr AggregateType::toBV(expr e) const {
-  return Type::toBV(move(e));
+  return Type::toBV(std::move(e));
 }
 
 StateValue AggregateType::toBV(StateValue v) const {
@@ -900,7 +980,7 @@ StateValue AggregateType::toBV(StateValue v) const {
 }
 
 expr AggregateType::fromBV(expr e) const {
-  return Type::fromBV(move(e));
+  return Type::fromBV(std::move(e));
 }
 
 StateValue AggregateType::fromBV(StateValue v) const {
@@ -919,7 +999,7 @@ StateValue AggregateType::toInt(State &s, StateValue v) const {
   StateValue ret;
   for (unsigned i = 0; i < elements; ++i) {
     auto vv = children[i]->toInt(s, extract(v, i));
-    ret = i == 0 ? move(vv) : (little_endian ? vv.concat(ret) : ret.concat(vv));
+    ret = i == 0 ? std::move(vv) : (little_endian ? vv.concat(ret) : ret.concat(vv));
   }
   return ret;
 }
@@ -936,14 +1016,14 @@ StateValue AggregateType::fromInt(StateValue v) const {
 }
 
 pair<expr, expr>
-AggregateType::refines(const State &src_s, const State &tgt_s,
-                       const StateValue &src, const StateValue &tgt) const {
+AggregateType::refines(State &src_s, State &tgt_s, const StateValue &src,
+                       const StateValue &tgt) const {
   set<expr> poison, value;
   for (unsigned i = 0; i < elements; ++i) {
     auto [p, v] = children[i]->refines(src_s, tgt_s, extract(src, i),
                                        extract(tgt, i));
-    poison.insert(move(p));
-    value.insert(move(v));
+    poison.insert(std::move(p));
+    value.insert(std::move(v));
   }
   return { expr::mk_and(poison), expr::mk_and(value) };
 }
@@ -984,7 +1064,7 @@ const AggregateType* AggregateType::getAsAggregateType() const {
 
 ArrayType::ArrayType(string &&name, unsigned elements, Type &elementTy,
                      Type *paddingTy)
-  : AggregateType(move(name), false) {
+  : AggregateType(std::move(name), false) {
   defined = true;
   if (paddingTy) {
     this->elements = elements * 2;
@@ -1020,9 +1100,12 @@ void ArrayType::print(ostream &os) const {
 }
 
 
-VectorType::VectorType(string &&name, unsigned elements, Type &elementTy)
-  : AggregateType(move(name), false) {
+VectorType::VectorType(string &&name, unsigned elements, Type &elementTy,
+                       bool scalable)
+  : AggregateType(std::move(name), false), scalable(scalable) {
   assert(elements != 0);
+  if (scalable)
+    elements *= util::config::vscale_value;
   this->elements = elements;
   defined = true;
   children.resize(elements, &elementTy);
@@ -1038,7 +1121,7 @@ StateValue VectorType::extract(const StateValue &vector,
   unsigned h_val = elements * bw_elem - 1;
   unsigned l_val = (elements - 1) * bw_elem;
 
-  unsigned bw_np_elem = elementTy.np_bits();
+  unsigned bw_np_elem = elementTy.np_bits(false);
   unsigned bw_np = bw_np_elem * elements;
   expr idx_np = index.zextOrTrunc(bw_np) * expr::mkUInt(bw_np_elem, bw_np);
   unsigned h_np = elements * bw_np_elem - 1;
@@ -1064,7 +1147,7 @@ StateValue VectorType::update(const StateValue &vector,
   expr mask_v = ~expr::mkInt(-1, bw_elem).concat(fill_v).lshr(idx_v);
   expr nv_shifted = val_bv.value.concat(fill_v).lshr(idx_v);
 
-  unsigned bw_np_elem = elementTy.np_bits();
+  unsigned bw_np_elem = elementTy.np_bits(false);
   unsigned bw_np = bw_np_elem * elements;
   expr idx_np = index.zextOrTrunc(bw_np) * expr::mkUInt(bw_np_elem, bw_np);
   expr fill_np = expr::mkUInt(0, bw_np - bw_np_elem);
@@ -1073,12 +1156,6 @@ StateValue VectorType::update(const StateValue &vector,
 
   return fromBV({ (vector.value & mask_v) | nv_shifted,
                   (vector.non_poison & mask_np) | np_shifted});
-}
-
-unsigned VectorType::np_bits() const {
-  if (getChild(0).isPtrType())
-    return elements;
-  return Type::np_bits();
 }
 
 expr VectorType::getTypeConstraints() const {
@@ -1111,14 +1188,19 @@ expr VectorType::enforceVectorType(
 }
 
 void VectorType::print(ostream &os) const {
-  if (elements)
-    os << '<' << elements << " x " << *children[0] << '>';
+  if (!elements)
+    return;
+  os << '<';
+  if (scalable)
+    os << "vscale:" << util::config::vscale_value << " x ";
+  os << (scalable ? elements / util::config::vscale_value : elements)
+     << " x " << *children[0] << '>';
 }
 
 
 StructType::StructType(string &&name, vector<Type*> &&children,
                        vector<bool> &&is_padding)
-  : AggregateType(move(name), move(children), move(is_padding)) {
+  : AggregateType(std::move(name), std::move(children), std::move(is_padding)) {
   elements = this->children.size();
   defined = true;
 }
@@ -1198,8 +1280,8 @@ unsigned SymbolicType::bits() const {
   DISPATCH(bits(), UNREACHABLE());
 }
 
-unsigned SymbolicType::np_bits() const {
-  DISPATCH(np_bits(), UNREACHABLE());
+unsigned SymbolicType::np_bits(bool fromInt) const {
+  DISPATCH(np_bits(fromInt), UNREACHABLE());
 }
 
 StateValue SymbolicType::getDummyValue(bool non_poison) const {
@@ -1225,24 +1307,24 @@ expr SymbolicType::scalarSize() const {
   DISPATCH_EXPR(scalarSize());
 }
 
-expr SymbolicType::operator==(const Type &b) const {
-  if (this == &b)
+expr SymbolicType::operator==(const Type &t) const {
+  if (this == &t)
     return true;
 
-  if (auto rhs = dynamic_cast<const IntType*>(&b))
+  if (auto rhs = dynamic_cast<const IntType*>(&t))
     return isInt() && (i ? *i == *rhs : false);
-  if (auto rhs = dynamic_cast<const FloatType*>(&b))
+  if (auto rhs = dynamic_cast<const FloatType*>(&t))
     return isFloat() && (f ? *f == *rhs : false);
-  if (auto rhs = dynamic_cast<const PtrType*>(&b))
+  if (auto rhs = dynamic_cast<const PtrType*>(&t))
     return isPtr() && (p ? *p == *rhs : false);
-  if (auto rhs = dynamic_cast<const ArrayType*>(&b))
+  if (auto rhs = dynamic_cast<const ArrayType*>(&t))
     return isArray() && (a ? *a == *rhs : false);
-  if (auto rhs = dynamic_cast<const VectorType*>(&b))
+  if (auto rhs = dynamic_cast<const VectorType*>(&t))
     return isVector() && (v ? *v == *rhs : false);
-  if (auto rhs = dynamic_cast<const StructType*>(&b))
+  if (auto rhs = dynamic_cast<const StructType*>(&t))
     return isStruct() && (s ? *s == *rhs : false);
 
-  if (auto rhs = dynamic_cast<const SymbolicType*>(&b)) {
+  if (auto rhs = dynamic_cast<const SymbolicType*>(&t)) {
     expr c(false);
     if (i && rhs->i) c |= isInt()    && *i == *rhs->i;
     if (f && rhs->f) c |= isFloat()  && *f == *rhs->f;
@@ -1250,7 +1332,7 @@ expr SymbolicType::operator==(const Type &b) const {
     if (a && rhs->a) c |= isArray()  && *a == *rhs->a;
     if (v && rhs->v) c |= isVector() && *v == *rhs->v;
     if (s && rhs->s) c |= isStruct() && *s == *rhs->s;
-    return move(c) && typeVar() == rhs->typeVar();
+    return std::move(c) && typeVar() == rhs->typeVar();
   }
   assert(0 && "unhandled case in SymbolicType::operator==");
   UNREACHABLE();
@@ -1324,6 +1406,10 @@ expr SymbolicType::enforceVectorType(
   return v ? (isVector() && v->enforceVectorType(enforceElem)) : false;
 }
 
+const IntType* SymbolicType::getAsIntType() const {
+  return &*i;
+}
+
 const FloatType* SymbolicType::getAsFloatType() const {
   return &*f;
 }
@@ -1347,40 +1433,40 @@ const StructType* SymbolicType::getAsStructType() const {
 }
 
 expr SymbolicType::toBV(expr e) const {
-  DISPATCH(toBV(move(e)), UNREACHABLE());
+  DISPATCH(toBV(std::move(e)), UNREACHABLE());
 }
 
 StateValue SymbolicType::toBV(StateValue val) const {
-  DISPATCH(toBV(move(val)), UNREACHABLE());
+  DISPATCH(toBV(std::move(val)), UNREACHABLE());
 }
 
 expr SymbolicType::fromBV(expr e) const {
-  DISPATCH(fromBV(move(e)), UNREACHABLE());
+  DISPATCH(fromBV(std::move(e)), UNREACHABLE());
 }
 
 StateValue SymbolicType::fromBV(StateValue val) const {
-  DISPATCH(fromBV(move(val)), UNREACHABLE());
+  DISPATCH(fromBV(std::move(val)), UNREACHABLE());
 }
 
 expr SymbolicType::toInt(State &st, expr e) const {
-  DISPATCH(toInt(st, move(e)), UNREACHABLE());
+  DISPATCH(toInt(st, std::move(e)), UNREACHABLE());
 }
 
 StateValue SymbolicType::toInt(State &st, StateValue val) const {
-  DISPATCH(toInt(st, move(val)), UNREACHABLE());
+  DISPATCH(toInt(st, std::move(val)), UNREACHABLE());
 }
 
 expr SymbolicType::fromInt(expr e) const {
-  DISPATCH(fromInt(move(e)), UNREACHABLE());
+  DISPATCH(fromInt(std::move(e)), UNREACHABLE());
 }
 
 StateValue SymbolicType::fromInt(StateValue val) const {
-  DISPATCH(fromInt(move(val)), UNREACHABLE());
+  DISPATCH(fromInt(std::move(val)), UNREACHABLE());
 }
 
 pair<expr, expr>
-SymbolicType::refines(const State &src_s, const State &tgt_s,
-                      const StateValue &src, const StateValue &tgt) const {
+SymbolicType::refines(State &src_s, State &tgt_s, const StateValue &src,
+                      const StateValue &tgt) const {
   DISPATCH(refines(src_s, tgt_s, src, tgt), UNREACHABLE());
 }
 
@@ -1448,8 +1534,12 @@ uint64_t getCommonAccessSize(const IR::Type &ty) {
     // non-pointer vectors are stored/loaded all at once
     if (agg->isVectorType()) {
       auto &elemTy = agg->getChild(0);
-      if (!elemTy.isPtrType())
-        return divide_up(agg->numElementsConst() * elemTy.bits(), 8);
+      if (!elemTy.isPtrType()) {
+        uint64_t bits = agg->numElementsConst() * elemTy.bits();
+        // Non-zero padding only poisons the elements in the last 8-bit byte,
+        // so memory bytes can't be wider than that.
+        return bits % 8 ? 1 : bits / 8;
+      }
     }
 
     uint64_t sz = 1;

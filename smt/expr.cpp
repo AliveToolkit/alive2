@@ -8,10 +8,8 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
-#include <climits>
 #include <limits>
 #include <memory>
-#include <string>
 #include <z3.h>
 
 #define DEBUG_Z3_RC 0
@@ -27,11 +25,11 @@ using namespace util;
 
 // helpers to check if all input arguments are non-null
 #define C(...)                                                                 \
-  if (!isValid() || !expr::allValid( __VA_ARGS__))                             \
+  if (!isValid() || !expr::allValid(__VA_ARGS__)) [[unlikely]]                 \
     return {}
 
 #define C2(...)                                                                \
-  if (!expr::allValid(__VA_ARGS__))                                            \
+  if (!expr::allValid(__VA_ARGS__)) [[unlikely]]                               \
     return {}
 
 
@@ -57,10 +55,13 @@ static expr simplify_const(expr &&e, const expr &input,
     cout << "\n[WARN] missing fold: " << e << "\n->\n" << e.simplify() << '\n';
   }
 #endif
-  return move(e);
+  return std::move(e);
 }
 
 static bool is_power2(const expr &e, unsigned &log) {
+  if (!e.isConst())
+    return false;
+
   if (e.isZero() || !(e & (e - expr::mkUInt(1, e))).isZero())
     return false;
 
@@ -290,13 +291,24 @@ bool expr::isTernaryOp(expr &a, expr &b, expr &c, int z3op) const {
   return false;
 }
 
+expr expr::mkQVar(unsigned n, const expr &type) {
+  C2(type);
+  return Z3_mk_bound(ctx(), n, type.sort());
+}
+
+expr expr::mkQVar(unsigned n, unsigned bits) {
+  return Z3_mk_bound(ctx(), n, mkBVSort(bits));
+}
+
 expr expr::mkVar(const char *name, const expr &type) {
   C2(type);
   return ::mkVar(name, type.sort());
 }
 
-expr expr::mkVar(const char *name, unsigned bits) {
-  return ::mkVar(name, mkBVSort(bits));
+expr expr::mkVar(const char *name, unsigned bits, bool fresh) {
+  auto sort = mkBVSort(bits);
+  return fresh ? Z3_mk_fresh_const(ctx(), name, sort)
+               : ::mkVar(name, sort);
 }
 
 expr expr::mkBoolVar(const char *name) {
@@ -372,6 +384,11 @@ bool expr::isVar() const {
   return false;
 }
 
+bool expr::isQVar() const {
+  C();
+  return Z3_get_ast_kind(ctx(), ast()) == Z3_VAR_AST;
+}
+
 bool expr::isBV() const {
   C();
   return Z3_get_sort_kind(ctx(), sort()) == Z3_BV_SORT;
@@ -380,6 +397,11 @@ bool expr::isBV() const {
 bool expr::isBool() const {
   C();
   return Z3_get_sort_kind(ctx(), sort()) == Z3_BOOL_SORT;
+}
+
+bool expr::isFloat() const {
+  C();
+  return Z3_get_sort_kind(ctx(), sort()) == Z3_FLOATING_POINT_SORT;
 }
 
 bool expr::isTrue() const {
@@ -416,9 +438,7 @@ bool expr::isSMax() const {
 }
 
 expr expr::isNegative() const {
-  C();
-  auto bit = bits() - 1;
-  return extract(bit, bit) == 1;
+  return sign() == 1;
 }
 
 unsigned expr::bits() const {
@@ -440,6 +460,11 @@ bool expr::isInt(int64_t &n) const {
   if (bw < 64)
     n = (int64_t)((uint64_t)n << (64 - bw)) >> (64 - bw);
   return true;
+}
+
+bool expr::isSameTypeOf(const expr &other) const {
+  C(other);
+  return sort() == other.sort();
 }
 
 bool expr::isEq(expr &lhs, expr &rhs) const {
@@ -487,6 +512,10 @@ bool expr::isSignExt(expr &val) const {
   return isUnOp(val, Z3_OP_SIGN_EXT);
 }
 
+bool expr::isAShr(expr &a, expr &b) const {
+  return isBinOp(a, b, Z3_OP_BASHR);
+}
+
 bool expr::isAnd(expr &a, expr &b) const {
   return isBinOp(a, b, Z3_OP_AND);
 }
@@ -532,6 +561,22 @@ bool expr::isLoad(expr &array, expr &idx) const {
   return isBinOp(array, idx, Z3_OP_SELECT);
 }
 
+bool expr::isLambda(expr &body) const {
+  C();
+  if (Z3_is_lambda(ctx(), ast())) {
+    assert(Z3_get_quantifier_num_bound(ctx(), ast()) == 1);
+    body = Z3_get_quantifier_body(ctx(), ast());
+    return true;
+  }
+  return false;
+}
+
+expr expr::lambdaIdxType() const {
+  C();
+  assert(Z3_get_quantifier_num_bound(ctx(), ast()) == 1);
+  return ::mkVar("sort", Z3_get_quantifier_bound_sort(ctx(), ast(), 0));
+}
+
 bool expr::isFPAdd(expr &rounding, expr &lhs, expr &rhs) const {
   return isTernaryOp(rounding, lhs, rhs, Z3_OP_FPA_ADD);
 }
@@ -549,7 +594,39 @@ bool expr::isFPDiv(expr &rounding, expr &lhs, expr &rhs) const {
 }
 
 bool expr::isFPNeg(expr &val) const {
+  if (isBV()) {
+    // extract(signbit, signbit) ^ 1).concat(extract(signbit-1, 0))
+    expr sign, rest, a, b, val, val2;
+    unsigned high, high2, low;
+    auto check_not = [&](const expr &a, const expr &b) {
+      unsigned l;
+      return a.isExtract(val, high, l) && b.isAllOnes() && b.bits() == 1;
+    };
+    return isConcat(sign, rest) &&
+           sign.isBinOp(a, b, Z3_OP_BXOR) &&
+           (check_not(a, b) || check_not(b, a)) &&
+           rest.isExtract(val2, high2, low) &&
+           low == 0 && high2 == high - 1 &&
+           val.eq(val2);
+  }
   return isUnOp(val, Z3_OP_FPA_NEG);
+}
+
+bool expr::isFAbs(expr &val) const {
+  return isUnOp(val, Z3_OP_FPA_ABS);
+}
+
+bool expr::isIsFPZero() const {
+  if (isBV()) {
+    // extract(bits()-2, 0) == 0
+    expr lhs, rhs, v;
+    unsigned high, low;
+    return isEq(lhs, rhs) &&
+           lhs.isExtract(v, high, low) &&
+           high == bits()-2 && low == 0 &&
+           rhs.isZero();
+  }
+  return isAppOf(Z3_OP_FPA_IS_ZERO);
 }
 
 bool expr::isNaNCheck(expr &fp) const {
@@ -658,9 +735,9 @@ expr expr::operator-(const expr &rhs) const {
 expr expr::operator*(const expr &rhs) const {
   unsigned power;
   if (rhs.isConst() && is_power2(rhs, power))
-    return *this << expr::mkUInt(power, sort());
+    return *this << mkUInt(power, sort());
   if (isConst() && is_power2(*this, power))
-    return rhs << expr::mkUInt(power, sort());
+    return rhs << mkUInt(power, sort());
   return binopc(Z3_mk_bvmul, operator*, Z3_OP_BMUL, isOne, isZero);
 }
 
@@ -670,6 +747,9 @@ expr expr::sdiv(const expr &rhs) const {
 
   if (rhs.isZero())
     return rhs;
+
+  if (isZero() || rhs.isOne())
+    return *this;
 
   if (isSMin() && rhs.isAllOnes())
     return mkUInt(0, sort());
@@ -684,11 +764,14 @@ expr expr::udiv(const expr &rhs) const {
   if (rhs.isZero())
     return rhs;
 
+  if (isZero() || rhs.isOne())
+    return *this;
+
   return binop_fold(rhs, Z3_mk_bvudiv);
 }
 
 expr expr::srem(const expr &rhs) const {
-  if (eq(rhs) || (isSMin() && rhs.isAllOnes()))
+  if (eq(rhs) || isZero() || (isSMin() && rhs.isAllOnes()))
     return mkUInt(0, sort());
 
   if (rhs.isZero())
@@ -702,7 +785,7 @@ expr expr::srem(const expr &rhs) const {
 
 expr expr::urem(const expr &rhs) const {
   C();
-  if (eq(rhs))
+  if (eq(rhs) || isZero())
     return mkUInt(0, sort());
 
   uint64_t n, log;
@@ -767,6 +850,15 @@ expr expr::ushl_sat(const expr &rhs) const {
 expr expr::add_no_soverflow(const expr &rhs) const {
   if (min_leading_zeros() >= 2 && rhs.min_leading_zeros() >= 2)
     return true;
+
+  if (rhs.isConst()) {
+    auto v = IntSMin(bits()) - rhs;
+    return rhs.isNegative().isTrue() ? sge(v)
+                                     : sle(v - mkUInt(1, rhs.sort()));
+  }
+  if (isConst())
+    return rhs.add_no_soverflow(*this);
+
   return sext(1) + rhs.sext(1) == (*this + rhs).sext(1);
 }
 
@@ -779,8 +871,14 @@ expr expr::add_no_uoverflow(const expr &rhs) const {
   if (isConst())
     return rhs.add_no_uoverflow(*this);
 
-  auto bw = bits();
-  return (zext(1) + rhs.zext(1)).extract(bw, bw) == 0;
+  return (zext(1) + rhs.zext(1)).sign() == 0;
+}
+
+expr expr::add_no_usoverflow(const expr &rhs) const {
+  if (min_leading_zeros() >= 1 && rhs.min_leading_zeros() >= 1)
+    return true;
+
+  return (zext(1) + rhs.sext(1)).sign() == 0;
 }
 
 expr expr::sub_no_soverflow(const expr &rhs) const {
@@ -790,8 +888,7 @@ expr expr::sub_no_soverflow(const expr &rhs) const {
 }
 
 expr expr::sub_no_uoverflow(const expr &rhs) const {
-  auto bw = bits();
-  return (zext(1) - rhs.zext(1)).extract(bw, bw) == 0;
+  return (zext(1) - rhs.zext(1)).sign() == 0;
 }
 
 expr expr::mul_no_soverflow(const expr &rhs) const {
@@ -865,6 +962,69 @@ expr expr::fshr(const expr &a, const expr &b, const expr &c) {
   return a << (width - c_mod_width) | b.lshr(c_mod_width);
 }
 
+/*
+ * FIXME: the fixed point functions are allowed to round towards zero
+ * or towards negative, but this (and its unsigned friend) only
+ * implements the round-towards-zero behavior. we'll need to fix this
+ * if we run across a target rounding the other way.
+ */
+static expr smul_fix_helper(const expr &a, const expr &b, const expr &c) {
+  auto width = a.bits();
+  expr a2 = a.sext(width), b2 = b.sext(width);
+  expr mul = a2 * b2;
+  expr scale2 = c.zextOrTrunc(2 * width);
+  return mul.ashr(scale2);
+}
+
+expr expr::smul_fix(const expr &a, const expr &b, const expr &c) {
+  C2(a);
+  expr r = smul_fix_helper(a, b, c);
+  return r.trunc(a.bits());
+}
+
+expr expr::smul_fix_no_soverflow(const expr &a, const expr &b, const expr &c) {
+  C2(a);
+  expr r = smul_fix_helper(a, b, c);
+  auto width = a.bits();
+  expr result = r.trunc(width);
+  return result.sext(width) == r;
+}
+
+expr expr::smul_fix_sat(const expr &a, const expr &b, const expr &c) {
+  expr r = smul_fix_helper(a, b, c);
+  auto width = a.bits();
+  return mkIf(smul_fix_no_soverflow(a, b, c),
+              smul_fix(a, b, c),
+              mkIf(r.isNegative(), IntSMin(width), IntSMax(width)));
+}
+
+static expr umul_fix_helper(const expr &a, const expr &b, const expr &c) {
+  auto width = a.bits();
+  expr a2 = a.zext(width), b2 = b.zext(width);
+  expr mul = a2 * b2;
+  expr scale2 = c.zextOrTrunc(2 * width);
+  return mul.lshr(scale2);
+}
+
+expr expr::umul_fix(const expr &a, const expr &b, const expr &c) {
+  C2(a);
+  expr r = umul_fix_helper(a, b, c);
+  return r.trunc(a.bits());
+}
+
+expr expr::umul_fix_no_uoverflow(const expr &a, const expr &b, const expr &c) {
+  C2(a);
+  auto width = a.bits();
+  return umul_fix_helper(a, b, c).extract(width * 2 - 1, width) == 0;
+}
+
+expr expr::umul_fix_sat(const expr &a, const expr &b, const expr &c) {
+  auto width = a.bits();
+  return mkIf(umul_fix_no_uoverflow(a, b, c),
+              umul_fix(a, b, c),
+              IntUMax(width));
+}
+
 expr expr::shl_no_soverflow(const expr &rhs) const {
   return (*this << rhs).ashr(rhs) == *this;
 }
@@ -888,6 +1048,10 @@ static expr log2_rec(const expr &e, unsigned idx, unsigned bw) {
   return expr::mkIf(e.extract(idx, idx) == 1,
                     expr::mkUInt(idx, bw),
                     log2_rec(e, idx - 1, bw));
+}
+
+expr expr::isPowerOf2() const {
+  return *this != 0 && (*this & (*this - mkUInt(1, *this))) == 0;
 }
 
 expr expr::log2(unsigned bw_output) const {
@@ -957,6 +1121,48 @@ expr expr::ctpop() const {
   return res;
 }
 
+expr expr::clmul(const expr &rhs) const {
+  C(rhs);
+  auto nbits = bits();
+
+  auto res = mkUInt(0, sort());
+  for (unsigned i = 0; i < nbits; ++i) {
+    res = res ^ (extract(i, i).sext(nbits - 1) & (rhs << mkUInt(i, sort())));
+  }
+
+  return res;
+}
+
+expr expr::pext(const expr &mask) const {
+  C(mask);
+  auto nbits = bits();
+
+  auto res = mkUInt(0, sort());
+  auto shamt = mkUInt(0, sort());
+  for (unsigned i = 0; i < nbits; ++i) {
+    auto active = mask.extract(i, i).zext(nbits - 1);
+    res = res | ((active & extract(i, i).zext(nbits - 1)) << shamt);
+    shamt = shamt + active;
+  }
+
+  return res;
+}
+
+expr expr::pdep(const expr &mask) const {
+  C(mask);
+  auto nbits = bits();
+
+  auto res = mkUInt(0, sort());
+  auto shamt = mkUInt(0, sort());
+  for (unsigned i = 0; i < nbits; ++i) {
+    auto active = mask.extract(i, i).zext(nbits - 1);
+    res = res | ((active & lshr(shamt)) << mkUInt(i, sort()));
+    shamt = shamt + active;
+  }
+
+  return res;
+}
+
 expr expr::umin(const expr &rhs) const {
   return mkIf(ule(rhs), *this, rhs);
 }
@@ -979,15 +1185,52 @@ expr expr::abs() const {
   return mkIf(sge(mkUInt(0, s)), *this, mkInt(-1, s) * *this);
 }
 
+expr expr::round_up(const expr &power_of_two) const {
+  expr minus_1 = power_of_two - mkUInt(1, power_of_two);
+  return (*this + minus_1) & ~minus_1;
+}
+
+expr expr::round_up_bits(const expr &nbits) const {
+  C();
+  return round_up(mkUInt(1, *this) << nbits.zextOrTrunc(bits()));
+}
+
+expr expr::round_up_bits_no_overflow(const expr &nbits) const {
+  expr power_2 = mkUInt(1, *this) << nbits.zextOrTrunc(bits());
+  expr minus_1 = power_2 - mkUInt(1, power_2);
+  return add_no_uoverflow(minus_1);
+}
+
+#define fold_fp_neg(fn)                                  \
+  do {                                                   \
+  expr cond, neg, v, v2;                                 \
+  if (isIf(cond, neg, v) && neg.isFPNeg(v2) && v.eq(v2)) \
+    return v.fn();                                       \
+} while (0)
+
 expr expr::isNaN() const {
+  fold_fp_neg(isNaN);
+
+  expr v;
+  if (isFPNeg(v) || isFAbs(v))
+    return v.isNaN();
+
   return unop_fold(Z3_mk_fpa_is_nan);
 }
 
 expr expr::isInf() const {
+  fold_fp_neg(isInf);
+
+  expr v;
+  if (isFPNeg(v))
+    return v.isInf();
+
   return unop_fold(Z3_mk_fpa_is_infinite);
 }
 
 expr expr::isFPZero() const {
+  if (isBV())
+    return extract(bits()-2, 0) == 0;
   return unop_fold(Z3_mk_fpa_is_zero);
 }
 
@@ -999,84 +1242,134 @@ expr expr::isFPNegZero() const {
   return isFPZero() && isFPNegative();
 }
 
-// TODO: make rounding mode customizable
-expr expr::fadd(const expr &rhs) const {
-  C(rhs);
-  auto rm = Z3_mk_fpa_round_nearest_ties_to_even(ctx());
-  return simplify_const(Z3_mk_fpa_add(ctx(), rm, ast(), rhs()), *this, rhs);
+expr expr::isFPNormal() const {
+  return unop_fold(Z3_mk_fpa_is_normal);
 }
 
-expr expr::fsub(const expr &rhs) const {
-  C(rhs);
-  auto rm = Z3_mk_fpa_round_nearest_ties_to_even(ctx());
-  return simplify_const(Z3_mk_fpa_sub(ctx(), rm, ast(), rhs()), *this, rhs);
+expr expr::isFPSubNormal() const {
+  return unop_fold(Z3_mk_fpa_is_subnormal);
 }
 
-expr expr::fmul(const expr &rhs) const {
-  C(rhs);
-  auto rm = Z3_mk_fpa_round_nearest_ties_to_even(ctx());
-  return simplify_const(Z3_mk_fpa_mul(ctx(), rm, ast(), rhs()), *this, rhs);
+expr expr::rne() {
+  return Z3_mk_fpa_rne(ctx());
 }
 
-expr expr::fdiv(const expr &rhs) const {
+expr expr::rna() {
+  return Z3_mk_fpa_rna(ctx());
+}
+
+expr expr::rtp() {
+  return Z3_mk_fpa_rtp(ctx());
+}
+
+expr expr::rtn() {
+  return Z3_mk_fpa_rtn(ctx());
+}
+
+expr expr::rtz() {
+  return Z3_mk_fpa_rtz(ctx());
+}
+
+expr expr::fadd(const expr &rhs, const expr &rm) const {
+  C(rhs, rm);
+  return simplify_const(Z3_mk_fpa_add(ctx(), rm(), ast(), rhs()), *this, rhs);
+}
+
+expr expr::fsub(const expr &rhs, const expr &rm) const {
+  C(rhs, rm);
+  return simplify_const(Z3_mk_fpa_sub(ctx(), rm(), ast(), rhs()), *this, rhs);
+}
+
+expr expr::fmul(const expr &rhs, const expr &rm) const {
+  C(rhs, rm);
+  return simplify_const(Z3_mk_fpa_mul(ctx(), rm(), ast(), rhs()), *this, rhs);
+}
+
+expr expr::fdiv(const expr &rhs, const expr &rm) const {
+  C(rhs, rm);
+  return simplify_const(Z3_mk_fpa_div(ctx(), rm(), ast(), rhs()), *this, rhs);
+}
+
+expr expr::frem(const expr &rhs) const {
   C(rhs);
-  auto rm = Z3_mk_fpa_round_nearest_ties_to_even(ctx());
-  return simplify_const(Z3_mk_fpa_div(ctx(), rm, ast(), rhs()), *this, rhs);
+  return simplify_const(Z3_mk_fpa_rem(ctx(), ast(), rhs()), *this, rhs);
 }
 
 expr expr::fabs() const {
+  if (isBV())
+    return mkUInt(0, 1).concat(extract(bits() - 2, 0));
+
+  fold_fp_neg(fabs);
   return unop_fold(Z3_mk_fpa_abs);
 }
 
 expr expr::fneg() const {
+  if (isBV()) {
+    return (~sign()).concat(extract(bits() - 2, 0));
+  }
   return unop_fold(Z3_mk_fpa_neg);
 }
 
-expr expr::sqrt() const {
-  C();
-  auto rm = Z3_mk_fpa_round_nearest_ties_to_even(ctx());
-  return simplify_const(Z3_mk_fpa_sqrt(ctx(), rm, ast()), *this);
+expr expr::copysign(const expr &sign) const {
+  return sign.sign().concat(extract(bits() - 2, 0));
 }
 
-expr expr::fma(const expr &a, const expr &b, const expr &c) {
-  C2(a, b, c);
-  auto rm = Z3_mk_fpa_round_nearest_ties_to_even(ctx());
-  return simplify_const(Z3_mk_fpa_fma(ctx(), rm, a(), b(), c()), a, b, c);
+expr expr::sqrt(const expr &rm) const {
+  C(rm);
+  return simplify_const(Z3_mk_fpa_sqrt(ctx(), rm(), ast()), *this);
+}
+
+std::pair<expr, expr> expr::frexp() const {
+  C();
+  unsigned bits_exponent = Z3_fpa_get_ebits(ctx(), sort());
+  unsigned bits_mantissa = Z3_fpa_get_sbits(ctx(), sort()) - 1;
+  unsigned total_bits    = bits_exponent + bits_mantissa + 1;
+
+  expr rm       = expr::rne();
+  expr bv       = float2BV();
+  unsigned bias = (1 << (bits_exponent - 1)) - 1;
+  expr sign     = bv.sign();
+  expr exponent = bv.extract(total_bits-2, bits_mantissa);
+  expr mantissa = bv.extract(bits_mantissa-1, 0).zext(1);
+
+  expr subnormal = exponent == 0;
+  expr shift = mantissa.ctlz();
+
+  exponent = exponent.zextOrTrunc(32);
+  exponent = expr::mkIf(isFPZero(),
+                        mkUInt(0, exponent),
+                        expr::mkIf(subnormal,
+                          expr::mkInt(1 - bias, 32) - shift.sextOrTrunc(32),
+                          exponent + expr::mkInt(-bias, exponent)
+                        ) + expr::mkUInt(1, exponent));
+
+  expr restore_bit = expr::mkUInt(1, 1).concat_zeros(bits_mantissa);
+  mantissa = expr::mkIf(subnormal, mantissa << shift, mantissa | restore_bit);
+  expr shift2 = expr::mkUInt(1, 1).concat_zeros(bits_mantissa + 1);
+  mantissa = mantissa.uint2fp(*this, rm).fdiv(shift2.uint2fp(*this, rm), rm);
+  mantissa = expr::mkIf(isFPZero(), *this,
+                        expr::mkIf(sign == 0, mantissa, mantissa.fneg()));
+
+  return { std::move(mantissa), std::move(exponent) };
+}
+
+expr expr::fma(const expr &a, const expr &b, const expr &c, const expr &rm) {
+  C2(a, b, c, rm);
+  return simplify_const(Z3_mk_fpa_fma(ctx(), rm(), a(), b(), c()), a, b, c);
 }
 
 expr expr::ceil() const {
-  C();
-  return
-    simplify_const(
-      Z3_mk_fpa_round_to_integral(ctx(), Z3_mk_fpa_rtp(ctx()), ast()), *this);
+  return round(rtp());
 }
 
 expr expr::floor() const {
-  C();
-  return
-    simplify_const(
-      Z3_mk_fpa_round_to_integral(ctx(), Z3_mk_fpa_rtn(ctx()), ast()), *this);
+  return round(rtn());
 }
 
-expr expr::roundna() const {
-  C();
+expr expr::round(const expr &rm) const {
+  C(rm);
   return
-    simplify_const(
-      Z3_mk_fpa_round_to_integral(ctx(), Z3_mk_fpa_rna(ctx()), ast()), *this);
-}
-
-expr expr::roundne() const {
-  C();
-  return
-    simplify_const(
-      Z3_mk_fpa_round_to_integral(ctx(), Z3_mk_fpa_rne(ctx()), ast()), *this);
-}
-
-expr expr::roundtz() const {
-  C();
-  return
-    simplify_const(
-      Z3_mk_fpa_round_to_integral(ctx(), Z3_mk_fpa_rtz(ctx()), ast()), *this);
+    simplify_const(Z3_mk_fpa_round_to_integral(ctx(), rm(), ast()), *this);
 }
 
 expr expr::foeq(const expr &rhs) const {
@@ -1138,9 +1431,9 @@ expr expr::funo(const expr &rhs) const {
 static expr get_bool(const expr &e) {
   expr cond, then, els;
   if (e.isIf(cond, then, els)) {
-    if ((then == 1).isTrue() && (els == 0).isTrue())
+    if (then.isOne() && els.isZero())
       return cond;
-    if ((then == 0).isTrue() && (els == 1).isTrue())
+    if (then.isZero() && els.isOne())
       return !cond;
   }
   return {};
@@ -1246,7 +1539,7 @@ expr expr::cmp_eq(const expr &rhs, bool simplify) const {
       return false;
     return rhs == *this;
   }
-  // constants on rhs from now.
+  // constants on rhs from now on.
 
   if (rhs.isTrue())
     return *this;
@@ -1310,12 +1603,14 @@ expr expr::cmp_eq(const expr &rhs, bool simplify) const {
           // r .. l .. r+sz
           if (l_idx >= r_idx && l_idx < (r_idx + r_bits)) {
             unsigned overlap = min(r_bits - (l_idx - r_idx), l_bits);
+            unsigned r_off = r_idx + r_bits - (l_idx + overlap);
             eqs.add(lhs.extract(l_bits-1, l_bits - overlap) ==
-                    rhs.extract(overlap-1, 0));
+                    rhs.extract(r_off + overlap - 1, r_off));
           }
           else if (r_idx >= l_idx && r_idx < (l_idx + l_bits)) {
             unsigned overlap = min(l_bits - (r_idx - l_idx), r_bits);
-            eqs.add(lhs.extract(overlap-1, 0) ==
+            unsigned l_off = l_idx + l_bits - (r_idx + overlap);
+            eqs.add(lhs.extract(l_off + overlap - 1, l_off) ==
                     rhs.extract(r_bits-1, r_bits - overlap));
           }
         }
@@ -1369,7 +1664,7 @@ expr expr::cmp_eq(const expr &rhs, bool simplify) const {
         return a == b;
 
       // (sext a) == 0 -> a == 0
-      if (b.isZero())
+      if (rhs.isZero())
         return a == mkUInt(0, a);
     }
   }
@@ -1408,6 +1703,14 @@ expr expr::operator||(const expr &rhs) const {
       (rhs.isNot(n) && eq(n)))
     return true;
 
+  // (a & b) | (!a & b) -> b
+  expr a, b, c, d;
+  if (isAnd(a, b) && rhs.isAnd(c, d) && b.eq(d)) {
+    if ((a.isNot(n) && n.eq(c)) ||
+        (c.isNot(n) && n.eq(a)))
+      return b;
+  }
+
   C(rhs);
   Z3_ast args[] = { ast(), rhs() };
   return Z3_mk_or(ctx(), 2, args);
@@ -1419,6 +1722,14 @@ void expr::operator&=(const expr &rhs) {
 
 void expr::operator|=(const expr &rhs) {
   *this = *this || rhs;
+}
+
+expr expr::mk_and(const vector<expr> &vals) {
+  expr ret(true);
+  for (auto &e : vals) {
+    ret &= e;
+  }
+  return ret;
 }
 
 expr expr::mk_and(const set<expr> &vals) {
@@ -1481,20 +1792,29 @@ expr expr::ugt(const expr &rhs) const {
     return false;
 
   uint64_t n;
-  if (rhs.isUInt(n))
-    return uge(mkUInt(n + 1, sort()));
-
+  if (rhs.isUInt(n)) {
+    auto ty = sort();
+    return uge(mkUInt(n, ty) + mkUInt(1, ty));
+  }
   return !ule(rhs);
 }
 
 expr expr::sle(const expr &rhs) const {
-  if (eq(rhs))
+  if (eq(rhs) || rhs.isSMax())
     return true;
 
   return binop_fold(rhs, Z3_mk_bvsle);
 }
 
 expr expr::slt(const expr &rhs) const {
+  C();
+  if (rhs.isSMin())
+    return false;
+
+  int64_t n;
+  if (rhs.isInt(n))
+    return sle(mkInt(n - 1, sort()));
+
   return !rhs.sle(*this);
 }
 
@@ -1507,43 +1827,49 @@ expr expr::sgt(const expr &rhs) const {
 }
 
 expr expr::ule(uint64_t rhs) const {
+  return ule(mkUInt(rhs, *this));
+}
+
+expr expr::ule_extend(uint64_t rhs) const {
   C();
-  return ule(mkUInt(rhs, sort()));
+  if ((unsigned)bit_width(rhs) > bits())
+    return true;
+  return ule(rhs);
 }
 
 expr expr::ult(uint64_t rhs) const {
+  return ult(mkUInt(rhs, *this));
+}
+
+expr expr::ult_extend(uint64_t rhs) const {
   C();
-  return ult(mkUInt(rhs, sort()));
+  if ((unsigned)bit_width(rhs) > bits())
+    return true;
+  return ult(rhs);
 }
 
 expr expr::uge(uint64_t rhs) const {
-  C();
-  return uge(mkUInt(rhs, sort()));
+  return uge(mkUInt(rhs, *this));
 }
 
 expr expr::ugt(uint64_t rhs) const {
-  C();
-  return ugt(mkUInt(rhs, sort()));
+  return ugt(mkUInt(rhs, *this));
 }
 
 expr expr::sle(int64_t rhs) const {
-  C();
-  return sle(mkInt(rhs, sort()));
+  return sle(mkInt(rhs, *this));
 }
 
 expr expr::sge(int64_t rhs) const {
-  C();
-  return sge(mkInt(rhs, sort()));
+  return sge(mkInt(rhs, *this));
 }
 
 expr expr::operator==(uint64_t rhs) const {
-  C();
-  return *this == mkUInt(rhs, sort());
+  return *this == mkUInt(rhs, *this);
 }
 
 expr expr::operator!=(uint64_t rhs) const {
-  C();
-  return *this != mkUInt(rhs, sort());
+  return *this != mkUInt(rhs, *this);
 }
 
 expr expr::sext(unsigned amount) const {
@@ -1606,11 +1932,15 @@ expr expr::concat(const expr &rhs) const {
       l == h2+1 && c.eq(d))
     return a.concat(c.extract(h, l2));
 
+  // (concat const (concat const2 x))
+  if (isConst() && rhs.isConcat(a, b) && a.isConst())
+    return concat(a).concat(b);
+
   return binop_fold(rhs, Z3_mk_concat);
 }
 
 expr expr::concat_zeros(unsigned bits) const {
-  return bits ? concat(expr::mkUInt(0, bits)) : *this;
+  return bits ? concat(mkUInt(0, bits)) : *this;
 }
 
 expr expr::extract(unsigned high, unsigned low, unsigned depth) const {
@@ -1636,6 +1966,14 @@ expr expr::extract(unsigned high, unsigned low, unsigned depth) const {
       if (high < val_bits)
         return val.extract(high, 0);
       return val.sext(high - val_bits + 1);
+    }
+  }
+  {
+    expr a, b;
+    if (isAShr(a, b)) {
+      uint64_t shift;
+      if (b.isUInt(shift) && shift < a.bits() && high + shift < a.bits())
+        return a.extract(high + shift, low + shift);
     }
   }
   {
@@ -1679,7 +2017,7 @@ expr expr::extract(unsigned high, unsigned low, unsigned depth) const {
             return arg;
 
           if (first)
-            extracted = move(arg);
+            extracted = std::move(arg);
           else if (!arg.eq(extracted))
             extracted = expr();
           first = false;
@@ -1699,6 +2037,11 @@ expr expr::extract(unsigned high, unsigned low, unsigned depth) const {
   }
 end:
   return simplify_const(Z3_mk_extract(ctx(), high, low, ast()), *this);
+}
+
+expr expr::sign() const {
+  auto bit = bits() - 1;
+  return extract(bit, bit);
 }
 
 expr expr::toBVBool() const {
@@ -1729,36 +2072,33 @@ expr expr::BV2float(const expr &type) const {
   return simplify_const(Z3_mk_fpa_to_fp_bv(ctx(), ast(), type.sort()), *this);
 }
 
-expr expr::float2Float(const expr &type) const {
-  C(type);
-  auto rm = Z3_mk_fpa_round_nearest_ties_to_even(ctx());
-  return Z3_mk_fpa_to_fp_float(ctx(), rm, ast(), type.sort());
-}
-
-expr expr::fp2sint(unsigned bits) const {
-  C();
-  auto rm = Z3_mk_fpa_rtz(ctx());
-  return simplify_const(Z3_mk_fpa_to_sbv(ctx(), rm, ast(), bits), *this);
-}
-
-expr expr::fp2uint(unsigned bits) const {
-  C();
-  auto rm = Z3_mk_fpa_rtz(ctx());
-  return simplify_const(Z3_mk_fpa_to_ubv(ctx(), rm, ast(), bits), *this);
-}
-
-expr expr::sint2fp(const expr &type) const {
-  C(type);
-  auto rm = Z3_mk_fpa_round_nearest_ties_to_even(ctx());
-  return simplify_const(Z3_mk_fpa_to_fp_signed(ctx(), rm, ast(), type.sort()),
+expr expr::float2Float(const expr &type, const expr &rm) const {
+  C(type, rm);
+  return simplify_const(Z3_mk_fpa_to_fp_float(ctx(), rm(), ast(), type.sort()),
                         *this);
 }
 
-expr expr::uint2fp(const expr &type) const {
-  C(type);
-  auto rm = Z3_mk_fpa_round_nearest_ties_to_even(ctx());
-  return simplify_const(Z3_mk_fpa_to_fp_unsigned(ctx(), rm, ast(), type.sort()),
+expr expr::fp2sint(unsigned bits, const expr &rm) const {
+  C(rm);
+  return simplify_const(Z3_mk_fpa_to_sbv(ctx(), rm(), ast(), bits), *this);
+}
+
+expr expr::fp2uint(unsigned bits, const expr &rm) const {
+  C(rm);
+  return simplify_const(Z3_mk_fpa_to_ubv(ctx(), rm(), ast(), bits), *this);
+}
+
+expr expr::sint2fp(const expr &type, const expr &rm) const {
+  C(type, rm);
+  return simplify_const(Z3_mk_fpa_to_fp_signed(ctx(), rm(), ast(), type.sort()),
                         *this);
+}
+
+expr expr::uint2fp(const expr &type, const expr &rm) const {
+  C(type, rm);
+  return
+    simplify_const(Z3_mk_fpa_to_fp_unsigned(ctx(), rm(), ast(), type.sort()),
+                   *this);
 }
 
 expr expr::mkUF(const char *name, const vector<expr> &args, const expr &range) {
@@ -1804,26 +2144,29 @@ expr expr::store(const expr &idx, const expr &val) const {
   return Z3_mk_store(ctx(), ast(), idx(), val());
 }
 
-expr expr::load(const expr &idx) const {
+expr expr::load(const expr &idx, uint64_t max_idx) const {
   C(idx);
 
   // TODO: add support for alias analysis plugin
   expr array, str_idx, val;
   if (isStore(array, str_idx, val)) { // store(array, idx, val)
+    uint64_t str_idx_val;
+    // loaded idx can't possibly match the stored idx; there's UB otherwise
+    if (str_idx.isUInt(str_idx_val) && str_idx_val > max_idx)
+      return array.load(idx, max_idx);
+
     expr cmp = idx == str_idx;
     if (cmp.isTrue())
       return val;
-    if (cmp.isFalse())
-      return array.load(idx);
+
+    auto loaded = array.load(idx, max_idx);
+    if (cmp.isFalse() || val.eq(loaded))
+      return loaded;
 
   } else if (isConstArray(val)) {
     return val;
-
-  } else if (Z3_get_ast_kind(ctx(), ast()) == Z3_QUANTIFIER_AST &&
-             Z3_is_lambda(ctx(), ast())) {
-    assert(Z3_get_quantifier_num_bound(ctx(), ast()) == 1);
-    expr body = Z3_get_quantifier_body(ctx(), ast());
-    return body.subst({ idx });
+  } else if (isLambda(val)) {
+    return val.subst_var(idx).foldTopLevel();
   }
 
   return Z3_mk_select(ctx(), ast(), idx());
@@ -1836,7 +2179,7 @@ expr expr::mkIf(const expr &cond, const expr &then, const expr &els) {
   if (cond.isFalse())
     return els;
 
-  if (then.isTrue())
+  if (then.isTrue() || cond.eq(then))
     return cond || els;
   if (then.isFalse())
     return !cond && els;
@@ -1851,22 +2194,36 @@ expr expr::mkIf(const expr &cond, const expr &then, const expr &els) {
 
   expr lhs, rhs;
   // (ite (= x 1) 1 0) -> x
-  if (then.isBV() && then.bits() == 1 && then.isOne() && els.isZero() &&
-      cond.isEq(lhs, rhs) && lhs.isBV() && lhs.bits() == 1) {
-    if (lhs.isOne())
-      return rhs;
-    if (rhs.isOne())
-      return lhs;
+  // (ite (= x 1) 0 1) -> (not x)
+  if (then.isBV() && then.bits() == 1 && cond.isEq(lhs, rhs) &&
+      lhs.isBV() && lhs.bits() == 1) {
+    if (then.isOne() && els.isZero()) {
+      if (lhs.isOne())
+        return rhs;
+      if (rhs.isOne())
+        return lhs;
+    }
+    if (then.isZero() && els.isOne()) {
+      if (lhs.isOne())
+        return ~rhs;
+      if (rhs.isOne())
+        return ~lhs;
+    }
   }
+
+  // (ite c a (ite c2 a b)) -> (ite (or c c2) a b)
+  expr cond2, then2, else2;
+  if (els.isIf(cond2, then2, else2) && then.eq(then2))
+    return mkIf(cond || cond2, then, else2);
 
   return Z3_mk_ite(ctx(), cond(), then(), els());
 }
 
 expr expr::mkForAll(const set<expr> &vars, expr &&val) {
   if (vars.empty() || val.isConst() || !val.isValid())
-    return move(val);
+    return std::move(val);
 
-  unique_ptr<Z3_app[]> vars_ast(new Z3_app[vars.size()]);
+  auto vars_ast = make_unique<Z3_app[]>(vars.size());
   unsigned i = 0;
   for (auto &v : vars) {
     vars_ast[i++] = (Z3_app)v();
@@ -1875,7 +2232,23 @@ expr expr::mkForAll(const set<expr> &vars, expr &&val) {
                             val());
 }
 
-expr expr::mkLambda(const expr &var, const expr &val) {
+expr expr::mkForAll(unsigned num_vars, const expr *vars, const char **names,
+                    expr &&val) {
+  if (num_vars == 0 || val.isConst() || !val.isValid())
+    return std::move(val);
+
+  const unsigned max_vars = 4;
+  ENSURE(num_vars <= max_vars);
+  Z3_sort sorts[max_vars];
+  Z3_symbol syms[max_vars];
+  for (unsigned i = 0; i < num_vars; ++i) {
+    sorts[i] = vars[i].sort();
+    syms[i]  = Z3_mk_string_symbol(ctx(), names[i]);
+  }
+  return Z3_mk_forall(ctx(), 0, 0, nullptr, num_vars, sorts, syms, val());
+}
+
+expr expr::mkLambda(const expr &var, const char *var_name, const expr &val) {
   C2(var, val);
 
   if (!val.vars().count(var))
@@ -1885,8 +2258,9 @@ expr expr::mkLambda(const expr &var, const expr &val) {
   if (val.isLoad(array, idx) && idx.eq(var))
     return array;
 
-  auto ast = (Z3_app)var();
-  return Z3_mk_lambda_const(ctx(), 1, &ast, val());
+  auto sort = var.sort();
+  auto name = Z3_mk_string_symbol(ctx(), var_name);
+  return Z3_mk_lambda(ctx(), 1, &sort, &name, val());
 }
 
 expr expr::simplify() const {
@@ -1901,13 +2275,35 @@ expr expr::simplifyNoTimeout() const {
   return Z3_simplify_ex(ctx(), ast(), ctx.getNoTimeoutParam());
 }
 
+expr expr::foldTopLevel() const {
+  expr cond, then, els;
+  if (isIf(cond, then, els))
+    return
+      expr::mkIf(cond.foldTopLevel(), then.foldTopLevel(), els.foldTopLevel());
+
+  expr array, idx;
+  if (isLoad(array, idx) && idx.isConst())
+    return array.load(idx);
+
+  if (isApp()) {
+    bool is_const = true;
+    for (unsigned i = 0, e = getFnNumArgs(); i < e; ++i) {
+      if (!(is_const &= getFnArg(i).isConst()))
+        break;
+    }
+    if (is_const)
+      return simplifyNoTimeout();
+  }
+  return *this;
+}
+
 expr expr::subst(const vector<pair<expr, expr>> &repls) const {
   C();
   if (repls.empty())
     return *this;
 
-  unique_ptr<Z3_ast[]> from(new Z3_ast[repls.size()]);
-  unique_ptr<Z3_ast[]> to(new Z3_ast[repls.size()]);
+  auto from = make_unique<Z3_ast[]>(repls.size());
+  auto to   = make_unique<Z3_ast[]>(repls.size());
 
   unsigned i = 0;
   for (auto &p : repls) {
@@ -1919,6 +2315,12 @@ expr expr::subst(const vector<pair<expr, expr>> &repls) const {
   return Z3_substitute(ctx(), ast(), repls.size(), from.get(), to.get());
 }
 
+expr expr::subst_simplify(const vector<pair<expr, expr>> &repls) const {
+  if (repls.empty())
+    return *this;
+  return subst(repls).simplify();
+}
+
 expr expr::subst(const expr &from, const expr &to) const {
   C(from, to);
   auto f = from();
@@ -1926,18 +2328,24 @@ expr expr::subst(const expr &from, const expr &to) const {
   return Z3_substitute(ctx(), ast(), 1, &f, &t);
 }
 
-expr expr::subst(const vector<expr> &repls) const {
-  C();
-  if (repls.empty())
-    return *this;
+expr expr::subst_var(const expr &repl) const {
+  C(repl);
+  auto r = repl();
+  return Z3_substitute_vars(ctx(), ast(), 1, &r);
+}
 
-  unique_ptr<Z3_ast[]> vars(new Z3_ast[repls.size()]);
+expr expr::propagate(const AndExpr &constraints) const {
+  C();
+  auto from = make_unique<Z3_ast[]>(constraints.exprs.size());
+  auto to   = make_unique<Z3_ast[]>(constraints.exprs.size());
+  expr true_expr(true);
   unsigned i = 0;
-  for (auto &v : repls) {
-    C2(v);
-    vars[i++] = v();
+  for (auto &e : constraints.exprs) {
+    C2(e);
+    from[i] = e();
+    to[i++] = true_expr();
   }
-  return Z3_substitute_vars(ctx(), ast(), repls.size(), vars.get());
+  return Z3_substitute(ctx(), ast(), i, from.get(), to.get());
 }
 
 set<expr> expr::vars() const {
@@ -1962,6 +2370,9 @@ set<expr> expr::vars(const vector<const expr*> &exprs) {
 
     switch (Z3_get_ast_kind(ctx(), ast)) {
     case Z3_VAR_AST:
+      result.emplace(expr(ast));
+      break;
+
     case Z3_NUMERAL_AST:
       break;
 
@@ -2005,23 +2416,61 @@ set<expr> expr::leafs(unsigned max) const {
   unordered_set<Z3_ast> seen;
   set<expr> ret;
   do {
-    auto val = move(worklist.back());
+    auto val = std::move(worklist.back());
     worklist.pop_back();
     if (!seen.emplace(val()).second)
       continue;
 
-    expr cond, then, els;
+    expr cond, then, els, e, array, idx;
+    unsigned high, low;
     if (val.isIf(cond, then, els)) {
-      worklist.emplace_back(move(then));
-      worklist.emplace_back(move(els));
+      worklist.emplace_back(std::move(then));
+      worklist.emplace_back(std::move(els));
+    } else if (val.isExtract(e, high, low) && e.isIf(cond, then, els)) {
+      worklist.emplace_back(then.extract(high, low));
+      worklist.emplace_back(els.extract(high, low));
+    } else if (val.isLoad(array, idx)) {
+      if (array.isStore(array, idx, e)) {
+        worklist.emplace_back(array.load(idx));
+        worklist.emplace_back(std::move(e));
+      } else if (array.isIf(cond, then, els)) {
+        worklist.emplace_back(then.load(idx));
+        worklist.emplace_back(els.load(idx));
+      } else {
+        ret.emplace(std::move(val));
+      }
     } else {
-      ret.emplace(move(val));
+      ret.emplace(std::move(val));
     }
 
     if (ret.size() + worklist.size() >= max) {
       for (auto &v : worklist)
-        ret.emplace(move(v));
+        ret.emplace(std::move(v));
       break;
+    }
+  } while (!worklist.empty());
+
+  return ret;
+}
+
+set<expr> expr::get_apps_of(const char *fn_name, const char *prefix) const {
+  C();
+  vector<expr> worklist = { *this };
+  unordered_set<Z3_ast> seen;
+  set<expr> ret;
+  do {
+    auto val = std::move(worklist.back());
+    worklist.pop_back();
+
+    for (unsigned i = 0, e = val.getFnNumArgs(); i < e; ++i) {
+      expr arg = val.getFnArg(i);
+      if (arg.isApp() && seen.emplace(arg()).second)
+        worklist.emplace_back(std::move(arg));
+    }
+
+    auto str = val.fn_name();
+    if (str == fn_name || str.starts_with(prefix)) {
+      ret.emplace(std::move(val));
     }
   } while (!worklist.empty());
 
@@ -2046,15 +2495,21 @@ void expr::printHexadecimal(ostream &os) const {
   os << (rem == 0 ? *this : zext(4 - rem));
 }
 
-string expr::numeral_string() const {
+string_view expr::numeral_string() const {
   C();
   return Z3_get_numeral_decimal_string(ctx(), ast(), 12);
 }
 
-string expr::fn_name() const {
+string_view expr::fn_name() const {
   if (isApp())
     return Z3_get_symbol_string(ctx(), Z3_get_decl_name(ctx(), decl()));
-  return "";
+  return {};
+}
+
+unsigned expr::getFnNumArgs() const {
+  auto app = isApp();
+  assert(app);
+  return Z3_get_app_num_args(ctx(), app);
 }
 
 expr expr::getFnArg(unsigned i) const {
@@ -2075,10 +2530,12 @@ strong_ordering expr::operator<=>(const expr &rhs) const {
 }
 
 unsigned expr::id() const {
+  C();
   return Z3_get_ast_id(ctx(), ast());
 }
 
 unsigned expr::hash() const {
+  C();
   return Z3_get_ast_hash(ctx(), ast());
 }
 
