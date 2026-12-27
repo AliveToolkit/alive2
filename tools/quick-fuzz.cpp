@@ -19,7 +19,6 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
-#include "llvm/InitializePasses.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/Signals.h"
@@ -27,14 +26,12 @@
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
-#include <algorithm>
 #include <array>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <random>
 #include <sstream>
-#include <utility>
 
 using namespace tools;
 using namespace util;
@@ -844,7 +841,7 @@ void BBFuzzer::go() {
     } break;
     case 1: {
       auto *Dest = BBs[1 + C.choose(NumBBs - 1)];
-      BranchInst::Create(Dest, BBs[i]);
+      UncondBrInst::Create(Dest, BBs[i]);
     } break;
     case 2: {
       auto *Dest1 = BBs[1 + C.choose(NumBBs - 1)];
@@ -861,7 +858,7 @@ void BBFuzzer::go() {
                         : (Value *)ConstantInt::get(IntTy, C.choose(20));
         Cond = new ICmpInst(BBs[i], VG.randomPred(), LHS, RHS);
       }
-      BranchInst::Create(Dest1, Dest2, Cond, BBs[i]);
+      CondBrInst::Create(Cond, Dest1, Dest2, BBs[i]);
     } break;
     case 3: {
       unsigned long NumCases = 1 + C.choose(2 * NumBBs);

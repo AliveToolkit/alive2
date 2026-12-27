@@ -233,6 +233,18 @@ BasicBlock& Function::insertBBAfter(string_view name, const BasicBlock &bb) {
 
 void Function::removeBB(BasicBlock &BB) {
   assert(BB.getName() != "#sink");
+
+  aggregates.erase(
+    remove_if(aggregates.begin(), aggregates.end(),
+      [&](const auto &agg) {
+        for (auto *v : agg->getVals())
+          for (auto &i : BB.instrs())
+            if (v == &i)
+              return true;
+        return false;
+      }),
+    aggregates.end());
+
   BBs.erase(BB.getName());
 
   for (auto I = BB_order.begin(), E = BB_order.end(); I != E; ++I) {
@@ -596,10 +608,6 @@ void Function::unroll(unsigned k) {
   // computed bottom-up during the post-order traversal below
   unordered_map<BasicBlock*, vector<BasicBlock*>> loop_nodes;
 
-  // grab all value users before duplication so the list is shorter
-  auto users = getUsers();
-  auto phi_preds = getPhiPredecessors(*this);
-
   // traverse each loop tree in post-order
   while (!worklist.empty()) {
     auto [header, height, flag] = worklist.back();
@@ -632,6 +640,12 @@ void Function::unroll(unsigned k) {
       }
     }
 
+    // Grab value users before duplicating the current loop so the list stays
+    // shorter. This must be refreshed per loop because unrolling an inner loop
+    // can introduce phis that outer-loop exits now use.
+    auto users = getUsers();
+    auto phi_preds = getPhiPredecessors(*this);
+
     // map: original BB -> {BB} U copies-of-BB
     unordered_map<const BasicBlock*, vector<BasicBlock*>> bbmap;
     for (auto *bb : loop_bbs) {
@@ -642,7 +656,7 @@ void Function::unroll(unsigned k) {
     set<pair<BasicBlock*, BasicBlock*>> exit_edges;
     for (auto *bb : loop_bbs) {
       for (auto &dst : bb->targets()) {
-        if (!bbmap.count(&dst)) {
+        if (&dst != &sink && !bbmap.count(&dst)) {
           exit_edges.emplace(bb, const_cast<BasicBlock*>(&dst));
           header->addExitBlock(const_cast<BasicBlock*>(&dst));
         }
@@ -1187,9 +1201,16 @@ void LoopAnalysis::run() {
   // Construct the loop forest (0 or more loop trees)
   for (unsigned i = 0; i < bb_count; ++i) {
     auto h = header[i];
+    // Give every loop header a key of its own. A header only ever acquires one
+    // as a side effect of a body block naming it as parent, so a loop whose
+    // body is just the header itself (a self loop) would otherwise be absent
+    // from the forest and consumers walking it top-down would not see a loop
+    // there at all.
+    if (type[i] != nonheader)
+      (void)forest[node[i]];
+
     if (h == 0 && type[i] != nonheader) {
       roots.emplace_back(node[i]);
-      (void)forest[node[i]];
     }
     else if (h != 0 || type[i] != nonheader) {
       parent.emplace(node[i], node[h]);
@@ -1224,5 +1245,4 @@ void LoopAnalysis::printDot(ostream &os) const {
   os << "}\n";
 }
 
-} 
-
+}

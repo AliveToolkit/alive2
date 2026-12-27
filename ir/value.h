@@ -9,7 +9,6 @@
 #include "smt/expr.h"
 #include <ostream>
 #include <string>
-#include <variant>
 
 namespace smt { class Model; }
 
@@ -105,9 +104,11 @@ public:
 
 class AggregateValue final : public Value {
   std::vector<Value*> vals;
+  bool splat;
 public:
-  AggregateValue(Type &type, std::vector<Value*> &&vals);
+  AggregateValue(Type &type, std::vector<Value*> &&vals, bool splat = false);
   auto& getVals() const { return vals; }
+  bool isSplat() const { return splat; }
   void rauw(const Value &what, Value &with) override;
   smt::expr getTypeConstraints() const override;
   void print(std::ostream &os) const override;
@@ -119,7 +120,7 @@ class Input final : public Value {
   std::string smt_name;
   ParamAttrs attrs;
   std::string getSMTName(unsigned child) const;
-  StateValue mkInput(State &s, const Type &ty, unsigned child) const;
+  StateValue mkInput(State &s, const Type &ty, unsigned &next_child) const;
 public:
   Input(Type &type, std::string &&name);
   void setAttributes(ParamAttrs &&new_attrs);

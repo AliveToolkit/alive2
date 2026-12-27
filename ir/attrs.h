@@ -71,6 +71,7 @@ public:
                    ZeroExt = 1<<13, SignExt = 1<<14, InReg = 1<<15,
                    NoFPClass = 1<<16, DeadOnUnwind = 1<<17,
                    Writable = 1<<18, DeadOnReturn = 1<<19,
+                   NoFree = 1<<20, NoFreeObj = 1<<21,
                    IsArg = 1<<31 // used internally to make values as arguments
                   };
 
@@ -93,6 +94,14 @@ public:
   bool poisonImpliesUB() const;
 
   uint64_t getDerefBytes() const;
+
+  // The max byte size that can be used to compare the contents of a byval
+  // argument. Returns 0 if not byval or if the callee cannot read it.
+  uint64_t getByValByteSize() const;
+
+  // Alignment of the copy of a byval argument, or 0 if not byval.
+  uint64_t getByValAlign() const { return has(ByVal) ? align : 0; }
+
   uint64_t maxAccessSize() const;
 
   void merge(const ParamAttrs &other);
@@ -136,7 +145,8 @@ public:
                    DereferenceableOrNull = 1 << 10,
                    NullPointerIsValid = 1 << 11,
                    AllocSize = 1 << 12, ZeroExt = 1<<13,
-                   SignExt = 1<<14, NoFPClass = 1<<15, Asm = 1<<16 };
+                   SignExt = 1<<14, NoFPClass = 1<<15, Asm = 1<<16,
+                   NoFreeObj = 1<<17 };
 
   FnAttrs(unsigned bits = None) : bits(bits) {}
 
@@ -200,10 +210,15 @@ struct FastMathFlags final {
 
 struct FpRoundingMode final {
   enum Mode { RNE, RNA, RTP, RTN, RTZ, Dynamic, Default } mode;
+  // llvm.fptrunc.round uses the specified rounding mode regardless of
+  // what the dynamic one is; this is 'overriding'
+  bool overriding = false;
   FpRoundingMode() : mode(Default) {}
-  FpRoundingMode(Mode mode) : mode(mode) {}
+  FpRoundingMode(Mode mode, bool overriding = false)
+      : mode(mode), overriding(overriding) {}
   bool isDynamic() const { return mode == Dynamic; }
   bool isDefault() const { return mode == Default; }
+  bool isOverriding() const { return overriding; }
   Mode getMode() const { return mode; }
   smt::expr toSMT() const;
   friend std::ostream& operator<<(std::ostream &os, FpRoundingMode rounding);
@@ -227,7 +242,8 @@ struct TailCallInfo final {
   // Determine if callee and caller have the same calling convention.
   bool has_same_calling_convention = true;
 
-  void check(State &s, const Instr &i, const std::vector<PtrInput> &args) const;
+  void check(State &s, const Instr &i, const std::vector<PtrInput> &args,
+             const smt::expr *size = nullptr) const;
   friend std::ostream& operator<<(std::ostream &os, const TailCallInfo &tci);
 };
 

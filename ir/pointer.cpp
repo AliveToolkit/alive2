@@ -77,12 +77,10 @@ Pointer::Pointer(const Memory &m, const expr &bid, const expr &offset,
   assert(!bid.isValid() || !offset.isValid() || p.bits() == totalBits());
 }
 
-Pointer::Pointer(const Memory &m, const char *var_name,
-                 const ParamAttrs &attr, const set<expr> &fn_vars)
+Pointer::Pointer(const Memory &m, const char *var_name, const ParamAttrs &attr)
   : m(const_cast<Memory&>(m)) {
   auto ty = expr::mkUInt(0, bitsShortBid() + bits_for_offset);
-  vector<expr> vars(fn_vars.begin(), fn_vars.end());
-  p = expr::mkUF(var_name, vars, ty)
+  p = expr::mkVar(var_name, ty)
         .zext(hasLocalBit() + (1 + padding_logical()) * hasLogicalBit());
   if (bits_for_ptrattrs)
     p = p.concat(attr_to_bitvec(attr));
@@ -234,10 +232,12 @@ expr Pointer::isConstGlobal() const {
 }
 
 expr Pointer::isWritableGlobal() const {
+  if (num_globals_src == num_consts_src)
+    return false;
+
   auto bid = getShortBid();
   return !isLocal() &&
          bid.uge(has_null_block + num_consts_src) &&
-         expr(num_globals_src > 0) &&
          bid.ule(has_null_block + num_globals_src - 1);
 }
 
@@ -423,6 +423,17 @@ expr Pointer::isOfBlock(const Pointer &block, const expr &bytes,
 
   return addr.uge(block_addr) &&
          addr.ult(block_addr + block_size.zextOrTrunc(bits_ptr_address));
+}
+
+expr Pointer::refersToBlock(const Pointer &block) const {
+  expr is_log = isLogical();
+  expr log    = getBid() == block.getBid();
+  if (is_log.isTrue())
+    return log;
+
+  // physical pointers don't have a bid; must compare the address
+  expr one = expr::mkUInt(1, block.blockSizeOffsetT());
+  return expr::mkIf(is_log, log, isOfBlock(block, one, true));
 }
 
 expr Pointer::isInboundsOf(const Pointer &block, const expr &bytes0,
@@ -847,14 +858,25 @@ expr Pointer::refined(const Pointer &other) const {
 }
 
 expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
-                             const expr &byval_bytes) const {
+                             const expr &byval_bytes,
+                             const expr &byval_read) const {
   bool is_asm = other.m.isAsmMode();
+
+  // A byval argument is a copy of the pointee's first byval_bytes bytes; the
+  // value of the pointer itself is irrelevant. The contents only matter if the
+  // callee can read them.
+  expr is_byval = byval_bytes != 0;
+  expr cmp_bytes = is_byval && byval_read;
+  expr byval = true;
+  if (!cmp_bytes.isFalse())
+    byval = cmp_bytes.implies(
+              m.bytesRefined(*this, other.m, other, byval_bytes, undef));
+
+  if (is_byval.isTrue())
+    return byval;
+
   auto [p1l, d1] = toLogicalLocal();
   auto [p2l, d2] = other.toLogicalLocal();
-
-  // TODO: check block value for byval_bytes
-  if (!byval_bytes.isZero())
-    return true;
 
   expr local = d2 && (p2l.isLocal() || p2l.isByval()) &&
                at_least_same_offseting(p1l, p2l, false);
@@ -867,8 +889,13 @@ expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
 
   expr nonlocal = is_asm ? getAddress() == other.getAddress() : *this == other;
 
-  return expr::mkIf(isNull(), other.isNull(),
-                    expr::mkIf(d1 && p1l.isLocal(), local, nonlocal));
+  expr ptr = expr::mkIf(
+      isNull(), other.isNull(),
+      // allow log(0, offset) -> phy(offset), as in refined()
+      expr::mkIf(isLogical() && !other.isLogical() && !is_asm && getBid() == 0,
+                 getAddress() == other.getAddress(),
+                 expr::mkIf(d1 && p1l.isLocal(), local, nonlocal)));
+  return expr::mkIf(is_byval, byval, ptr);
 }
 
 expr Pointer::isWritable() const {

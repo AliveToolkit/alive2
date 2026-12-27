@@ -129,7 +129,9 @@ StateValue GlobalVariable::toSMT(State &s) const {
 }
 
 
-static string agg_str(const Type &ty, vector<Value*> &vals) {
+static string agg_str(const Type &ty, vector<Value*> &vals, bool splat) {
+  if (splat)
+    return "splat (" + vals[0]->getName() + ')';
   auto agg = ty.getAsAggregateType();
   string r = "{ ";
   unsigned j = 0;
@@ -144,15 +146,23 @@ static string agg_str(const Type &ty, vector<Value*> &vals) {
   return r + " }";
 }
 
-AggregateValue::AggregateValue(Type &type, vector<Value*> &&vals)
-  : Value(type, agg_str(type, vals)), vals(std::move(vals)) {}
+AggregateValue::AggregateValue(Type &type, vector<Value*> &&vals, bool splat)
+  : Value(type, agg_str(type, vals, splat)), vals(std::move(vals)),
+    splat(splat) {
+  assert(!splat || this->vals.size() == 1);
+}
 
 StateValue AggregateValue::toSMT(State &s) const {
+  auto *aty = getType().getAsAggregateType();
   vector<StateValue> state_vals;
-  for (auto *val : vals) {
-    state_vals.emplace_back(val->toSMT(s));
+  if (splat) {
+    state_vals.resize(aty->numElementsConst(), vals[0]->toSMT(s));
+  } else {
+    for (auto *val : vals) {
+      state_vals.emplace_back(val->toSMT(s));
+    }
   }
-  return getType().getAsAggregateType()->aggregateVals(state_vals);
+  return aty->aggregateVals(state_vals);
 }
 
 void AggregateValue::rauw(const Value &what, Value &with) {
@@ -160,7 +170,7 @@ void AggregateValue::rauw(const Value &what, Value &with) {
     if (val == &what)
       val = &with;
   }
-  setName(agg_str(getType(), vals));
+  setName(agg_str(getType(), vals, splat));
 }
 
 expr AggregateValue::getTypeConstraints() const {
@@ -174,6 +184,10 @@ expr AggregateValue::getTypeConstraints() const {
       continue;
     r &= val->getTypeConstraints();
   }
+  if (splat)
+    return r && getType().enforceVectorType([&](auto &ty) {
+      return ty == *types[0];
+    });
   return r && getType().enforceAggregateType(&types);
 }
 
@@ -211,18 +225,19 @@ string Input::getSMTName(unsigned child) const {
   return smt_name;
 }
 
-StateValue Input::mkInput(State &s, const Type &ty, unsigned child) const {
+StateValue Input::mkInput(State &s, const Type &ty, unsigned &next_child) const {
   if (auto agg = ty.getAsAggregateType()) {
     vector<StateValue> vals;
     for (unsigned i = 0, e = agg->numElementsConst(); i < e; ++i) {
       if (agg->isPadding(i))
         continue;
-      auto name = getSMTName(child + i);
-      vals.emplace_back(mkInput(s, agg->getChild(i), child + i));
+      vals.emplace_back(mkInput(s, agg->getChild(i), next_child));
     }
     return agg->aggregateVals(vals);
   }
 
+  // Number non-padding scalar leaves in depth-first order.
+  unsigned child = next_child++;
   expr val;
   if (hasAttribute(ParamAttrs::ByVal)) {
     unsigned bid;
@@ -275,7 +290,8 @@ bool Input::isUndefMask(const expr &e) {
 }
 
 StateValue Input::toSMT(State &s) const {
-  return mkInput(s, getType(), 0);
+  unsigned next_child = 0;
+  return mkInput(s, getType(), next_child);
 }
 
 void Input::merge(const ParamAttrs &other) {

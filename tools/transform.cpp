@@ -14,7 +14,6 @@
 #include "util/symexec.h"
 #include <algorithm>
 #include <bit>
-#include <climits>
 #include <iostream>
 #include <map>
 #include <numeric>
@@ -90,11 +89,11 @@ static void print_single_varval(ostream &os, State &st, const Model &m,
   }
 }
 
-void tools::print_model_val(ostream &os, State &st, const Model &m,
-                            const Value *var, const Type &type,
-                            const StateValue &val, unsigned child) {
+static void print_model_val_impl(ostream &os, State &st, const Model &m,
+                                 const Value *var, const Type &type,
+                                 const StateValue &val, unsigned &next_child) {
   if (!type.isAggregateType()) {
-    print_single_varval(os, st, m, var, type, val, child);
+    print_single_varval(os, st, m, var, type, val, next_child++);
     return;
   }
 
@@ -103,10 +102,18 @@ void tools::print_model_val(ostream &os, State &st, const Model &m,
   for (unsigned i = 0, e = agg->numElementsConst(); i < e; ++i) {
     if (i != 0)
       os << ", ";
-    tools::print_model_val(os, st, m, var, agg->getChild(i),
-                           agg->extract(val, i), child + i);
+    unsigned padding_child = 0;
+    print_model_val_impl(os, st, m, agg->isPadding(i) ? nullptr : var,
+                          agg->getChild(i), agg->extract(val, i),
+                          agg->isPadding(i) ? padding_child : next_child);
   }
   os << (type.isStructType() ? " }" : " >");
+}
+
+void tools::print_model_val(ostream &os, State &st, const Model &m,
+                            const Value *var, const Type &type,
+                            const StateValue &val, unsigned child) {
+  print_model_val_impl(os, st, m, var, type, val, child);
 }
 
 
@@ -363,14 +370,16 @@ static bool error(Errors &errs, State &src_state, State &tgt_state,
 
 
 static void instantiate_undef(const Input *in, map<expr, expr> &instances,
-                              const Type &ty, unsigned child) {
+                              const Type &ty, unsigned &next_child) {
   if (auto agg = ty.getAsAggregateType()) {
     for (unsigned i = 0, e = agg->numElementsConst(); i < e; ++i) {
       if (!agg->isPadding(i))
-        instantiate_undef(in, instances, agg->getChild(i), child + i);
+        instantiate_undef(in, instances, agg->getChild(i), next_child);
     }
     return;
   }
+
+  unsigned child = next_child++;
 
   // Bail out if it gets too big. It's unlikely we can solve it anyway.
   if (instances.size() >= 128 || hit_half_memory_limit())
@@ -450,8 +459,10 @@ static expr preprocess(const Transform &t, const set<expr> &qvars0,
   map<expr, expr> instances({ { std::move(e), true } });
 
   for (auto &i : t.src.getInputs()) {
-    if (auto in = dynamic_cast<const Input*>(&i))
-      instantiate_undef(in, instances, i.getType(), 0);
+    if (auto in = dynamic_cast<const Input*>(&i)) {
+      unsigned next_child = 0;
+      instantiate_undef(in, instances, i.getType(), next_child);
+    }
   }
 
   expr insts(false);
@@ -913,79 +924,133 @@ static pair<Value*, uint64_t> collect_gep_offsets(Value &v) {
   Value *ptr = &v;
   uint64_t offset = 0;
 
-  while (true) {
-    if (auto gep = dynamic_cast<GEP*>(ptr)) {
-      uint64_t off = gep->getMaxGEPOffset();
-      if (off != UINT64_MAX) {
-        ptr = &gep->getPtr();
-        offset += off;
-        continue;
-      }
+  while (auto gep = dynamic_cast<GEP*>(ptr)) {
+    uint64_t gep_off = 0;
+    for (auto &[size, idx, scalable] : gep->getIdxs()) {
+      auto n = getInt(*idx);
+      if (!n || scalable)
+        return { ptr, offset };
+      gep_off += size * (uint64_t)*n;
     }
-    break;
+    ptr = &gep->getPtr();
+    offset += gep_off;
   }
 
   return { ptr, offset };
 }
 
-static unsigned returns_nonlocal(const Instr &inst,
-                                 set<pair<Value*, uint64_t>> &cache) {
-  bool rets_nonloc = false;
+// Collect the byte offsets of the pointers in a value of the given type when
+// it's stored in memory.
+static void collect_ptr_offsets(const Type &ty, uint64_t offset,
+                                vector<uint64_t> &offsets) {
+  if (num_ptrs(ty) == 0)
+    return;
 
-  if (dynamic_cast<const FnCall*>(&inst) ||
-      isCast(ConversionOp::Int2Ptr, inst)) {
-    rets_nonloc = true;
+  if (ty.isPtrType()) {
+    offsets.emplace_back(offset);
+    return;
   }
-  else if (auto load = dynamic_cast<const Load *>(&inst)) {
-    if (may_be_nonlocal(&load->getPtr())) {
-      rets_nonloc = cache.emplace(collect_gep_offsets(load->getPtr())).second;
-    }
+
+  auto aty = ty.getAsAggregateType();
+  for (unsigned i = 0, e = aty->numElementsConst(); i != e; ++i) {
+    auto &child = aty->getChild(i);
+    if (!aty->isPadding(i))
+      collect_ptr_offsets(child, offset, offsets);
+    offset += Memory::getStoreByteSize(child);
   }
-  return rets_nonloc ? num_ptrs(inst.getType()) : 0;
+}
+
+// Whether the instruction may change the pointers stored in memory to something
+// other than null or a pointer that is already known.
+static bool may_write_unknown_ptrs(const Instr &inst) {
+  if (auto call = dynamic_cast<const FnCall*>(&inst)) {
+    auto &attrs = call->getAttributes();
+    return !attrs.isAlloc() &&
+           (attrs.mem.canWrite(MemoryAccess::Args) ||
+            attrs.mem.canWrite(MemoryAccess::Globals) ||
+            attrs.mem.canWrite(MemoryAccess::Other));
+  }
+  return dynamic_cast<const Memcpy*>(&inst) ||
+         dynamic_cast<const MemsetPattern*>(&inst);
+}
+
+// Whether the instruction may copy non-local pointers to a local block without
+// loading them first.
+static bool may_copy_ptrs_to_local(const Instr &inst) {
+  if (auto call = dynamic_cast<const FnCall*>(&inst))
+    return call->getAttributes().has(AllocKind::Realloc);
+
+  if (auto memcpy = dynamic_cast<const Memcpy*>(&inst))
+    return may_be_nonlocal(&memcpy->getSrc());
+
+  return dynamic_cast<const MemsetPattern*>(&inst);
 }
 
 namespace {
+// Computes an upper bound on the number of distinct non-local blocks that can
+// be observed through pointers returned by instructions.
+// Invariant: for every path, the number of blocks observed plus the number of
+// cached pointers not loaded by that path is <= num_nonlocals.
 struct CountMemBlock {
   unsigned num_nonlocals = 0;
+  // addresses (base ptr + offset) of the pointers loaded so far
   set<pair<Value*, uint64_t>> nonlocal_cache;
+  bool local_has_nonlocal_ptrs = false;
 
-  void exec(const Instr &i, CountMemBlock &glb_data) {
+  void count(const Instr &i) {
     if (returns_local(i)) {
       // TODO: can't be path sensitive yet
-    } else {
-      num_nonlocals += returns_nonlocal(i, nonlocal_cache);
-      glb_data.num_nonlocals += returns_nonlocal(i, glb_data.nonlocal_cache);
-      num_nonlocals = min(num_nonlocals, glb_data.num_nonlocals);
     }
+    else if (dynamic_cast<const FnCall*>(&i) ||
+             isCast(ConversionOp::Int2Ptr, i)) {
+      num_nonlocals += num_ptrs(i.getType());
+    }
+    else if (auto load = dynamic_cast<const Load*>(&i)) {
+      if (local_has_nonlocal_ptrs || may_be_nonlocal(&load->getPtr())) {
+        auto [base, offset] = collect_gep_offsets(load->getPtr());
+        vector<uint64_t> offsets;
+        collect_ptr_offsets(i.getType(), offset, offsets);
+        for (auto off : offsets) {
+          num_nonlocals += nonlocal_cache.emplace(base, off).second;
+        }
+      }
+    }
+
+    // subsequent loads may return different pointers
+    if (may_write_unknown_ptrs(i))
+      nonlocal_cache.clear();
+
+    local_has_nonlocal_ptrs |= may_copy_ptrs_to_local(i);
+  }
+
+  void exec(const Instr &i, CountMemBlock &glb_data) {
+    count(i);
+    glb_data.count(i);
+    num_nonlocals = min(num_nonlocals, glb_data.num_nonlocals);
   }
 
   void merge(const CountMemBlock &other) {
-    // if LHS has x more non-locals than RHS, then it gets to keep the first
-    // x cached accessed pointers, as for sure we have accessed all common
-    // pointers plus x extra pointers if we go through the LHS path
-    unsigned delta = num_nonlocals - other.num_nonlocals;
+    // If one of the sides has x more non-locals than the other, then it gets to
+    // keep x of the cached pointers that the other side didn't access. If we go
+    // through the other side, we have x non-locals to spare for those.
     bool lhs_larger = num_nonlocals >= other.num_nonlocals;
-    if (!lhs_larger) {
-      num_nonlocals = other.num_nonlocals;
-      delta = -delta;
-    }
+    auto &larger    = lhs_larger ? *this : other;
+    auto &smaller   = lhs_larger ? other : *this;
+    unsigned delta  = larger.num_nonlocals - smaller.num_nonlocals;
 
-    for (auto I = nonlocal_cache.begin(); I != nonlocal_cache.end(); ) {
-      if (other.nonlocal_cache.count(*I)) {
-        ++I;
+    set<pair<Value*, uint64_t>> cache;
+    for (auto &e : larger.nonlocal_cache) {
+      if (smaller.nonlocal_cache.count(e)) {
+        cache.emplace(e);
       } else if (delta > 0) {
-        ++I;
+        cache.emplace(e);
         --delta;
-      } else {
-        I = nonlocal_cache.erase(I);
       }
     }
 
-    for (auto &e : other.nonlocal_cache) {
-      if (delta > 0 && nonlocal_cache.emplace(e).second) {
-        --delta;
-      }
-    }
+    num_nonlocals  = larger.num_nonlocals;
+    nonlocal_cache = std::move(cache);
+    local_has_nonlocal_ptrs |= other.local_has_nonlocal_ptrs;
   }
 };
 }
@@ -1083,7 +1148,6 @@ static void calculateAndInitConstants(Transform &t) {
   has_indirect_fncalls = false;
   has_ptr_arg = false;
   has_initializes_attr = false;
-  num_sub_byte_bits = 0;
 
   set<string> inaccessiblememonly_fns;
   num_inaccessiblememonly_fns = 0;
@@ -1094,6 +1158,7 @@ static void calculateAndInitConstants(Transform &t) {
   uint64_t loc_tgt_alloc_aligned_size = 0;
   unsigned min_vect_elem_sz = 0;
   bool does_mem_access = false;
+  bool compares_bytes = false;
 
   auto update_min_vect_sz = [&](const Type &ty) {
     auto elemsz = minVectorElemSize(ty);
@@ -1164,21 +1229,20 @@ static void calculateAndInitConstants(Transform &t) {
         has_fncall |= true;
         auto &attrs = call->getAttributes();
         if (!attrs.isAlloc()) {
-          if (attrs.mem.canOnlyWrite(MemoryAccess::Inaccessible)) {
-            if (inaccessiblememonly_fns.emplace(call->getName()).second)
+          auto count_fn = [&](bool indirect) {
+            if (inaccessiblememonly_fns.emplace(call->getMangledName(indirect))
+                  .second)
               ++num_inaccessiblememonly_fns;
+          };
+          if (attrs.mem.canOnlyWrite(MemoryAccess::Inaccessible)) {
+            count_fn(call->isIndirect());
           } else {
-            if (attrs.mem.canOnlyRead(MemoryAccess::Inaccessible)) {
-              if (inaccessiblememonly_fns.emplace(call->getName()).second)
-                ++num_inaccessiblememonly_fns;
-            }
+            if (attrs.mem.canOnlyRead(MemoryAccess::Inaccessible))
+              count_fn(call->isIndirect());
             has_write_fncall |= attrs.mem.canWriteSomething();
           }
-          // we do an indirect call if the fn is address taken
-          if (!call->isIndirect() &&
-              fn->getGlobalVar(string_view(call->getFnName()).substr(1)) &&
-              inaccessiblememonly_fns.emplace(call->getName()).second)
-            ++num_inaccessiblememonly_fns;
+          if (!call->isIndirect() && fn->getGlobalVar(call->getFnName()))
+            count_fn(true);
         }
         if (call->isIndirect()) {
           has_indirect_fncalls = true;
@@ -1199,11 +1263,10 @@ static void calculateAndInitConstants(Transform &t) {
         does_int_store       |= info.doesIntStore;
         does_ptr_load        |= info.doesPtrLoad;
         does_ptr_store       |= info.doesPtrStore;
+        compares_bytes       |= info.comparesBytes;
         does_mem_access      |= info.doesMemAccess();
         observes_addresses   |= info.observesAddresses;
         min_access_size       = gcd_opt(min_access_size, info.byteSize);
-        num_sub_byte_bits     = max(num_sub_byte_bits,
-                                    (unsigned)bit_width(info.subByteAccess));
         has_alloca |= dynamic_cast<const Alloc*>(&i) != nullptr;
 
       } else if (isCast(ConversionOp::Int2Ptr, i) ||
@@ -1222,6 +1285,26 @@ static void calculateAndInitConstants(Transform &t) {
                               ic->getPtrCmpMode() == ICmp::INTEGRAL;
       } else if (auto *assume = dynamic_cast<const Assume*>(&i)) {
         observes_addresses |= assume->getKind() == Assume::Align;
+      }
+    }
+  }
+
+  // Indirect calls may target functions with byval arguments, even if the call
+  // itself doesn't have the attribute
+  if (has_indirect_fncalls) {
+    for (auto fn : { &t.src, &t.tgt }) {
+      for (auto &decl : fn->getFnDecls()) {
+        for (auto &[_, attrs] : decl.inputs) {
+          if (!attrs.has(ParamAttrs::ByVal))
+            continue;
+          max_access_size = max(max_access_size, attrs.getDerefBytes());
+          if (!decl.attrs.mem.canRead(MemoryAccess::Args))
+            continue;
+          if (auto sz = attrs.getByValByteSize()) {
+            min_access_size = gcd_opt(min_access_size, sz);
+            does_mem_access = compares_bytes = true;
+          }
+        }
       }
     }
   }
@@ -1263,6 +1346,14 @@ static void calculateAndInitConstants(Transform &t) {
   if ((has_ptr2int || does_mem_access) && num_nonlocals == 0) {
     ++num_nonlocals_src;
     ++num_nonlocals;
+  }
+
+  // Byte refinement skips the values of types that are never stored, as it
+  // assumes the bytes are from the same block. Disable that optimization if
+  // bytes of different blocks may be compared.
+  if (compares_bytes) {
+    does_int_store |= does_int_load;
+    does_ptr_store |= does_ptr_load;
   }
 
   // ensure bytes contain something
@@ -1378,7 +1469,6 @@ static void calculateAndInitConstants(Transform &t) {
                   << "\ndoes_ptr_load: " << does_ptr_load
                   << "\ndoes_ptr_store: " << does_ptr_store
                   << "\ndoes_mem_access: " << does_mem_access
-                  << "\nnum_sub_byte_bits: " << num_sub_byte_bits
                   << "\nhas_ptr_arg: " << has_ptr_arg
                   << '\n';
 }
@@ -1538,7 +1628,6 @@ void TypingAssignments::operator++(void) {
     EnableSMTQueriesTMP tmp;
     s.block(r.getModel(), &sneg);
     r = s.check("typing");
-    assert(r.isSat() || r.isUnsat());
   }
 }
 
@@ -1695,7 +1784,7 @@ static void optimize_ptrcmp(Function &f) {
         return false;
 
       // ptr only in bounds if some idx is non-zero
-      for (auto &[sz, idx] : gep->getIdxs()) {
+      for (auto &[sz, idx, scalable] : gep->getIdxs()) {
         auto n = getInt(*idx);
         if (sz != 0 && n.value_or(0) != 0)
           return true;
@@ -1864,10 +1953,10 @@ void Transform::preprocess() {
       } else if (auto *gep = dynamic_cast<const GEP*>(i)) {
         int mul_bits = sizeof(uint64_t) * 8 - 1;
         uint64_t const_offset = 0;
-        for (auto &[mul, v] : gep->getIdxs()) {
+        for (auto &[mul, v, scalable] : gep->getIdxs()) {
           if (mul == 0)
             continue;
-          if (auto n = getInt(*v))
+          if (auto n = getInt(*v); n && !scalable)
             const_offset += mul * (uint64_t)*n;
           else
             mul_bits = min(mul_bits, countr_zero(mul));
@@ -1953,7 +2042,8 @@ void Transform::preprocess() {
           unsigned bits = tgt_i->getType().bits();
           auto it = src_loads.find(bits);
           if (it != src_loads.end()) {
-            auto new_align = min(min(it->second, min_loads), uint64_t(bits/8));
+            auto new_align = min(min(it->second, min_loads),
+                                 bit_floor(uint64_t(bits/8)));
             if (tgt_i->getAlign() < new_align)
               tgt_i->setAlign(new_align);
           }
@@ -1963,7 +2053,8 @@ void Transform::preprocess() {
           unsigned bits = tgt_i->getValue().getType().bits();
           auto it = src_stores.find(bits);
           if (it != src_stores.end()) {
-            auto new_align = min(min(it->second, min_stores), uint64_t(bits/8));
+            auto new_align = min(min(it->second, min_stores),
+                                 bit_floor(uint64_t(bits/8)));
             if (tgt_i->getAlign() < new_align)
               tgt_i->setAlign(new_align);
           }

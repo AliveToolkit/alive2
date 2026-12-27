@@ -12,9 +12,9 @@
 
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include "llvm/Bitcode/BitcodeReader.h"
-#include "llvm/InitializePasses.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/Signals.h"
@@ -22,7 +22,6 @@
 
 #include <fstream>
 #include <iostream>
-#include <utility>
 
 using namespace IR;
 using namespace llvm_util;
@@ -116,6 +115,16 @@ StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
       if (error(r))
         return {};
 
+      solver.add(val.domain());
+      r = solver.check("domain");
+      if (error(r))
+        return {};
+
+      if (r.isUnsat()) {
+        cout << name << " = UB triggered!\n\n";
+        return {};
+      }
+
       if (dynamic_cast<const Return*>(&next_instr)) {
         assert(r.isSat());
         auto ret = eval(r, state.returnVal().val);
@@ -155,16 +164,6 @@ StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
         continue;
       }
 
-      solver.add(val.domain());
-      r = solver.check("domain");
-      if (error(r))
-        return {};
-
-      if (r.isUnsat()) {
-        cout << name << " = UB triggered!\n\n";
-        return {};
-      }
-
       if (!config::quiet) {
         cout << name;
         if (name[0] == '%') {
@@ -192,7 +191,7 @@ void exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI,
   int64_t n;
   auto ret = exec(F, TLI);
   ret_val_poison = ret.non_poison.isFalse();
-  ret_val = ret.value.isInt(n) ? (int)n : -1;
+  ret_val = ret.value.isBV() && ret.value.isInt(n) ? (int)n : -1;
 }
 }
 
@@ -234,6 +233,11 @@ If it doesn't exist, alive-exec executes every function in the bitcode file.
 
 #define ARGS_MODULE_VAR M
 #include "llvm_util/cmd_args_def.h"
+
+  if (llvm::verifyModule(*M.get(), &llvm::errs())) {
+    cerr << "Input file is broken\n";
+    return -1;
+  }
 
   auto &DL = M.get()->getDataLayout();
   llvm::Triple targetTriple(M.get()->getTargetTriple());

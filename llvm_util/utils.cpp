@@ -4,6 +4,8 @@
 #include "llvm_util/utils.h"
 #include "ir/constant.h"
 #include "ir/function.h"
+#include "ir/type.h"
+#include "util/config.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -70,6 +72,16 @@ bool hasOpaqueType(llvm::Type *ty) {
 
 namespace llvm_util {
 
+// Bytes of padding when bits are stored in space, at the configured vscale.
+static uint64_t layout_padding(llvm::TypeSize space, llvm::TypeSize bits) {
+  assert(space.isScalable() == bits.isScalable());
+  auto scale = space.isScalable() ? util::config::vscale_value : 1;
+  auto sz = llvm::divideCeil(bits.getKnownMinValue() * scale, 8);
+  auto space_sz = space.getKnownMinValue() * scale;
+  assert(sz <= space_sz);
+  return space_sz - sz;
+}
+
 FastMathFlags parse_fmath(llvm::Instruction &i) {
   FastMathFlags fmath;
   if (auto op = dyn_cast<llvm::FPMathOperator>(&i)) {
@@ -100,8 +112,10 @@ string value_name(const llvm::Value &v) {
   if (!name.empty())
     return name;
 
-  if (!v.getName().empty())
-    return name = '%' + v.getName().str();
+  if (!v.getName().empty()) {
+    auto n = v.getName().str();
+    return name = n.find('#') == string::npos ? '%' + n : "%\"" + n + '"';
+  }
   return name = v.getType()->isVoidTy() ? "<void>"
                                         : "%#" + to_string(value_id_counter++);
 }
@@ -163,32 +177,29 @@ Type* llvm_type2alive(const llvm::Type *ty) {
     if (!cache) {
       vector<Type*> elems;
       vector<bool> is_padding;
-      auto layout = DL->getStructLayout(const_cast<llvm::StructType *>(strty));
+      // Unsized scalable aggregates are SSA values with no memory layout.
+      auto layout = strty->isSized() ?
+        DL->getStructLayout(const_cast<llvm::StructType *>(strty)) : nullptr;
+      if (!layout && !strty->isScalableTy())
+        return nullptr;
       for (unsigned i = 0; i < strty->getNumElements(); ++i) {
         auto e = strty->getElementType(i);
-        auto ofs = layout->getElementOffset(i);
-        auto sz = DL->getTypeStoreSize(e);
-
-        // TODO: support vscale
-        if (ofs.isScalable() || sz.isScalable())
-          return nullptr;
-
         if (auto ty = llvm_type2alive(e)) {
           elems.push_back(ty);
           is_padding.push_back(false);
         } else
           return nullptr;
 
-        auto ofs_next = i + 1 == strty->getNumElements() ?
-                DL->getTypeAllocSize(const_cast<llvm::StructType *>(strty)) :
-                layout->getElementOffset(i + 1);
-        // TODO: support vscale
-        if (ofs_next.isScalable())
-          return nullptr;
-        assert(ofs + sz <= ofs_next);
+        if (!layout)
+          continue;
 
-        if (ofs_next != ofs + sz) {
-          unsigned padsz = 8 * (ofs_next - ofs - sz);
+        auto ofs_next = i + 1 == strty->getNumElements() ?
+                          layout->getSizeInBytes() :
+                          layout->getElementOffset(i + 1);
+        auto padding = layout_padding(ofs_next - layout->getElementOffset(i),
+                                      DL->getTypeSizeInBits(e));
+        if (padding != 0) {
+          unsigned padsz = 8 * padding;
           auto padding_ty = llvm::IntegerType::get(strty->getContext(), padsz);
           if (auto ty = llvm_type2alive(padding_ty)) {
             elems.push_back(ty);
@@ -202,8 +213,8 @@ Type* llvm_type2alive(const llvm::Type *ty) {
     }
     return cache.get();
   }
-  // TODO: non-fixed sized vectors
-  case llvm::Type::FixedVectorTyID: {
+  case llvm::Type::FixedVectorTyID:
+  case llvm::Type::ScalableVectorTyID: {
     auto &cache = type_cache[ty];
     if (!cache) {
       auto vty = cast<llvm::VectorType>(ty);
@@ -211,8 +222,15 @@ Type* llvm_type2alive(const llvm::Type *ty) {
       auto ety = llvm_type2alive(vty->getElementType());
       if (!ety || elems > 1024)
         return nullptr;
+      uint64_t count = elems;
+      if (vty->isScalableTy())
+        count *= util::config::vscale_value;
+      if (!count || count > max_vector_elements) {
+        *out << "ERROR: Vector type is too large\n";
+        return nullptr;
+      }
       cache = make_unique<VectorType>("ty_" + to_string(type_id_counter++),
-                                      elems, *ety);
+                                      elems, *ety, vty->isScalableTy());
     }
     return cache.get();
   }
@@ -226,13 +244,21 @@ Type* llvm_type2alive(const llvm::Type *ty) {
       if (!ety || elems > 100 * 1024)
         return nullptr;
 
-      auto sz_with_padding = DL->getTypeAllocSize(elemty);
-      auto sz = DL->getTypeStoreSize(elemty);
-      assert(DL->getTypeAllocSize(const_cast<llvm::ArrayType *>(aty)) ==
-             elems * sz_with_padding);
-      Type *paddingTy = sz == sz_with_padding ? 0 :
-          llvm_type2alive(llvm::IntegerType::get(aty->getContext(),
-                                                 8 * (sz_with_padding - sz)));
+      Type *paddingTy = nullptr;
+      if (elemty->isSized()) {
+        auto sz_with_padding = DL->getTypeAllocSize(elemty);
+        assert(DL->getTypeAllocSize(const_cast<llvm::ArrayType *>(aty)) ==
+               sz_with_padding * elems);
+        auto padding = layout_padding(sz_with_padding,
+                                      DL->getTypeSizeInBits(elemty));
+        if (padding != 0) {
+          paddingTy = llvm_type2alive(llvm::IntegerType::get(
+            aty->getContext(), 8 * padding));
+          if (!paddingTy)
+            return nullptr;
+        }
+      } else if (!elemty->isScalableTy())
+        return nullptr;
       cache = make_unique<ArrayType>("ty_" + to_string(type_id_counter++),
                                      elems, *ety, paddingTy);
     }
@@ -297,29 +323,33 @@ Value* get_operand(llvm::Value *v,
   if (!ty)
     return nullptr;
 
-  // automatic splat of constant values
-  if (auto vty = dyn_cast<llvm::FixedVectorType>(v->getType());
-      vty && isa<llvm::ConstantInt, llvm::ConstantFP>(v)) {
-    llvm::Value *llvm_splat = nullptr;
-    if (auto cnst = dyn_cast<llvm::ConstantInt>(v)) {
-      llvm_splat
-        = llvm::ConstantInt::get(vty->getElementType(), cnst->getValue());
-    } else if (auto cnst = dyn_cast<llvm::ConstantFP>(v)) {
-      llvm_splat
-        = llvm::ConstantFP::get(vty->getElementType(), cnst->getValue());
-    } else
-      UNREACHABLE();
+  if (isa<llvm::PoisonValue>(v)) {
+    RETURN_CACHE(get_poison(*ty));
+  }
 
-    auto splat = get_operand(llvm_splat, constexpr_conv, copy_inserter,
-                             register_fn_decl);
-    if (!splat)
-      return nullptr;
-
-    vector<Value*> vals(vty->getNumElements(), splat);
-    auto val = make_unique<AggregateValue>(*ty, std::move(vals));
+  if (isa<llvm::UndefValue>(v)) {
+    auto val = make_unique<UndefValue>(*ty);
     auto ret = val.get();
-    current_fn->addConstant(std::move(val));
+    current_fn->addUndef(std::move(val));
     RETURN_CACHE(ret);
+  }
+
+  if (auto cnst = dyn_cast<llvm::ConstantData>(v);
+      cnst && v->getType()->isVectorTy()) {
+    if (auto llvm_splat = cnst->getSplatValue()) {
+      auto splat = get_operand(llvm_splat, constexpr_conv, copy_inserter,
+                               register_fn_decl);
+      if (!splat)
+        return nullptr;
+
+      bool scalable = v->getType()->isScalableTy();
+      unsigned n = scalable ? 1 : ty->getAsAggregateType()->numElementsConst();
+      auto val = make_unique<AggregateValue>(*ty, vector<Value*>(n, splat),
+                                             scalable);
+      auto ret = val.get();
+      current_fn->addConstant(std::move(val));
+      RETURN_CACHE(ret);
+    }
   }
 
   if (auto cnst = dyn_cast<llvm::ConstantInt>(v)) {
@@ -334,17 +364,6 @@ Value* get_operand(llvm::Value *v,
                                true);
     auto ret = c.get();
     current_fn->addConstant(std::move(c));
-    RETURN_CACHE(ret);
-  }
-
-  if (isa<llvm::PoisonValue>(v)) {
-    RETURN_CACHE(get_poison(*ty));
-  }
-
-  if (isa<llvm::UndefValue>(v)) {
-    auto val = make_unique<UndefValue>(*ty);
-    auto ret = val.get();
-    current_fn->addUndef(std::move(val));
     RETURN_CACHE(ret);
   }
 

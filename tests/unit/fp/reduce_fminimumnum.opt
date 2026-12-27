@@ -1,0 +1,42 @@
+; TEST-ARGS: -disable-undef-input -disable-poison-input
+
+Name: single lane
+%r = extractelement <1 x float> %x, i8 0
+  =>
+%r = reduce_fminimumnum <1 x float> %x
+
+Name: two lanes
+%v0 = extractelement <2 x float> %x, i8 0
+%v1 = extractelement <2 x float> %x, i8 1
+%r = fminimumnum float %v0, %v1
+  =>
+%r = reduce_fminimumnum <2 x float> %x
+
+Name: two lanes, commuted
+%v0 = extractelement <2 x float> %x, i8 1
+%v1 = extractelement <2 x float> %x, i8 0
+%r = fminimumnum float %v0, %v1
+  =>
+%r = reduce_fminimumnum <2 x float> %x
+
+Name: four lanes, tree order
+%v0 = extractelement <4 x float> %x, i8 0
+%v1 = extractelement <4 x float> %x, i8 1
+%v2 = extractelement <4 x float> %x, i8 2
+%v3 = extractelement <4 x float> %x, i8 3
+%a = fminimumnum float %v3, %v1
+%b = fminimumnum float %v2, %v0
+%r = fminimumnum float %b, %a
+  =>
+%r = reduce_fminimumnum <4 x float> %x
+
+Name: four lanes, reverse
+%r = reduce_fminimumnum <4 x float> %x
+  =>
+%v0 = extractelement <4 x float> %x, i8 0
+%v1 = extractelement <4 x float> %x, i8 1
+%v2 = extractelement <4 x float> %x, i8 2
+%v3 = extractelement <4 x float> %x, i8 3
+%a = fminimumnum float %v3, %v2
+%b = fminimumnum float %a, %v1
+%r = fminimumnum float %b, %v0

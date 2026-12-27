@@ -9,6 +9,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Analysis/VectorUtils.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -16,6 +17,7 @@
 #include "llvm/IR/InstVisitor.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicsRISCV.h"
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/ModRef.h"
@@ -36,18 +38,33 @@ using llvm::LLVMContext;
 namespace {
 
 FpRoundingMode parse_rounding(llvm::Instruction &i) {
-  auto *fp = dyn_cast<llvm::ConstrainedFPIntrinsic>(&i);
-  if (!fp || !fp->getRoundingMode().has_value())
+  std::optional<llvm::RoundingMode> rm;
+  bool overriding = false;
+  if (auto *fp = dyn_cast<llvm::ConstrainedFPIntrinsic>(&i)) {
+    rm = fp->getRoundingMode();
+  } else if (auto *ii = dyn_cast<llvm::IntrinsicInst>(&i);
+             ii && ii->getIntrinsicID() == llvm::Intrinsic::fptrunc_round) {
+    auto *md = cast<llvm::MetadataAsValue>(ii->getArgOperand(1))->getMetadata();
+    rm = llvm::convertStrToRoundingMode(cast<llvm::MDString>(md)->getString());
+    overriding = true;
+  }
+  if (!rm.has_value())
     return {};
-  switch (*fp->getRoundingMode()) {
-  case llvm::RoundingMode::Dynamic:           return FpRoundingMode::Dynamic;
-  case llvm::RoundingMode::NearestTiesToAway: return FpRoundingMode::RNA;
-  case llvm::RoundingMode::NearestTiesToEven: return FpRoundingMode::RNE;
-  case llvm::RoundingMode::TowardNegative:    return FpRoundingMode::RTN;
-  case llvm::RoundingMode::TowardPositive:    return FpRoundingMode::RTP;
-  case llvm::RoundingMode::TowardZero:        return FpRoundingMode::RTZ;
+  FpRoundingMode::Mode mode;
+  switch (*rm) {
+  case llvm::RoundingMode::Dynamic:           mode = FpRoundingMode::Dynamic; break;
+  case llvm::RoundingMode::NearestTiesToAway: mode = FpRoundingMode::RNA; break;
+  case llvm::RoundingMode::NearestTiesToEven: mode = FpRoundingMode::RNE; break;
+  case llvm::RoundingMode::TowardNegative:    mode = FpRoundingMode::RTN; break;
+  case llvm::RoundingMode::TowardPositive:    mode = FpRoundingMode::RTP; break;
+  case llvm::RoundingMode::TowardZero:        mode = FpRoundingMode::RTZ; break;
   default: UNREACHABLE();
   }
+  return FpRoundingMode(mode, overriding);
+}
+
+bool is_constrained(llvm::Instruction &i) {
+  return isa<llvm::ConstrainedFPIntrinsic>(&i);
 }
 
 FpExceptionMode parse_exceptions(llvm::Instruction &i) {
@@ -465,6 +482,7 @@ public:
       if (fn && argidx < fn->arg_size())
         approx |= !handleParamAttrs(attrs_fndef.getAttributes(attr_argidx),
                                     pattr, &arg, true);
+      setDefaultByValAlign(pattr, i.getParamByValType(argidx));
 
       if (i.paramHasAttr(argidx, llvm::Attribute::NoUndef)) {
         if (i.getArgOperand(argidx)->getType()->isAggregateType())
@@ -565,7 +583,7 @@ public:
     auto *valty = &val->getType();
     for (auto idx : i.indices()) {
       auto *aty = valty->getAsAggregateType();
-      unsigned idx_with_paddings = aty->countPaddings(idx) + idx;
+      unsigned idx_with_paddings = aty->paddedIndex(idx);
       inst->addIdx(idx_with_paddings);
       valty = &aty->getChild(idx_with_paddings);
     }
@@ -584,7 +602,7 @@ public:
 
     for (auto idx : i.indices()) {
       auto *aty = ty->getAsAggregateType();
-      unsigned idx_with_paddings = aty->countPaddings(idx) + idx;
+      unsigned idx_with_paddings = aty->paddedIndex(idx);
       inst->addIdx(idx_with_paddings);
       ty = &aty->getChild(idx_with_paddings);
     }
@@ -604,7 +622,8 @@ public:
     }
 
     auto typesz = DL().getTypeAllocSize(i.getAllocatedType());
-    if (typesz.isScalable()) // TODO: scalable vectors not supported
+    // TODO: scalable alloca
+    if (typesz.isScalable())
       return error(i);
 
     auto size = make_intconst(typesz, 64);
@@ -640,7 +659,9 @@ public:
         auto ofs_ty = llvm::IntegerType::get(i.getContext(), 64);
 
         if (auto opvty = dyn_cast<llvm::VectorType>(opty)) {
-          assert(!isa<llvm::ScalableVectorType>(opvty));
+          // TODO: scalable splat struct indices
+          if (isa<llvm::ScalableVectorType>(opvty))
+            return error(i);
           vector<llvm::Constant *> offsets;
 
           for (unsigned i = 0; i < opvty->getElementCount().getKnownMinValue();
@@ -668,7 +689,8 @@ public:
         continue;
       }
 
-      gep->addIdx(I.getSequentialElementStride(DL()).getKnownMinValue(), *op);
+      auto stride = I.getSequentialElementStride(DL());
+      gep->addIdx(stride.getKnownMinValue(), *op, stride.isScalable());
     }
     return gep;
   }
@@ -704,11 +726,12 @@ public:
     return phi;
   }
 
-  RetTy visitBranchInst(llvm::BranchInst &i) {
-    auto &dst_true = getBB(i.getSuccessor(0));
-    if (i.isUnconditional())
-      return make_unique<Branch>(dst_true);
+  RetTy visitUncondBrInst(llvm::UncondBrInst &i) {
+    return make_unique<Branch>(getBB(i.getSuccessor(0)));
+  }
 
+  RetTy visitCondBrInst(llvm::CondBrInst &i) {
+    auto &dst_true = getBB(i.getSuccessor(0));
     auto &dst_false = getBB(i.getSuccessor(1));
     auto cond = get_operand(i.getCondition());
     if (!cond)
@@ -839,7 +862,12 @@ public:
     case llvm::Intrinsic::smax:
     case llvm::Intrinsic::abs:
     case llvm::Intrinsic::ucmp:
-    case llvm::Intrinsic::scmp: {
+    case llvm::Intrinsic::scmp:
+    case llvm::Intrinsic::clmul:
+    case llvm::Intrinsic::pext:
+    case llvm::Intrinsic::pdep:
+    case llvm::Intrinsic::umulh:
+    case llvm::Intrinsic::smulh: {
       PARSE_BINOP();
       addNoundefAssumes(i, {a, b});
       BinOp::Op op;
@@ -865,6 +893,11 @@ public:
       case llvm::Intrinsic::abs:      op = BinOp::Abs; break;
       case llvm::Intrinsic::ucmp:     op = BinOp::UCmp; break;
       case llvm::Intrinsic::scmp:     op = BinOp::SCmp; break;
+      case llvm::Intrinsic::clmul:    op = BinOp::Clmul; break;
+      case llvm::Intrinsic::pext:     op = BinOp::PExt; break;
+      case llvm::Intrinsic::pdep:     op = BinOp::PDep; break;
+      case llvm::Intrinsic::umulh:    op = BinOp::UMulH; break;
+      case llvm::Intrinsic::smulh:    op = BinOp::SMulH; break;
       default: UNREACHABLE();
       }
       ret = make_unique<BinOp>(*ty, value_name(i), *a, *b, op);
@@ -876,7 +909,8 @@ public:
     case llvm::Intrinsic::arithmetic_fence:
     case llvm::Intrinsic::expect:
     case llvm::Intrinsic::expect_with_probability:
-    case llvm::Intrinsic::is_constant: {
+    case llvm::Intrinsic::is_constant:
+    case llvm::Intrinsic::riscv_orc_b: {
       PARSE_UNOP();
       addNoundefAssumes(i, {val});
       UnaryOp::Op op;
@@ -889,6 +923,7 @@ public:
       case llvm::Intrinsic::expect_with_probability:
         op = UnaryOp::Copy; break;
       case llvm::Intrinsic::is_constant: op = UnaryOp::IsConstant; break;
+      case llvm::Intrinsic::riscv_orc_b: op = UnaryOp::OrcB; break;
       default: UNREACHABLE();
       }
       ret = make_unique<UnaryOp>(*ty, value_name(i), *val, op);
@@ -924,7 +959,9 @@ public:
     case llvm::Intrinsic::vector_reduce_fmin:
     case llvm::Intrinsic::vector_reduce_fmax:
     case llvm::Intrinsic::vector_reduce_fminimum:
-    case llvm::Intrinsic::vector_reduce_fmaximum: {
+    case llvm::Intrinsic::vector_reduce_fmaximum:
+    case llvm::Intrinsic::vector_reduce_fminimumnum:
+    case llvm::Intrinsic::vector_reduce_fmaximumnum: {
       PARSE_UNOP();
       addNoundefAssumes(i, {val});
       FpUnaryReductionOp::Op op;
@@ -933,6 +970,12 @@ public:
       case llvm::Intrinsic::vector_reduce_fmax:     op = FpUnaryReductionOp::FMax; break;
       case llvm::Intrinsic::vector_reduce_fminimum: op = FpUnaryReductionOp::FMinimum; break;
       case llvm::Intrinsic::vector_reduce_fmaximum: op = FpUnaryReductionOp::FMaximum; break;
+      case llvm::Intrinsic::vector_reduce_fminimumnum:
+        op = FpUnaryReductionOp::FMinimumnum;
+        break;
+      case llvm::Intrinsic::vector_reduce_fmaximumnum:
+        op = FpUnaryReductionOp::FMaximumnum;
+        break;
       default: UNREACHABLE();
       }
       ret = make_unique<FpUnaryReductionOp>(*ty, value_name(i), *val, op,
@@ -981,7 +1024,7 @@ public:
       }
       ret = make_unique<FpTernaryOp>(*ty, value_name(i), *a, *b, *c, op,
                                      parse_fmath(i), parse_rounding(i),
-                                     parse_exceptions(i));
+                                     parse_exceptions(i), is_constrained(i));
       break;
     }
     case llvm::Intrinsic::copysign:
@@ -1006,9 +1049,9 @@ public:
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::copysign:                         op = FpBinOp::CopySign; break;
       case llvm::Intrinsic::minnum:
-      case llvm::Intrinsic::experimental_constrained_minnum:  op = FpBinOp::FMin; break;
+      case llvm::Intrinsic::experimental_constrained_minnum:  op = FpBinOp::FMinnum; break;
       case llvm::Intrinsic::maxnum:
-      case llvm::Intrinsic::experimental_constrained_maxnum:  op = FpBinOp::FMax; break;
+      case llvm::Intrinsic::experimental_constrained_maxnum:  op = FpBinOp::FMaxnum; break;
       case llvm::Intrinsic::minimum:
       case llvm::Intrinsic::experimental_constrained_minimum: op = FpBinOp::FMinimum; break;
       case llvm::Intrinsic::maximum:
@@ -1022,7 +1065,8 @@ public:
       default: UNREACHABLE();
       }
       ret = make_unique<FpBinOp>(*ty, value_name(i), *a, *b, op, parse_fmath(i),
-                                 parse_rounding(i), parse_exceptions(i));
+                                 parse_rounding(i), parse_exceptions(i),
+                                 is_constrained(i));
       break;
     }
     case llvm::Intrinsic::canonicalize:
@@ -1069,7 +1113,8 @@ public:
       default: UNREACHABLE();
       }
       ret = make_unique<FpUnaryOp>(*ty, value_name(i), *val, op, parse_fmath(i),
-                                   parse_rounding(i), parse_exceptions(i));
+                                   parse_rounding(i), parse_exceptions(i),
+                                   is_constrained(i));
       break;
     }
     case llvm::Intrinsic::frexp:
@@ -1127,7 +1172,8 @@ public:
       }
       ret = make_unique<FpConversionOp>(*ty, value_name(i), *val, op,
                                         parse_rounding(i), parse_exceptions(i),
-                                        FpConversionOp::None, parse_fmath(i));
+                                        FpConversionOp::None, parse_fmath(i),
+                                        is_constrained(i));
       break;
     }
     case llvm::Intrinsic::experimental_constrained_fcmp:
@@ -1138,7 +1184,8 @@ public:
       auto *fcmp = cast<llvm::ConstrainedFPCmpIntrinsic>(&i);
       auto cond = parse_fcmp_cond(fcmp->getPredicate());
       ret = make_unique<FCmp>(*ty, value_name(i), cond, *a, *b, FastMathFlags(),
-                              parse_exceptions(i), fcmp->isSignaling());
+                              parse_exceptions(i), fcmp->isSignaling(),
+                              is_constrained(i));
       break;
     }
     case llvm::Intrinsic::is_fpclass:
@@ -1206,7 +1253,7 @@ public:
       parse_fn_attrs(i, attrs);
       attrs.set(FnAttrs::NoReturn);
       attrs.set(FnAttrs::NoThrow);
-      attrs.mem.canOnlyWrite(MemoryAccess::Inaccessible);
+      attrs.mem.setCanOnlyWrite(MemoryAccess::Inaccessible);
       return make_unique<FnCall>(Type::voidTy, "", "#trap", std::move(attrs));
     }
     case llvm::Intrinsic::vastart: {
@@ -1223,6 +1270,80 @@ public:
       PARSE_BINOP();
       addNoundefAssumes(i, {a, b});
       return make_unique<VaCopy>(*a, *b);
+    }
+    case llvm::Intrinsic::vscale: {
+      auto ty = llvm_type2alive(i.getType());
+      if (!ty)
+        return error(i);
+      auto vscale = make_unique<VScaleConst>(*ty);
+      auto *val = vscale.get();
+      alive_fn->addConstant(std::move(vscale));
+      ret = make_unique<UnaryOp>(*ty, value_name(i), *val, UnaryOp::Copy);
+      break;
+    }
+    case llvm::Intrinsic::vector_interleave2:
+    case llvm::Intrinsic::vector_interleave3:
+    case llvm::Intrinsic::vector_interleave4:
+    case llvm::Intrinsic::vector_interleave5:
+    case llvm::Intrinsic::vector_interleave6:
+    case llvm::Intrinsic::vector_interleave7:
+    case llvm::Intrinsic::vector_interleave8:
+    case llvm::Intrinsic::vector_deinterleave2:
+    case llvm::Intrinsic::vector_deinterleave3:
+    case llvm::Intrinsic::vector_deinterleave4:
+    case llvm::Intrinsic::vector_deinterleave5:
+    case llvm::Intrinsic::vector_deinterleave6:
+    case llvm::Intrinsic::vector_deinterleave7:
+    case llvm::Intrinsic::vector_deinterleave8: {
+      auto id = i.getIntrinsicID();
+      unsigned factor = llvm::getInterleaveIntrinsicFactor(id);
+      auto op = VectorInterleave::Interleave;
+      if (factor == 0) {
+        factor = llvm::getDeinterleaveIntrinsicFactor(id);
+        op = VectorInterleave::Deinterleave;
+      }
+      assert(factor >= 2);
+
+      auto ty = llvm_type2alive(i.getType());
+      if (!ty)
+        return error(i);
+      vector<Value*> args;
+      for (auto &arg : i.args()) {
+        auto *a = get_operand(arg);
+        if (!a)
+          return error(i);
+        args.emplace_back(a);
+      }
+      for (unsigned idx = 0; idx < args.size(); ++idx) {
+        if (i.paramHasAttr(idx, llvm::Attribute::NoUndef))
+          BB->addInstr(make_unique<Assume>(*args[idx], Assume::WellDefined));
+      }
+      return make_unique<VectorInterleave>(*ty, value_name(i), std::move(args),
+                                           factor, op);
+    }
+    case llvm::Intrinsic::vector_reverse: {
+      PARSE_UNOP();
+      ret = make_unique<ShuffleVector>(*ty, value_name(i), *val, *val,
+                                       vector<unsigned>(), true);
+      break;
+    }
+    case llvm::Intrinsic::vector_splice_left:
+    case llvm::Intrinsic::vector_splice_right: {
+      PARSE_TRIOP();
+      auto dir = i.getIntrinsicID() == llvm::Intrinsic::vector_splice_left
+                   ? VectorSplice::Left : VectorSplice::Right;
+      ret = make_unique<VectorSplice>(*ty, value_name(i), *a, *b, *c, dir);
+      break;
+    }
+    case llvm::Intrinsic::vp_merge: {
+      PARSE_QUADOP();
+      addNoundefAssumes(i, {a, b, c, d});
+      auto mask = make_unique<VPMask>(a->getType(), value_name(i) + "#mask",
+                                      *a, *d);
+      ret = make_unique<Select>(*ty, value_name(i), *mask, *b, *c,
+                                parse_fmath(i));
+      BB->addInstr(std::move(mask));
+      break;
     }
 
     // do nothing intrinsics
@@ -1334,9 +1455,8 @@ public:
 
   RetTy visitShuffleVectorInst(llvm::ShuffleVectorInst &i) {
     PARSE_BINOP();
-    vector<unsigned> mask;
-    for (auto m : i.getShuffleMask())
-      mask.push_back(m);
+    auto sm = i.getShuffleMask();
+    vector<unsigned> mask(sm.begin(), sm.end());
     return
       make_unique<ShuffleVector>(*ty, value_name(i), *a, *b, std::move(mask));
   }
@@ -1559,6 +1679,16 @@ public:
     return ret;
   }
 
+  // The alignment of a byval argument is that of its type, unless there's an
+  // explicit align attribute. Must be called after handling all the attributes
+  // of the parameter (from both the call site & the function declaration).
+  void setDefaultByValAlign(ParamAttrs &attrs, llvm::Type *byval_ty) {
+    if (!byval_ty || attrs.has(ParamAttrs::Align))
+      return;
+    attrs.set(ParamAttrs::Align);
+    attrs.align = DL().getABITypeAlign(byval_ty).value();
+  }
+
   // If is_callsite is true, encode attributes at call sites' params
   // Otherwise, encode attributes at function definition's arguments
   // TODO: Once attributes at a call site are fully supported, we should
@@ -1567,6 +1697,12 @@ public:
                         Value **val, bool is_callsite) {
     bool precise = true;
     for (const llvm::Attribute &llvmattr : aset) {
+      // String attributes have no enum kind, so skip them. Every other kind
+      // must reach the switch, including the constant range ones (range and
+      // initializes).
+      if (llvmattr.isStringAttribute())
+        continue;
+
       switch (llvmattr.getKindAsEnum()) {
       case llvm::Attribute::InReg:
         attrs.set(ParamAttrs::InReg);
@@ -1584,10 +1720,8 @@ public:
         attrs.set(ParamAttrs::ByVal);
         auto ty = aset.getByValType();
         auto asz = DL().getTypeAllocSize(ty);
-        attrs.blockSize = max(attrs.blockSize, asz.getKnownMinValue());
-
-        attrs.set(ParamAttrs::Align);
-        attrs.align = max(attrs.align, DL().getABITypeAlign(ty).value());
+        attrs.blockSize = max(attrs.blockSize, asz.getFixedValue());
+        // the alignment is set by setDefaultByValAlign() if not explicit
         break;
       }
 
@@ -1689,6 +1823,14 @@ public:
         ranges::sort(attrs.initializes);
         break;
 
+      case llvm::Attribute::NoFree:
+        attrs.set(ParamAttrs::NoFree);
+        break;
+
+      case llvm::Attribute::NoFreeObj:
+        attrs.set(ParamAttrs::NoFreeObj);
+        break;
+
       default:
         // If it is call site, it should be added at approximation list
         if (!is_callsite)
@@ -1738,24 +1880,26 @@ public:
     }
   }
 
-  static FPDenormalAttrs::Type parse_fp_denormal_str(string_view str) {
-    if (str == "dynamic")       return FPDenormalAttrs::Dynamic;
-    if (str == "ieee")          return FPDenormalAttrs::IEEE;
-    if (str == "preserve-sign") return FPDenormalAttrs::PreserveSign;
-    if (str == "positive-zero") return FPDenormalAttrs::PositiveZero;
-    UNREACHABLE();
+  static FPDenormalAttrs::Type parse_fp_denormal(llvm::DenormalMode::DenormalModeKind mode) {
+    switch (mode) {
+    case llvm::DenormalMode::IEEE:
+      return FPDenormalAttrs::IEEE;
+    case llvm::DenormalMode::PositiveZero:
+      return FPDenormalAttrs::PositiveZero;
+    case llvm::DenormalMode::PreserveSign:
+      return FPDenormalAttrs::PreserveSign;
+    case llvm::DenormalMode::Dynamic:
+      return FPDenormalAttrs::Dynamic;
+    default:
+      UNREACHABLE();
+    }
   }
 
-  static FPDenormalAttrs parse_fp_denormal(string_view str) {
-    FPDenormalAttrs attr;
-    auto comma = str.find(',');
-    if (comma == string_view::npos) {
-      attr.input = attr.output = parse_fp_denormal_str(str);
-    } else {
-      attr.output = parse_fp_denormal_str(string_view(str.data(), comma));
-      attr.input  = parse_fp_denormal_str(str.data() + comma + 1);
-    }
-    return attr;
+  static FPDenormalAttrs parse_fp_denormal(llvm::DenormalMode mode) {
+    return {
+      .input = parse_fp_denormal(mode.Input),
+      .output = parse_fp_denormal(mode.Output),
+    };
   }
 
   static void handleFnAttrs(const llvm::AttributeSet &aset, FnAttrs &attrs) {
@@ -1763,11 +1907,7 @@ public:
       if (llvmattr.isStringAttribute()) {
         auto str = llvmattr.getKindAsString();
         auto val = llvmattr.getValueAsString();
-        if (str == "denormal-fp-math") {
-          attrs.setFPDenormal(parse_fp_denormal(val));
-        } else if (str == "denormal-fp-math-f32") {
-          attrs.setFPDenormal(parse_fp_denormal(val), 32);
-        } else if (str == "alloc-family") {
+        if (str == "alloc-family") {
           attrs.allocfamily = val;
         }
       }
@@ -1787,6 +1927,13 @@ public:
         attrs.allocsize_0 = args.first;
         if (args.second)
           attrs.allocsize_1 = *args.second;
+        break;
+      }
+      case llvm::Attribute::DenormalFPEnv: {
+        auto fp_env = llvmattr.getDenormalFPEnv();
+        attrs.setFPDenormal(parse_fp_denormal(fp_env.DefaultMode));
+        if (fp_env.F32Mode != fp_env.DefaultMode)
+          attrs.setFPDenormal(parse_fp_denormal(fp_env.F32Mode), 32);
         break;
       }
       case llvm::Attribute::AllocKind: {
@@ -1894,6 +2041,7 @@ public:
       ParamAttrs pattr;
       handleParamAttrs(attrs_fndef.getAttributes(attr_argidx), pattr, arg,
                        true);
+      setDefaultByValAlign(pattr, fn->getParamByValType(idx));
       decl.inputs.emplace_back(ty, std::move(pattr));
     }
     alive_fn->addFnDecl(std::move(decl));
@@ -1946,6 +2094,7 @@ public:
 
       if (!handleParamAttrs(argattr, attrs, &newval, false))
         return {};
+      setDefaultByValAlign(attrs, argattr.getByValType());
       val->setAttributes(std::move(attrs));
       add_identifier(arg, *newval);
 

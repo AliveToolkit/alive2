@@ -5,7 +5,6 @@
 #include "llvm_util/utils.h"
 #include "ir/function.h"
 #include "ir/instr.h"
-#include "llvm/IR/Constants.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
 #include <vector>
@@ -168,6 +167,7 @@ static bool implict_attrs_(llvm::LibFunc libfn, FnAttrs &attrs,
     attrs.set(FnAttrs::NoThrow);
     attrs.set(FnAttrs::NoFree);
     set_param(0, ParamAttrs::NoCapture);
+    set_param(0, ParamAttrs::NoRead);
     set_param(3, ParamAttrs::NoCapture);
     RETURN_EXACT();
 
@@ -359,6 +359,9 @@ static bool implict_attrs_(llvm::LibFunc libfn, FnAttrs &attrs,
   case llvm::LibFunc_frexp:
   case llvm::LibFunc_frexpf:
   case llvm::LibFunc_frexpl:
+    attrs.set(FnAttrs::WillReturn);
+    attrs.mem.setCanOnlyWrite(MemoryAccess::Args);
+    [[fallthrough]];
   case llvm::LibFunc_putc:
   case llvm::LibFunc_putc_unlocked:
   case llvm::LibFunc_ungetc:
@@ -507,8 +510,8 @@ namespace llvm_util {
 bool llvm_implict_attrs(llvm::Function &f, const llvm::TargetLibraryInfo &TLI,
                         FnAttrs &attrs, vector<ParamAttrs> &param_attrs,
                         const vector<Value*> &args) {
-  llvm::LibFunc libfn;
-  if (!TLI.getLibFunc(f, libfn) || !TLI.has(libfn))
+  llvm::LibFunc libfn = TLI.getLibFunc(f);
+  if (!TLI.has(libfn))
     return false;
   return implict_attrs_(libfn, attrs, param_attrs,
                         f.getReturnType()->isVoidTy(), args);
@@ -531,8 +534,11 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
     RETURN_EXACT();
 
   auto decl = i.getCalledFunction();
-  llvm::LibFunc libfn;
-  if (!decl || !TLI.getLibFunc(*decl, libfn))
+  if (!decl)
+    RETURN_EXACT();
+
+  llvm::LibFunc libfn = TLI.getLibFunc(*decl);
+  if (libfn == llvm::NotLibFunc)
     RETURN_EXACT();
 
   auto tci = parse_fn_tailcall(i);

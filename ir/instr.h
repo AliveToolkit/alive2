@@ -41,7 +41,7 @@ public:
             SAdd_Overflow, UAdd_Overflow, SSub_Overflow, USub_Overflow,
             SMul_Overflow, UMul_Overflow,
             And, Or, Xor, Cttz, Ctlz, UMin, UMax, SMin, SMax, Abs,
-            UCmp, SCmp };
+            UCmp, SCmp, Clmul, PExt, PDep, UMulH, SMulH };
   enum Flags { None = 0, NSW = 1 << 0, NUW = 1 << 1, Exact = 1 << 2, Disjoint = 1 << 3 };
 
 private:
@@ -70,7 +70,7 @@ public:
 
 class FpBinOp final : public Instr {
 public:
-  enum Op { FAdd, FSub, FMul, FDiv, FRem, FMax, FMin, FMaximum, FMinimum,
+  enum Op { FAdd, FSub, FMul, FDiv, FRem, FMaxnum, FMinnum, FMaximum, FMinimum,
             FMaximumnum, FMinimumnum, CopySign };
 
 private:
@@ -79,17 +79,20 @@ private:
   FastMathFlags fmath;
   FpRoundingMode rm;
   FpExceptionMode ex;
+  bool constrained;
 
 public:
   FpBinOp(Type &type, std::string &&name, Value &lhs, Value &rhs, Op op,
-          FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex)
+          FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex,
+          bool constrained = false)
   : Instr(type, std::move(name)), lhs(&lhs), rhs(&rhs), op(op), fmath(fmath),
-    rm(rm), ex(ex) {}
+    rm(rm), ex(ex), constrained(constrained) {}
 
   Op getOp() const { return op; }
   FastMathFlags getFastMathFlags() const { return fmath; }
   FpRoundingMode getRoundingMode() const { return rm; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
   bool hasSideEffects() const override;
@@ -105,7 +108,7 @@ public:
 class UnaryOp final : public Instr {
 public:
   enum Op {
-    Copy, BitReverse, BSwap, Ctpop, IsConstant, FFS
+    Copy, BitReverse, BSwap, Ctpop, IsConstant, FFS, OrcB
   };
 
 private:
@@ -143,18 +146,21 @@ private:
   FastMathFlags fmath;
   FpRoundingMode rm;
   FpExceptionMode ex;
+  bool constrained;
 
 public:
   FpUnaryOp(Type &type, std::string &&name, Value &val, Op op,
-            FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex)
+            FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex,
+            bool constrained = false)
     : Instr(type, std::move(name)), val(&val), op(op), fmath(fmath), rm(rm),
-      ex(ex) {}
+      ex(ex), constrained(constrained) {}
 
   Op getOp() const { return op; }
   Value& getValue() const { return *val; }
   FastMathFlags getFastMathFlags() const { return fmath; }
   FpRoundingMode getRoundingMode() const { return rm; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
   bool hasSideEffects() const override;
@@ -227,7 +233,7 @@ public:
 class FpUnaryReductionOp final : public Instr {
 public:
   enum Op {
-    FMin, FMax, FMinimum, FMaximum
+    FMin, FMax, FMinimum, FMaximum, FMinimumnum, FMaximumnum
   };
 
 private:
@@ -296,17 +302,20 @@ private:
   FastMathFlags fmath;
   FpRoundingMode rm;
   FpExceptionMode ex;
+  bool constrained;
 
 public:
   FpTernaryOp(Type &type, std::string &&name, Value &a, Value &b, Value &c,
-              Op op, FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex)
+              Op op, FastMathFlags fmath, FpRoundingMode rm, FpExceptionMode ex,
+              bool constrained = false)
     : Instr(type, std::move(name)), a(&a), b(&b), c(&c), op(op), fmath(fmath),
-      rm(rm), ex(ex) {}
+      rm(rm), ex(ex), constrained(constrained) {}
 
   Op getOp() const { return op; }
   FastMathFlags getFastMathFlags() const { return fmath; }
   FpRoundingMode getRoundingMode() const { return rm; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
   bool hasSideEffects() const override;
@@ -384,17 +393,19 @@ private:
   Op op;
   FpRoundingMode rm;
   FpExceptionMode ex;
+  bool constrained;
   unsigned flags;
   FastMathFlags fmath;
 
 public:
   FpConversionOp(Type &type, std::string &&name, Value &val, Op op,
                  FpRoundingMode rm, FpExceptionMode ex, unsigned flags,
-                 FastMathFlags fmath);
+                 FastMathFlags fmath, bool constrained = false);
 
   Op getOp() const { return op; }
   FpRoundingMode getRoundingMode() const { return rm; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   unsigned getFlags() const { return flags; }
   FastMathFlags getFastMathFlags() const {
     return fmath;
@@ -531,17 +542,20 @@ private:
   Cond cond;
   FastMathFlags fmath;
   FpExceptionMode ex;
+  bool constrained;
   bool signaling;
 
 public:
   FCmp(Type &type, std::string &&name, Cond cond, Value &a, Value &b,
-       FastMathFlags fmath, FpExceptionMode ex, bool signaling)
+       FastMathFlags fmath, FpExceptionMode ex, bool signaling,
+       bool constrained = false)
     : Instr(type, std::move(name)), a(&a), b(&b), cond(cond), fmath(fmath),
-      ex(ex), signaling(signaling) {}
+      ex(ex), constrained(constrained), signaling(signaling) {}
 
   Cond getCond() const { return cond; }
   FastMathFlags getFastMathFlags() const { return fmath; }
   FpExceptionMode getExceptionMode() const { return ex; }
+  bool isConstrained() const { return constrained; }
   bool isSignaling() const { return signaling; }
 
   std::vector<Value*> operands() const override;
@@ -740,7 +754,8 @@ public:
     // Otherwise, bytes of a memory can be widened to this size.
     unsigned byteSize = 0;
 
-    unsigned subByteAccess = 0;
+    // Whether bytes of (potentially) different blocks are compared
+    bool comparesBytes = false;
 
     bool doesMemAccess() const { return byteSize; }
 
@@ -904,8 +919,16 @@ public:
 
 
 class GEP final : public MemInstr {
+  struct Index {
+    uint64_t size;
+    Value *value;
+    bool scalable;
+
+    uint64_t getStride() const;
+  };
+
   Value *ptr;
-  std::vector<std::pair<uint64_t, Value*>> idxs;
+  std::vector<Index> idxs;
   bool inbounds;
   bool nusw;
   bool nuw;
@@ -917,7 +940,7 @@ public:
     nusw |= inbounds;
   }
 
-  void addIdx(uint64_t obj_size, Value &idx);
+  void addIdx(uint64_t obj_size, Value &idx, bool scalable = false);
   Value& getPtr() const { return *ptr; }
   auto& getIdxs() const { return idxs; }
   bool isInBounds() const { return inbounds; }
@@ -1203,6 +1226,7 @@ public:
   uint64_t getAlign() const;
   bool isIndirect() const { return fnptr != nullptr; }
   void setTailCallSite(TailCallInfo tci) { this->tci = tci; }
+  std::string getMangledName(bool indirect) const;
 
   std::pair<uint64_t, uint64_t> getMaxAllocSize() const override;
   uint64_t getMaxAccessSize() const override;
@@ -1330,12 +1354,91 @@ public:
 class ShuffleVector final : public Instr {
   Value *v1, *v2;
   std::vector<unsigned> mask;
+  bool reverse;
 public:
   ShuffleVector(Type &type, std::string &&name, Value &v1, Value &v2,
-                std::vector<unsigned> mask)
-    : Instr(type, std::move(name)), v1(&v1), v2(&v2), mask(std::move(mask)) {}
+                std::vector<unsigned> mask, bool reverse = false)
+    : Instr(type, std::move(name)), v1(&v1), v2(&v2), mask(std::move(mask)),
+      reverse(reverse) {}
   
   const auto& getMask() const { return mask; }
+  std::vector<Value*> operands() const override;
+  bool propagatesPoison() const override;
+  bool hasSideEffects() const override;
+  void rauw(const Value &what, Value &with) override;
+  void print(std::ostream &os) const override;
+  StateValue toSMT(State &s) const override;
+  smt::expr getTypeConstraints(const Function &f) const override;
+  std::unique_ptr<Instr>
+    dup(Function &f, const std::string &suffix) const override;
+};
+
+
+class VectorInterleave final : public Instr {
+public:
+  enum Op { Interleave, Deinterleave };
+
+private:
+  std::vector<Value*> ops;
+  unsigned factor;
+  Op op;
+
+public:
+  VectorInterleave(Type &type, std::string &&name, std::vector<Value*> &&ops,
+                   unsigned factor, Op op)
+    : Instr(type, std::move(name)), ops(std::move(ops)), factor(factor),
+      op(op) {}
+
+  Op getOp() const { return op; }
+  unsigned getFactor() const { return factor; }
+  std::vector<Value*> operands() const override;
+  bool propagatesPoison() const override;
+  bool hasSideEffects() const override;
+  void rauw(const Value &what, Value &with) override;
+  void print(std::ostream &os) const override;
+  StateValue toSMT(State &s) const override;
+  smt::expr getTypeConstraints(const Function &f) const override;
+  std::unique_ptr<Instr>
+    dup(Function &f, const std::string &suffix) const override;
+};
+
+
+// llvm.vector.splice.left / llvm.vector.splice.right, which take a
+// (possibly non-constant) i32 offset
+class VectorSplice final : public Instr {
+public:
+  enum Dir { Left, Right };
+
+private:
+  Value *v1, *v2, *offset;
+  Dir dir;
+
+public:
+  VectorSplice(Type &type, std::string &&name, Value &v1, Value &v2,
+               Value &offset, Dir dir)
+    : Instr(type, std::move(name)), v1(&v1), v2(&v2), offset(&offset),
+      dir(dir) {}
+
+  Dir getDir() const { return dir; }
+  std::vector<Value*> operands() const override;
+  bool propagatesPoison() const override;
+  bool hasSideEffects() const override;
+  void rauw(const Value &what, Value &with) override;
+  void print(std::ostream &os) const override;
+  StateValue toSMT(State &s) const override;
+  smt::expr getTypeConstraints(const Function &f) const override;
+  std::unique_ptr<Instr>
+    dup(Function &f, const std::string &suffix) const override;
+};
+
+
+class VPMask final : public Instr {
+  Value *mask, *evl;
+
+public:
+  VPMask(Type &type, std::string &&name, Value &mask, Value &evl)
+    : Instr(type, std::move(name)), mask(&mask), evl(&evl) {}
+
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
   bool hasSideEffects() const override;

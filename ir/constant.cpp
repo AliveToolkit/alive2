@@ -4,8 +4,9 @@
 #include "ir/constant.h"
 #include "smt/expr.h"
 #include "util/compiler.h"
-#include <bit>
+#include "util/config.h"
 #include <cassert>
+#include <charconv>
 #include <cmath>
 // TODO: remove cstring when migrated to std::bit_cast
 #include <cstring>
@@ -45,6 +46,19 @@ expr IntConst::getTypeConstraints() const {
          getType().sizeVar().uge(min_bits);
 }
 
+StateValue VScaleConst::toSMT(State &s) const {
+  unsigned bw = bits();
+  uint64_t v = config::vscale_value;
+  // poison if vscale doesn't fit in the result type
+  if (bw < 64 && (v >> bw) != 0)
+    return { expr::mkUInt(0, bw), false };
+  return { expr::mkUInt(v, bw), true };
+}
+
+expr VScaleConst::getTypeConstraints() const {
+  return Value::getTypeConstraints() && getType().enforceIntType();
+}
+
 template <typename TI, typename TO>
 static TO mbit_cast(TI bits) {
   // FIXME: Apple's clang doesn't have std::bit_cast nor does gcc 10
@@ -66,8 +80,13 @@ static string bits_to_float(Type &type, const string &val) {
   uint64_t num = strtoull(val.c_str(), nullptr, 10);
   TO fp = mbit_cast<TI, TO>(num);
   auto fpclass = fpclassify(fp);
-  return fpclass == FP_NAN || fpclass == FP_SUBNORMAL ? to_hex(type, val)
-                                                      : to_string(fp);
+  if (fpclass == FP_NAN || fpclass == FP_SUBNORMAL)
+    return to_hex(type, val);
+  char buf[64];
+  auto [ptr, ec] = to_chars(buf, buf + sizeof(buf), fp,
+                            chars_format::scientific);
+  *ptr = '\0';
+  return buf;
 }
 
 static string int_to_readable_float(Type &type, const string &val) {

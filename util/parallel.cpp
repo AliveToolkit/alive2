@@ -6,8 +6,6 @@
 #include <cassert>
 #include <cstring>
 #include <cstdlib>
-#include <fcntl.h>
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>

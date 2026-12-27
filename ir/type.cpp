@@ -6,8 +6,12 @@
 #include "ir/state.h"
 #include "smt/solver.h"
 #include "util/compiler.h"
+#include "util/config.h"
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <charconv>
+#include <cstring>
 #include <numeric>
 #include <sstream>
 
@@ -17,7 +21,9 @@ using namespace std;
 
 static constexpr unsigned var_type_bits = 3;
 static constexpr unsigned var_bw_bits = 11;
-static constexpr unsigned var_vector_elements = 16;
+static constexpr unsigned var_size_bits = 64;
+static constexpr unsigned var_elements_bits = 16;
+static_assert(IR::max_vector_elements == (1u << var_elements_bits) - 1);
 
 
 namespace IR {
@@ -31,10 +37,6 @@ unsigned Type::np_bits(bool fromInt) const {
   return min(bw, (unsigned)divide_up(bw * bits_poison_per_byte, bits_byte));
 }
 
-unsigned Type::maxSubBitAccess() const {
-  return 0;
-}
-
 expr Type::var(const char *var, unsigned bits) const {
   auto str = name + '_' + var;
   return expr::mkVar(str.c_str(), bits);
@@ -45,7 +47,7 @@ expr Type::typeVar() const {
 }
 
 expr Type::sizeVar() const {
-  return var("bw", var_bw_bits);
+  return var("bw", var_bw_bits).zext(var_size_bits - var_bw_bits);
 }
 
 expr Type::scalarSize() const {
@@ -329,14 +331,6 @@ void VoidType::print(ostream &os) const {
 }
 
 
-unsigned IntType::maxSubBitAccess() const {
-  if (!defined)
-    return 63;
-  if (bitwidth % 8)
-    return bitwidth;
-  return 0;
-}
-
 unsigned IntType::bits() const {
   return bitwidth;
 }
@@ -355,7 +349,7 @@ expr IntType::getTypeConstraints() const {
 }
 
 expr IntType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 expr IntType::operator==(const IntType &rhs) const {
@@ -450,7 +444,7 @@ expr FloatType::getFloat(const expr &v) const {
 
 expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
                           unsigned nary, const expr &a, const expr &b,
-                          const expr &c) const {
+                          const expr &c, bool quiets_nans) const {
   expr isnan = fp.isNaN();
   expr val = fp.float2BV();
 
@@ -467,7 +461,7 @@ expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
   // 1) preferred QNaN (1000..00)
   exprs.add(expr::mkUInt(1, 1).concat_zeros(fraction_bits-1), expr(true));
 
-  // 2) input NaN
+  // 2) input NaN (unless quiets_nans)
   // 3) quieted input NaN
   const FloatType *from_type = from_type0.getAsFloatType();
 
@@ -486,7 +480,7 @@ expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
     assert(!fraction.isValid() || fraction.bits() == fraction_bits);
 
     expr qnan = fraction.sign();
-    expr quieted = var.extract(0, 0);
+    expr quieted = quiets_nans ? expr::mkUInt(1, 1) : var.extract(0, 0);
     qnan = expr::mkIf(truncated_is_nan, qnan | quieted, expr::mkUInt(1, 1));
     exprs.add(qnan.concat(fraction.trunc(fraction_bits - 1)),
               from_type->getFloat(e).isNaN());
@@ -567,7 +561,7 @@ bool FloatType::isNaNInt(const expr &e) const {
 }
 
 expr FloatType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 StateValue FloatType::getDummyValue(bool non_poison) const {
@@ -639,7 +633,26 @@ void FloatType::printVal(ostream &os, const State &s, const expr &e) const {
   } else if (f.isInf().isTrue()) {
     os << (f.isFPNegative().isTrue() ? "-oo" : "+oo");
   } else {
-    os << f.float2Real().numeral_string();
+    uint64_t bits = strtoull(e.numeral_string().data(), nullptr, 10);
+    if (fpType == Float) {
+      float fp;
+      memcpy(&fp, &bits, sizeof(fp));
+      char buf[64];
+      auto [p, ec] = to_chars(buf, buf + sizeof(buf), fp,
+                              chars_format::scientific);
+      *p = '\0';
+      os << buf;
+    } else if (fpType == Double) {
+      double fp;
+      memcpy(&fp, &bits, sizeof(fp));
+      char buf[64];
+      auto [p, ec] = to_chars(buf, buf + sizeof(buf), fp,
+                              chars_format::scientific);
+      *p = '\0';
+      os << buf;
+    } else {
+      os << f.float2Real().numeral_string();
+    }
   }
   os << ')';
 }
@@ -684,7 +697,7 @@ expr PtrType::getTypeConstraints() const {
 }
 
 expr PtrType::sizeVar() const {
-  return defined ? expr::mkUInt(bits(), var_bw_bits) : Type::sizeVar();
+  return defined ? expr::mkUInt(bits(), var_size_bits) : Type::sizeVar();
 }
 
 expr PtrType::operator==(const PtrType &rhs) const {
@@ -786,19 +799,24 @@ AggregateType::AggregateType(string &&name, vector<Type*> &&vchildren,
 }
 
 expr AggregateType::numElements() const {
-  return defined ? expr::mkUInt(elements, var_vector_elements) :
-                   var("elements", var_vector_elements);
+  return defined ? expr::mkUInt(elements, var_elements_bits) :
+                   var("elements", var_elements_bits);
 }
 
 unsigned AggregateType::numPaddingsConst() const {
-  return is_padding.empty() ? 0 : countPaddings(is_padding.size() - 1);
+  return std::count(is_padding.begin(), is_padding.end(), true);
 }
 
-unsigned AggregateType::countPaddings(unsigned to_idx) const {
-  unsigned count = 0;
-  for (unsigned i = 0; i <= to_idx; ++i)
-    count += is_padding[i];
-  return count;
+unsigned AggregateType::paddedIndex(unsigned idx) const {
+  unsigned seen = 0;
+  for (unsigned i = 0; i < elements; ++i) {
+    if (is_padding[i])
+      continue;
+    if (seen == idx)
+      return i;
+    ++seen;
+  }
+  UNREACHABLE();
 }
 
 expr AggregateType::numElementsExcludingPadding() const {
@@ -889,13 +907,6 @@ unsigned AggregateType::np_bits(bool fromInt) const {
   return bw;
 }
 
-unsigned AggregateType::maxSubBitAccess() const {
-  return std::accumulate(children.begin(), children.end(), 0,
-            [](unsigned acc, const Type *t) {
-              return max(acc, t->maxSubBitAccess());
-            });
-}
-
 StateValue AggregateType::getDummyValue(bool non_poison) const {
   vector<StateValue> vals;
   for (unsigned i = 0; i < elements; ++i) {
@@ -917,7 +928,7 @@ expr AggregateType::getTypeConstraints() const {
 
 expr AggregateType::sizeVar() const {
   expr elems = numElements();
-  expr sz = expr::mkUInt(0, var_bw_bits);
+  expr sz = expr::mkUInt(0, var_size_bits);
 
   for (unsigned i = 0; i < elements; ++i) {
     sz = expr::mkIf(elems.ugt(i), sz + children[i]->sizeVar(), sz);
@@ -1089,9 +1100,12 @@ void ArrayType::print(ostream &os) const {
 }
 
 
-VectorType::VectorType(string &&name, unsigned elements, Type &elementTy)
-  : AggregateType(std::move(name), false) {
+VectorType::VectorType(string &&name, unsigned elements, Type &elementTy,
+                       bool scalable)
+  : AggregateType(std::move(name), false), scalable(scalable) {
   assert(elements != 0);
+  if (scalable)
+    elements *= util::config::vscale_value;
   this->elements = elements;
   defined = true;
   children.resize(elements, &elementTy);
@@ -1160,10 +1174,6 @@ expr VectorType::getTypeConstraints() const {
   return r;
 }
 
-unsigned VectorType::maxSubBitAccess() const {
-  return elements * children[0]->maxSubBitAccess();
-}
-
 expr VectorType::scalarSize() const {
   return children[0]->sizeVar();
 }
@@ -1178,8 +1188,13 @@ expr VectorType::enforceVectorType(
 }
 
 void VectorType::print(ostream &os) const {
-  if (elements)
-    os << '<' << elements << " x " << *children[0] << '>';
+  if (!elements)
+    return;
+  os << '<';
+  if (scalable)
+    os << "vscale:" << util::config::vscale_value << " x ";
+  os << (scalable ? elements / util::config::vscale_value : elements)
+     << " x " << *children[0] << '>';
 }
 
 
@@ -1519,8 +1534,12 @@ uint64_t getCommonAccessSize(const IR::Type &ty) {
     // non-pointer vectors are stored/loaded all at once
     if (agg->isVectorType()) {
       auto &elemTy = agg->getChild(0);
-      if (!elemTy.isPtrType())
-        return divide_up(agg->numElementsConst() * elemTy.bits(), 8);
+      if (!elemTy.isPtrType()) {
+        uint64_t bits = agg->numElementsConst() * elemTy.bits();
+        // Non-zero padding only poisons the elements in the last 8-bit byte,
+        // so memory bytes can't be wider than that.
+        return bits % 8 ? 1 : bits / 8;
+      }
     }
 
     uint64_t sz = 1;

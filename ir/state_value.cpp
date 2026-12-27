@@ -4,7 +4,6 @@
 #include "ir/state_value.h"
 #include "ir/globals.h"
 #include "util/compiler.h"
-#include <tuple>
 
 using namespace smt;
 using namespace std;

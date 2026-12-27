@@ -18,6 +18,8 @@ namespace smt { class Model; }
 
 namespace IR {
 
+static constexpr unsigned max_vector_elements = 65535;
+
 class AggregateType;
 class FloatType;
 class IntType;
@@ -104,8 +106,6 @@ public:
   virtual smt::expr fromInt(smt::expr v) const;
   virtual IR::StateValue fromInt(IR::StateValue v) const;
 
-  virtual unsigned maxSubBitAccess() const;
-
   // combine existing poison value in BV repr with a new boolean expr
   smt::expr combine_poison(const smt::expr &boolean,
                            const smt::expr &orig) const;
@@ -161,7 +161,6 @@ public:
   IntType(std::string &&name, unsigned bitwidth)
     : Type(std::move(name)), bitwidth(bitwidth), defined(true) {}
 
-  unsigned maxSubBitAccess() const override;
   unsigned bits() const override;
   IR::StateValue getDummyValue(bool non_poison) const override;
   smt::expr getTypeConstraints() const override;
@@ -207,7 +206,8 @@ public:
   smt::expr getFloat(const smt::expr &v) const;
   smt::expr fromFloat(State &s, const smt::expr &fp, const Type &from_type,
                       unsigned nary, const smt::expr &a,
-                      const smt::expr &b = {}, const smt::expr &c = {}) const;
+                      const smt::expr &b = {}, const smt::expr &c = {},
+                      bool quiets_nans = false) const;
   smt::expr isNaN(const smt::expr &v, bool signalling) const;
 
   IR::StateValue getDummyValue(bool non_poison) const override;
@@ -289,11 +289,11 @@ public:
                      bool fromInt = false) const;
   Type& getChild(unsigned index) const { return *children[index]; }
   bool isPadding(unsigned i) const { return is_padding[i]; }
-  unsigned countPaddings(unsigned to_idx) const;
+  // Maps an index that ignores paddings to the index in children.
+  unsigned paddedIndex(unsigned idx) const;
 
   unsigned bits() const override;
   unsigned np_bits(bool fromInt) const override;
-  unsigned maxSubBitAccess() const override;
   // Padding is filled with poison regardless of non_poison.
   IR::StateValue getDummyValue(bool non_poison) const override;
   smt::expr getTypeConstraints() const override;
@@ -335,9 +335,14 @@ public:
 
 
 class VectorType final : public AggregateType {
+  bool scalable = false;
+
 public:
   VectorType(std::string &&name) : AggregateType(std::move(name)) {}
-  VectorType(std::string &&name, unsigned elements, Type &elementTy);
+  VectorType(std::string &&name, unsigned elements, Type &elementTy,
+             bool scalable = false);
+
+  bool isScalable() const { return scalable; }
 
   IR::StateValue extract(const IR::StateValue &vector,
                          const smt::expr &index) const;
@@ -345,7 +350,6 @@ public:
                         const IR::StateValue &val,
                         const smt::expr &idx) const;
   smt::expr getTypeConstraints() const override;
-  unsigned maxSubBitAccess() const override;
   smt::expr scalarSize() const override;
   bool isVectorType() const override;
   smt::expr enforceVectorType(

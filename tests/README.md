@@ -12,6 +12,9 @@ Three test file formats are supported:
 - if a unit test has the suffix ".ident.ll" then it will be sent to alive-tv
   as a source and target with -always-verify enabled.
 
+- if a unit test has the suffix ".exec.ll" then it will be sent to alive-exec.
+  Use CHECK lines to test its output (e.g., the returned value or UB).
+
 - if a unit test has the suffix ".opt.ll" then it will be sent to opt with
   tv plugin enabled.
 

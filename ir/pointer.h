@@ -4,7 +4,6 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "ir/attrs.h"
-#include "ir/state_value.h"
 #include "smt/expr.h"
 #include "smt/exprs.h"
 #include <ostream>
@@ -39,8 +38,7 @@ class Pointer {
 public:
   Pointer(const Memory &m, const smt::expr &bid, const smt::expr &offset,
           const smt::expr &attr);
-  Pointer(const Memory &m, const char *var_name, const ParamAttrs &attr,
-          const std::set<smt::expr> &fn_vars = {});
+  Pointer(const Memory &m, const char *var_name, const ParamAttrs &attr);
   Pointer(const Memory &m, smt::expr p);
   Pointer(const Memory &m, unsigned bid, bool local, smt::expr attr = {});
   Pointer(const Memory &m, const smt::expr &bid, const smt::expr &offset,
@@ -115,6 +113,8 @@ public:
 
   smt::expr isOfBlock(const Pointer &block, const smt::expr &bytes,
                       bool is_phy) const;
+  // Whether the pointer (logical or physical) refers to the given block
+  smt::expr refersToBlock(const Pointer &block) const;
   smt::expr isInboundsOf(const Pointer &block, const smt::expr &bytes,
                          bool is_phy) const;
   smt::expr isInbounds(bool strict, bool max_size = false) const;
@@ -161,7 +161,8 @@ public:
 
   smt::expr refined(const Pointer &other) const;
   smt::expr fninputRefined(const Pointer &other, std::set<smt::expr> &undef,
-                           const smt::expr &byval_bytes) const;
+                           const smt::expr &byval_bytes,
+                           const smt::expr &byval_read) const;
 
   const Memory& getMemory() const { return m; }
 
