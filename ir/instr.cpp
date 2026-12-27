@@ -4401,7 +4401,9 @@ StateValue PtrMask::toSMT(State &s) const {
   auto &maskval = s[*mask];
 
   auto fn = [&](const StateValue &ptrval, const StateValue &mask) -> StateValue {
-    Pointer ptr(s.getMemory(), ptrval.value);
+    auto &m = s.getMemory();
+    Pointer ptr(m, ptrval.value);
+    m.observesAddr(ptr, false);
     return { ptr.maskOffset(mask.value).release(),
              ptrval.non_poison && mask.non_poison };
   };
