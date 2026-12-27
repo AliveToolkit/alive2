@@ -135,17 +135,6 @@ static unsigned next_global_bid;
 static unsigned next_ptr_input;
 
 
-static unsigned size_byte_number() {
-  if (!num_sub_byte_bits)
-    return 0;
-  return
-    max(ilog2_ceil(divide_up(1 << num_sub_byte_bits, bits_byte), false), 1u);
-}
-
-static unsigned sub_byte_bits() {
-  return num_sub_byte_bits + size_byte_number();
-}
-
 static bool does_int_mem_access() {
   return does_int_load || does_int_store;
 }
@@ -171,8 +160,7 @@ static unsigned padding_ptr_byte() {
 
 static unsigned padding_nonptr_byte() {
   return
-    Byte::bitsByte() - byte_has_ptr_bit() - bits_byte - bits_poison_per_byte
-                     - num_sub_byte_bits - size_byte_number();
+    Byte::bitsByte() - byte_has_ptr_bit() - bits_byte - bits_poison_per_byte;
 }
 
 static expr concat_if(const expr &ifvalid, expr &&e) {
@@ -264,9 +252,7 @@ Byte::Byte(const Memory &m, const StateValue &ptr, unsigned i) : m(m) {
   assert(!ptr.isValid() || p.bits() == bitsByte());
 }
 
-Byte::Byte(const Memory &m, const StateValue &v, unsigned bits_read,
-           unsigned byte_number)
-  : m(m) {
+Byte::Byte(const Memory &m, const StateValue &v) : m(m) {
   assert(!v.isValid() || v.value.bits() == bits_byte);
   assert(!v.isValid() || v.non_poison.isBool() ||
          v.non_poison.bits() == bits_poison_per_byte);
@@ -284,23 +270,12 @@ Byte::Byte(const Memory &m, const StateValue &v, unsigned bits_read,
                            expr::mkUInt(0, bits_poison_per_byte))
               : v.non_poison;
   p = concat_if(p, np.concat(v.value));
-  if (num_sub_byte_bits) {
-    // optimization: byte number doesn't matter in assembly
-    if (m.isAsmMode()) {
-      p = p.concat_zeros(sub_byte_bits());
-    } else {
-      if ((bits_read % 8) == 0)
-        bits_read = 0;
-      p = p.concat(expr::mkUInt(bits_read, num_sub_byte_bits)
-                     .concat(expr::mkUInt(byte_number, size_byte_number())));
-    }
-  }
   p = p.concat_zeros(padding_nonptr_byte());
   assert(!p.isValid() || p.bits() == bitsByte());
 }
 
 Byte Byte::mkPoisonByte(const Memory &m) {
-  return { m, StateValue(expr::mkUInt(0, bits_byte), false), 0, true };
+  return { m, StateValue(expr::mkUInt(0, bits_byte), false) };
 }
 
 expr Byte::isPtr() const {
@@ -342,7 +317,7 @@ expr Byte::nonptrNonpoison() const {
   if (isAsmMode())
     return expr::mkInt(-1, bits_poison_per_byte);
 
-  unsigned start = padding_nonptr_byte() + bits_byte + sub_byte_bits();
+  unsigned start = padding_nonptr_byte() + bits_byte;
   return p.extract(start + bits_poison_per_byte - 1, start);
 }
 
@@ -354,18 +329,8 @@ expr Byte::boolNonptrNonpoison() const {
 expr Byte::nonptrValue() const {
   if (!does_int_mem_access())
     return expr::mkUInt(0, bits_byte);
-  unsigned start = padding_nonptr_byte() + sub_byte_bits();
-  return p.extract(start + bits_byte - 1, start);
-}
-
-expr Byte::numStoredBits() const {
-  unsigned start = padding_nonptr_byte() + size_byte_number();
-  return p.extract(start + num_sub_byte_bits - 1, start);
-}
-
-expr Byte::byteNumber() const {
   unsigned start = padding_nonptr_byte();
-  return p.extract(start + size_byte_number() - 1, start);
+  return p.extract(start + bits_byte - 1, start);
 }
 
 expr Byte::isPoison() const {
@@ -473,10 +438,7 @@ expr TypedByte::refined(const TypedByte &other) const {
   expr np2 = other.nonPoison();
 
   // int byte
-  expr int_cnstr = (asm_mode || !num_sub_byte_bits) ? expr(true)
-    : (np1 == 0 ||
-       (numStoredBits() == other.numStoredBits() &&
-        byteNumber() == other.byteNumber()));
+  expr int_cnstr = true;
 
   if (does_int_store) {
     if (bits_poison_per_byte == bits_byte) {
@@ -535,8 +497,7 @@ expr TypedByte::refined(const TypedByte &other) const {
 unsigned Byte::bitsByte() {
   unsigned ptr_bits = does_ptr_mem_access() *
                         (1 + Pointer::totalBits() + bits_ptr_byte_offset());
-  unsigned int_bits = does_int_mem_access() * (bits_byte + bits_poison_per_byte)
-                        + sub_byte_bits();
+  unsigned int_bits = does_int_mem_access() * (bits_byte + bits_poison_per_byte);
   // allow at least 1 bit if there's no memory access
   return max(1u, byte_has_ptr_bit() + max(ptr_bits, int_bits));
 }
@@ -565,14 +526,6 @@ ostream& operator<<(ostream &os, const Byte &byte) {
         auto v = val.extract(idx, idx).isAllOnes();
         os << (is_poison ? 'p' : (v ? '1' : '0'));
       }
-    }
-
-    uint64_t num_bits;
-    if (num_sub_byte_bits &&
-        byte.numStoredBits().isUInt(num_bits) && num_bits != 0) {
-      os << " / written with " << num_bits << " bits";
-      if (byte.byteNumber().isUInt(num_bits))
-        os << " / byte #" << num_bits;
     }
   }
   return os;
@@ -628,22 +581,6 @@ bool Memory::isInitialMemoryOrLoad(const expr &e, bool match_any_init) {
 }
 }
 
-static void pad(StateValue &v, unsigned amount, State &s) {
-  if (amount == 0)
-    return;
-
-  expr ty = expr::mkUInt(0, amount);
-  auto pad = [&](expr &v) {
-    expr var = expr::mkFreshVar("padding", ty);
-    v = var.concat(v);
-    s.addQuantVar(var);
-  };
-
-  pad(v.value);
-  if (!v.non_poison.isBool())
-    pad(v.non_poison);
-}
-
 static vector<Byte> valueToBytes(const StateValue &val, const Type &fromType,
                                  const Memory &mem, State &s) {
   vector<Byte> bytes;
@@ -670,15 +607,28 @@ static vector<Byte> valueToBytes(const StateValue &val, const Type &fromType,
       s.addUB(expr(false));
     }
 
-    pad(bvval, bytesize * bits_byte - bitsize, s);
     unsigned np_mul = bits_poison_per_byte;
+
+    // Zero-extend non-byte-sized values. The padding is poison if all value
+    // bits in the last byte are poison.
+    if (unsigned pad_bits = bytesize * bits_byte - bitsize) {
+      bvval.value = bvval.value.zext(pad_bits);
+
+      unsigned np_bits = bvval.non_poison.bits();
+      if (unsigned np_pad = bytesize * np_mul - np_bits) {
+        expr last_np
+          = bvval.non_poison.extract(np_bits - 1, (bytesize - 1) * np_mul);
+        bvval.non_poison = (last_np != 0).toBVBool().sext(np_pad - 1)
+                             .concat(bvval.non_poison);
+      }
+    }
 
     for (unsigned i = 0; i < bytesize; ++i) {
       StateValue data {
         bvval.value.extract((i + 1) * bits_byte - 1, i * bits_byte),
         bvval.non_poison.extract((i + 1) * np_mul - 1, i * np_mul)
       };
-      bytes.emplace_back(mem, data, bitsize, i);
+      bytes.emplace_back(mem, data);
     }
   }
   return bytes;
@@ -748,27 +698,25 @@ static StateValue bytesToValue(const Memory &m, const vector<TypedByte> &bytes,
     StateValue val;
     bool first = true;
     IntType ibyteTy("", bits_byte);
-    unsigned byte_number = 0;
 
     for (auto &b: bytes) {
-      expr expr_np = true;
+      expr value = b.forceCastToInt();
+      expr np = b.nonPoison();
+      if (np.isBool())
+        np = np.toBVBool().sext(bits_poison_per_byte - 1);
 
-      if (num_sub_byte_bits) {
-        unsigned bits = (bitsize % 8) == 0 ? 0 : bitsize;
-        expr_np &= b.numStoredBits() == bits;
-        expr_np &= b.byteNumber() == byte_number++;
+      // the value bits of the last byte are poison if the padding is not zero
+      unsigned leftover_bits = bitsize % bits_byte;
+      if (leftover_bits && !is_asm && &b == &bytes.back()) {
+        expr pad    = value.extract(bits_byte - 1, leftover_bits);
+        expr pad_np = np.extract(bits_poison_per_byte - 1,
+                                 leftover_bits * bits_poison_per_byte /
+                                   bits_byte);
+        np = ibyteTy.combine_poison(pad == 0 &&
+                                      pad_np == expr::mkInt(-1, pad_np), np);
       }
 
-      auto np = ibyteTy.combine_poison(expr_np, b.nonptrNonpoison());
-      if (is_asm) {
-        np = expr::mkInt(-1, np);
-      } else if (does_ptr_mem_access()) {
-        expr np_ptr = expr::mkIf(b.ptrNonpoison() && (bitsize % 8) == 0,
-                                 expr::mkInt(-1, np), expr::mkUInt(0, np));
-        np = expr::mkIf(b.isPtr(), np_ptr, np);
-      }
-
-      StateValue v(b.forceCastToInt(), std::move(np));
+      StateValue v(std::move(value), std::move(np));
       val = first ? std::move(v) : v.concat(val);
       first = false;
     }
@@ -1482,32 +1430,6 @@ static expr mk_liveness_array() {
   return expr::mkInt(-1, num_nonlocals);
 }
 
-expr Memory::mkSubByteZExtStoreCond(const TypedByte &val,
-                                    const TypedByte &val2) const {
-  bool mk_axiom = &val == &val2;
-
-  // optimization: the initial block is assumed to follow the ABI already.
-  if (!mk_axiom && isInitialMemBlock(val.byte.p, true))
-    return true;
-
-  bool always_1_byte = bits_byte >= (1u << num_sub_byte_bits);
-  auto stored_bits   = val.numStoredBits();
-  auto num_bytes
-    = always_1_byte ? expr::mkUInt(0, size_byte_number())
-                    : stored_bits.udiv(expr::mkUInt(bits_byte, stored_bits))
-                        .zextOrTrunc(size_byte_number());
-  auto leftover_bits
-    = (always_1_byte ? stored_bits
-                      : stored_bits.urem(expr::mkUInt(bits_byte, stored_bits))
-      ).zextOrTrunc(bits_byte);
-
-  return val.isPtr() ||
-         (mk_axiom ? expr(false) : !val.boolNonptrNonpoison()) ||
-         stored_bits == 0 ||
-         val.byteNumber() != num_bytes ||
-         val2.nonptrValue().lshr(leftover_bits) == 0;
-}
-
 void Memory::mkNonlocalValAxioms(const expr &block) const {
   expr offset = expr::mkQVar(0, Pointer::bitsShortOffset());
   const char *name = "#axoff";
@@ -1517,16 +1439,6 @@ void Memory::mkNonlocalValAxioms(const expr &block) const {
   if ((config::disable_poison_input && state->isSource()) &&
       (does_int_mem_access() || does_ptr_mem_access())) {
     state->addAxiom(expr::mkForAll(1, &offset, &name, !byte.isPoison()));
-  }
-
-  if (!does_ptr_mem_access() && !(num_sub_byte_bits && config::tgt_is_asm))
-    return;
-
-  // in ASM mode, non-byte-aligned values are expected to be zero-extended
-  // per the ABI.
-  if (num_sub_byte_bits && config::tgt_is_asm) {
-    state->addAxiom(
-      expr::mkForAll(1, &offset, &name, mkSubByteZExtStoreCond(byte, byte)));
   }
 
   if (!does_ptr_mem_access())
@@ -2174,7 +2086,7 @@ void Memory::setState(const Memory::CallState &st,
   // TODO: havoc local blocks
   // for now, zero out if in non UB-exploitation mode to avoid false positives
   if (config::disallow_ub_exploitation) {
-    expr zero_byte = Byte(*this, {expr::mkUInt(0, bits_byte), true}, 0, true)();
+    expr zero_byte = Byte(*this, {expr::mkUInt(0, bits_byte), true})();
 
     for (unsigned i = 0; i < next_local_bid; ++i) {
       if (escaped_local_blks.mayAlias(true, i)) {
@@ -2764,13 +2676,7 @@ expr Memory::blockValRefined(const Pointer &src, const Memory &tgt,
 
     undef.insert(mem1.undef.begin(), mem1.undef.end());
 
-    expr r = val.refined(val2);
-
-    // The ABI requires that sub-byte stores zero extend the stored value
-    if (num_sub_byte_bits && tgt.isAsmMode())
-      r &= mkSubByteZExtStoreCond(val, val2);
-
-    return r;
+    return val.refined(val2);
   };
 
   unsigned bytes_per_byte = bits_byte / 8;

@@ -754,8 +754,6 @@ public:
     // Otherwise, bytes of a memory can be widened to this size.
     unsigned byteSize = 0;
 
-    unsigned subByteAccess = 0;
-
     // Whether bytes of (potentially) different blocks are compared
     bool comparesBytes = false;
 

@@ -37,10 +37,6 @@ unsigned Type::np_bits(bool fromInt) const {
   return min(bw, (unsigned)divide_up(bw * bits_poison_per_byte, bits_byte));
 }
 
-unsigned Type::maxSubBitAccess() const {
-  return 0;
-}
-
 expr Type::var(const char *var, unsigned bits) const {
   auto str = name + '_' + var;
   return expr::mkVar(str.c_str(), bits);
@@ -334,14 +330,6 @@ void VoidType::print(ostream &os) const {
   os << "void";
 }
 
-
-unsigned IntType::maxSubBitAccess() const {
-  if (!defined)
-    return 63;
-  if (bitwidth % 8)
-    return bitwidth;
-  return 0;
-}
 
 unsigned IntType::bits() const {
   return bitwidth;
@@ -919,13 +907,6 @@ unsigned AggregateType::np_bits(bool fromInt) const {
   return bw;
 }
 
-unsigned AggregateType::maxSubBitAccess() const {
-  return std::accumulate(children.begin(), children.end(), 0,
-            [](unsigned acc, const Type *t) {
-              return max(acc, t->maxSubBitAccess());
-            });
-}
-
 StateValue AggregateType::getDummyValue(bool non_poison) const {
   vector<StateValue> vals;
   for (unsigned i = 0; i < elements; ++i) {
@@ -1191,10 +1172,6 @@ expr VectorType::getTypeConstraints() const {
   }
 
   return r;
-}
-
-unsigned VectorType::maxSubBitAccess() const {
-  return elements * children[0]->maxSubBitAccess();
 }
 
 expr VectorType::scalarSize() const {
@@ -1557,8 +1534,12 @@ uint64_t getCommonAccessSize(const IR::Type &ty) {
     // non-pointer vectors are stored/loaded all at once
     if (agg->isVectorType()) {
       auto &elemTy = agg->getChild(0);
-      if (!elemTy.isPtrType())
-        return divide_up(agg->numElementsConst() * elemTy.bits(), 8);
+      if (!elemTy.isPtrType()) {
+        uint64_t bits = agg->numElementsConst() * elemTy.bits();
+        // Non-zero padding only poisons the elements in the last 8-bit byte,
+        // so memory bytes can't be wider than that.
+        return bits % 8 ? 1 : bits / 8;
+      }
     }
 
     uint64_t sz = 1;

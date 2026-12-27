@@ -29,19 +29,23 @@ class State;
 struct TypedByte;
 
 
-// A data structure that represents a byte.
-// A byte is either a pointer byte or a non-pointer byte.
+// A data structure that represents one byte of memory: bits_byte bits of
+// data, where bits_byte is a multiple of 8 and may be more than 8. Its SMT
+// encoding (Byte::bitsByte() bits) holds either a pointer byte or a
+// non-pointer byte.
 // Pointer byte's representation:
 //   +-+-------------+-----------+---------------+------------------------+
 //   |1| non-poison? |  Pointer  | byte offset   |         padding        |
-//   | | (1 bit)     |           | (0 or 3 bits) |                        |
+//   | | (1 bit)     |           | (0-3 bits)    |                        |
 //   +-+-------------+-----------+---------------+------------------------+
 // Non-pointer byte's representation:
-//   +-+-------------------+-------------+-------------+--------+---------+
-//   |0| non-poison bit(s) | data        | stored bits | byte   | padding |
-//   | | (bits_byte)       | (bits_byte) | (sub-byte)  | number |         |
-//   +-+-------------------+-------------+-------------+--------+---------+
-// The last 2 fields are only present if the program contains sub-byte accesses
+//   +-+------------------------+-------------+---------------------------+
+//   |0| non-poison bit(s)      | data        |          padding          |
+//   | | (bits_poison_per_byte) | (bits_byte) |                           |
+//   +-+------------------------+-------------+---------------------------+
+// The leading bit is only present if the program does both pointer
+// and non-pointer accesses. The unused bits are unrelated to the padding
+// bits of a non-byte-sized value, which live in the data field.
 
 
 class Byte {
@@ -56,8 +60,8 @@ public:
   // non_poison should be an one-bit vector or boolean.
   Byte(const Memory &m, const StateValue &ptr, unsigned i);
 
-  Byte(const Memory &m, const StateValue &v, unsigned bits_read,
-       unsigned byte_number);
+  // Creates a non-pointer byte.
+  Byte(const Memory &m, const StateValue &v);
 
   static Byte mkPoisonByte(const Memory &m);
 
@@ -69,9 +73,6 @@ public:
   smt::expr nonptrNonpoison() const;
   smt::expr boolNonptrNonpoison() const;
   smt::expr nonptrValue() const;
-
-  smt::expr numStoredBits() const;
-  smt::expr byteNumber() const;
 
   smt::expr isPoison() const;
   smt::expr nonPoison() const;
@@ -95,7 +96,6 @@ public:
   static unsigned bitsByte();
 
   friend std::ostream& operator<<(std::ostream &os, const Byte &byte);
-  friend class Memory;
 };
 
 
@@ -123,8 +123,6 @@ struct TypedByte {
   smt::expr castPtrToInt() const { return byte.castPtrToInt(); }
   smt::expr ptrValue() const { return byte.ptrValue(); }
   smt::expr ptrByteoffset() const { return byte.ptrByteoffset(); }
-  smt::expr numStoredBits() const { return byte.numStoredBits(); }
-  smt::expr byteNumber() const { return byte.byteNumber(); }
   smt::expr refined(const TypedByte &other) const;
 };
 
@@ -223,8 +221,6 @@ class Memory {
 
   smt::expr isBlockAlive(const smt::expr &bid, bool local) const;
 
-  smt::expr mkSubByteZExtStoreCond(const TypedByte &val,
-                                   const TypedByte &val2) const;
   void mkNonlocalValAxioms(const smt::expr &block) const;
 
   bool mayalias(const Pointer &p, bool local, unsigned bid,
