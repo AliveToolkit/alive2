@@ -263,6 +263,9 @@ class Memory {
   smt::expr hasStored(const Pointer &p, const smt::expr &bytes) const;
   void record_store(const Pointer &p, const smt::expr &bytes);
 
+  // Checks everything but the liveness and the contents of the blocks
+  smt::expr blockPropertiesRefined(const Pointer &src,
+                                   const Pointer &tgt) const;
   smt::expr blockRefined(const Pointer &src, const Pointer &tgt) const;
   smt::expr blockValRefined(const Pointer &src, const Memory &tgt,
                             unsigned bid, std::set<smt::expr> &undef,

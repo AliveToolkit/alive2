@@ -1005,10 +1005,10 @@ expr State::FnCallInput::refinedBy(
 
     // Use the attributes of src's call: they are at least as strong as tgt's,
     // and m has no block values if src's call can't read memory.
-    expr byval_read = memaccess.canRead(MemoryAccess::Args) && !ptr1.noread;
+    expr reads = memaccess.canRead(MemoryAccess::Args) && !ptr1.noread;
     expr eq_val = Pointer(m, ptr1.val.value)
                     .fninputRefined(Pointer(m2, ptr2.val.value),
-                                    undef_vars, ptr2.byval, byval_read);
+                                    undef_vars, ptr2.byval, reads);
     refines.add(ptr1.val.non_poison.implies(ptr2.val.non_poison &&
                                             eq_val &&
                                             ptr1.implies_attrs(ptr2)));

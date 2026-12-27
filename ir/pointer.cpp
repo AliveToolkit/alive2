@@ -857,16 +857,33 @@ expr Pointer::refined(const Pointer &other) const {
                                expr::mkIf(is_local, local, nonlocal)));
 }
 
+expr Pointer::encodeLocalPtrRefinement(const Pointer &other, set<expr> &undef,
+                                       const expr &reads) const {
+  expr ret = getOffset() == other.getOffset() &&
+             isBlockAlive().implies(other.isBlockAlive()) &&
+             m.blockPropertiesRefined(*this, other);
+
+  // The callee can access the whole block, not just the bytes past the pointer
+  if (!reads.isFalse() && !ret.isFalse()) {
+    auto zero = expr::mkUInt(0, bits_for_offset);
+    ret &= reads.implies(
+             m.bytesRefined(Pointer(m, getBid(), zero), other.m,
+                            Pointer(other.m, other.getBid(), zero),
+                            blockSize(), undef));
+  }
+  return ret;
+}
+
 expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
                              const expr &byval_bytes,
-                             const expr &byval_read) const {
+                             const expr &reads) const {
   bool is_asm = other.m.isAsmMode();
 
   // A byval argument is a copy of the pointee's first byval_bytes bytes; the
   // value of the pointer itself is irrelevant. The contents only matter if the
   // callee can read them.
   expr is_byval = byval_bytes != 0;
-  expr cmp_bytes = is_byval && byval_read;
+  expr cmp_bytes = is_byval && reads;
   expr byval = true;
   if (!cmp_bytes.isFalse())
     byval = cmp_bytes.implies(
@@ -878,14 +895,16 @@ expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
   auto [p1l, d1] = toLogicalLocal();
   auto [p2l, d2] = other.toLogicalLocal();
 
-  expr local = d2 && (p2l.isLocal() || p2l.isByval()) &&
-               at_least_same_offseting(p1l, p2l, false);
+  expr is_local = d1 && p1l.isLocal();
+  expr local = d2 && (p2l.isLocal() || p2l.isByval());
 
-  if (is_asm)
+  if (is_asm) {
+    // TODO: check the contents of the block
+    local &= at_least_same_offseting(p1l, p2l, false);
     local &= isLogical() == other.isLogical();
-
-  // TODO: this induces an infinite loop
-  // block_refined(other);
+  } else if (!is_local.isFalse() && !local.isFalse()) {
+    local &= p1l.encodeLocalPtrRefinement(p2l, undef, reads);
+  }
 
   expr nonlocal = is_asm ? getAddress() == other.getAddress() : *this == other;
 
@@ -894,7 +913,7 @@ expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
       // allow log(0, offset) -> phy(offset), as in refined()
       expr::mkIf(isLogical() && !other.isLogical() && !is_asm && getBid() == 0,
                  getAddress() == other.getAddress(),
-                 expr::mkIf(d1 && p1l.isLocal(), local, nonlocal)));
+                 expr::mkIf(is_local, local, nonlocal)));
   return expr::mkIf(is_byval, byval, ptr);
 }
 

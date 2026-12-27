@@ -35,6 +35,12 @@ class Pointer {
                       const smt::FunctionExpr &nonlocal_fn,
                       const smt::expr &ret_type, bool src_name = false) const;
 
+  // Encode the refinement of a pointer to a local block given to a function.
+  // The tgt pointer must be either local or byval.
+  smt::expr encodeLocalPtrRefinement(const Pointer &other,
+                                     std::set<smt::expr> &undef,
+                                     const smt::expr &reads) const;
+
 public:
   Pointer(const Memory &m, const smt::expr &bid, const smt::expr &offset,
           const smt::expr &attr);
@@ -162,7 +168,7 @@ public:
   smt::expr refined(const Pointer &other) const;
   smt::expr fninputRefined(const Pointer &other, std::set<smt::expr> &undef,
                            const smt::expr &byval_bytes,
-                           const smt::expr &byval_read) const;
+                           const smt::expr &reads) const;
 
   const Memory& getMemory() const { return m; }
 

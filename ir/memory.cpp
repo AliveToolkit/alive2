@@ -2648,7 +2648,8 @@ expr Memory::int2ptr(const expr &val) {
     Pointer::mkPhysical(*this, val.zextOrTrunc(bits_ptr_address)).release();
 }
 
-expr Memory::blockRefined(const Pointer &src, const Pointer &tgt) const {
+expr Memory::blockPropertiesRefined(const Pointer &src,
+                                    const Pointer &tgt) const {
   expr aligned(true);
   expr src_align = src.blockAlignment();
   expr tgt_align = tgt.blockAlignment();
@@ -2656,10 +2657,16 @@ expr Memory::blockRefined(const Pointer &src, const Pointer &tgt) const {
   if (src_align.isConst() || tgt_align.isConst())
     aligned = src_align.ule(tgt_align);
 
-  return src.isBlockAlive() == tgt.isBlockAlive() &&
-         src.blockSize()    == tgt.blockSize() &&
-         src.getAllocType() == tgt.getAllocType() &&
+  // a local block can be replaced with a byval argument
+  return src.blockSize() == tgt.blockSize() &&
+         ((src.isLocal() && tgt.isByval()) ||
+          src.getAllocType() == tgt.getAllocType()) &&
          aligned;
+}
+
+expr Memory::blockRefined(const Pointer &src, const Pointer &tgt) const {
+  return src.isBlockAlive() == tgt.isBlockAlive() &&
+         blockPropertiesRefined(src, tgt);
 }
 
 expr Memory::blockValRefined(const Pointer &src, const Memory &tgt,
