@@ -30,7 +30,7 @@ using namespace util;
 // 3. pointer argument inputs:
 //      has_null_block + num_globals_src + num_ptrinputs
 // 4. nonlocal blocks returned by loads/calls:
-//      has_null_block + num_globals_src + num_ptrinputs + 1 -> ...
+//      has_null_block + num_globals_src + num_ptrinputs -> ...
 // 5. a block reserved for encoding the memory touched by calls:
 //      num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall
 // 6. 1 block per inaccessiblememonly
@@ -1482,6 +1482,9 @@ Memory::Memory(State &state)
   if (memory_unused())
     return;
 
+  // The block numbering doesn't need the extra bid (fn call blocks are at the
+  // end), but the bounds that load() & mkFnRet() put on fresh pointers are too
+  // tight without it, e.g., when a load yields more than one fresh pointer.
   next_nonlocal_bid
     = has_null_block + num_globals_src + num_ptrinputs + has_fncall;
 
@@ -2005,6 +2008,23 @@ void Memory::setState(const Memory::CallState &st,
     unsigned idx = 1;
     unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
     const auto written_blocks = st.non_local_block_val.size();
+
+    // These constraints can't depend on the number of bids allocated so far, as
+    // that number may differ between src & tgt.
+    if (written_blocks > 1) {
+      unsigned arg_idx = 0;
+      for (auto &ptr_in : ptr_inputs) {
+        expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
+        expr cond = !ptr_in.nowrite &&
+                    ptr_in.byval == 0 &&
+                    access.canWrite(MemoryAccess::Args) &&
+                    writes;
+        state->addUB(cond.implies(ptr_in.val.non_poison));
+        state->addUB(ptr_in.nowrite.implies(!writes));
+        ++arg_idx;
+      }
+    }
+
     for (unsigned bid = 0; bid < limit && idx < written_blocks; ++bid) {
       if (always_nowrite(bid, true, true))
         continue;
@@ -2025,8 +2045,6 @@ void Memory::setState(const Memory::CallState &st,
             modifies |= cond &&
                         !ptr.isNull() &&
                         ptr.getBid() == bid;
-            state->addUB(cond.implies(ptr_in.val.non_poison));
-            state->addUB(ptr_in.nowrite.implies(!writes));
             ++arg_idx;
           }
         }
@@ -2832,9 +2850,10 @@ Memory::refined(const Memory &other, bool fncall,
           mem->computeAliasing(p, min_read_sz_expr, min_read_sz, false));
       }
     } else {
+      // next_nonlocal_bid is unbounded; don't spill over the fn call blocks
       if (mem->next_nonlocal_bid > 0)
-        block_alias.setMayAliasUpTo(false, min(mem->next_nonlocal_bid,
-                                               num_nonlocals)-1);
+        block_alias.setMayAliasUpTo(false, min(mem->next_nonlocal_bid - 1,
+                                               max_program_nonlocal_bid()));
 
       if (has_write_fncall)
         block_alias.setMayAlias(false, get_fncallmem_bid());
