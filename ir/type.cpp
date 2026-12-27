@@ -37,10 +37,6 @@ unsigned Type::np_bits(bool fromInt) const {
   return min(bw, (unsigned)divide_up(bw * bits_poison_per_byte, bits_byte));
 }
 
-unsigned Type::maxSubBitAccess() const {
-  return 0;
-}
-
 bool symbolic_vscale = true;
 
 expr vscale_var() {
@@ -349,14 +345,6 @@ void VoidType::print(ostream &os) const {
 }
 
 
-unsigned IntType::maxSubBitAccess() const {
-  if (!defined)
-    return 63;
-  if (bitwidth % 8)
-    return bitwidth;
-  return 0;
-}
-
 unsigned IntType::bits() const {
   return bitwidth;
 }
@@ -470,7 +458,7 @@ expr FloatType::getFloat(const expr &v) const {
 
 expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
                           unsigned nary, const expr &a, const expr &b,
-                          const expr &c) const {
+                          const expr &c, bool quiets_nans) const {
   expr isnan = fp.isNaN();
   expr val = fp.float2BV();
 
@@ -487,7 +475,7 @@ expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
   // 1) preferred QNaN (1000..00)
   exprs.add(expr::mkUInt(1, 1).concat_zeros(fraction_bits-1), expr(true));
 
-  // 2) input NaN
+  // 2) input NaN (unless quiets_nans)
   // 3) quieted input NaN
   const FloatType *from_type = from_type0.getAsFloatType();
 
@@ -506,7 +494,7 @@ expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
     assert(!fraction.isValid() || fraction.bits() == fraction_bits);
 
     expr qnan = fraction.sign();
-    expr quieted = var.extract(0, 0);
+    expr quieted = quiets_nans ? expr::mkUInt(1, 1) : var.extract(0, 0);
     qnan = expr::mkIf(truncated_is_nan, qnan | quieted, expr::mkUInt(1, 1));
     exprs.add(qnan.concat(fraction.trunc(fraction_bits - 1)),
               from_type->getFloat(e).isNaN());
@@ -935,13 +923,6 @@ unsigned AggregateType::np_bits(bool fromInt) const {
   return bw;
 }
 
-unsigned AggregateType::maxSubBitAccess() const {
-  return std::accumulate(children.begin(), children.end(), 0,
-            [](unsigned acc, const Type *t) {
-              return max(acc, t->maxSubBitAccess());
-            });
-}
-
 StateValue AggregateType::getDummyValue(bool non_poison) const {
   vector<StateValue> vals;
   for (unsigned i = 0; i < elements; ++i) {
@@ -1237,10 +1218,6 @@ expr VectorType::sizeVar() const {
   if (vscale_min_elements)
     return numElements().zextOrTrunc(var_size_bits) * children[0]->sizeVar();
   return AggregateType::sizeVar();
-}
-
-unsigned VectorType::maxSubBitAccess() const {
-  return elements * children[0]->maxSubBitAccess();
 }
 
 expr VectorType::scalarSize() const {
@@ -1607,8 +1584,12 @@ uint64_t getCommonAccessSize(const IR::Type &ty) {
     // non-pointer vectors are stored/loaded all at once
     if (agg->isVectorType()) {
       auto &elemTy = agg->getChild(0);
-      if (!elemTy.isPtrType())
-        return divide_up(agg->numElementsConst() * elemTy.bits(), 8);
+      if (!elemTy.isPtrType()) {
+        uint64_t bits = agg->numElementsConst() * elemTy.bits();
+        // Non-zero padding only poisons the elements in the last 8-bit byte,
+        // so memory bytes can't be wider than that.
+        return bits % 8 ? 1 : bits / 8;
+      }
     }
 
     uint64_t sz = 1;
