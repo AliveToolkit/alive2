@@ -1561,7 +1561,8 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
                               (FastMathFlags::NNaN | FastMathFlags::NInf)};
     auto identity = [](const expr &x, const expr &rm) { return x; };
     return fm_poison(s, res.value, res.non_poison, identity, getType(),
-                     poison_flags, {}, true);
+                     poison_flags, {}, /*constrained=*/false,
+                     /*bitwise=*/true);
   }
 
   for (unsigned i = 1; i < elems; ++i)
