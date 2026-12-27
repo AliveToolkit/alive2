@@ -888,6 +888,29 @@ static StateValue fm_poison(State &s, expr a, const expr &ap,
                    1);
 }
 
+// Applies the fast-math flags to a value that is otherwise passed through
+// unchanged
+static StateValue fm_identity(State &s, const StateValue &v, const Type &ty,
+                              FastMathFlags fmath) {
+  if (fmath.isNone())
+    return v;
+
+  if (auto agg = ty.getAsAggregateType()) {
+    vector<StateValue> vals;
+    for (unsigned i = 0, e = agg->numElementsConst(); i != e; ++i) {
+      if (!agg->isPadding(i))
+        vals.emplace_back(fm_identity(s, agg->extract(v, i), agg->getChild(i),
+                                      fmath));
+    }
+    return agg->aggregateVals(vals);
+  }
+
+  auto identity = [](const expr &x, auto &rm) { return x; };
+  return fm_poison(s, v.value, v.non_poison, identity, ty, fmath, {},
+                   /*constrained=*/false, /*bitwise=*/true,
+                   /*flags_in_only=*/true);
+}
+
 static StateValue fp_minmax(State &s, FpBinOp::Op op, const StateValue &a,
                             const StateValue &b, const Type &ty,
                             FastMathFlags fmath, FpRoundingMode rm,
@@ -2323,12 +2346,10 @@ StateValue Select::toSMT(State &s) const {
     }
 
     auto cond = c.value == 1;
-    auto identity = [](const expr &x, auto &rm) { return x; };
-    return fm_poison(s, expr::mkIf(cond, a.value, b.value),
-                     c.non_poison &&
-                       expr::mkIf(cond, a.non_poison, b.non_poison),
-                     identity, ty, fmath, {}, false, true,
-                     /*flags_out_only=*/true);
+    return fm_identity(s, { expr::mkIf(cond, a.value, b.value),
+                            c.non_poison &&
+                              expr::mkIf(cond, a.non_poison, b.non_poison) },
+                       ty, fmath);
   };
   return rec(av, bv, cv, getType(), cond->getType());
 }
@@ -3404,10 +3425,7 @@ StateValue Phi::toSMT(State &s) const {
     }
   }
 
-  StateValue sv = *std::move(ret)();
-  auto identity = [](const expr &x, auto &rm) { return x; };
-  return fm_poison(s, sv.value, sv.non_poison, identity, getType(), fmath, {},
-                   false, true, /*flags_out_only=*/true);
+  return fm_identity(s, *std::move(ret)(), getType(), fmath);
 }
 
 expr Phi::getTypeConstraints(const Function &f) const {
