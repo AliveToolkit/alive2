@@ -3,7 +3,7 @@
 
 ; unrolled constrained operations are still constrained
 
-define double @src() {
+define double @src() strictfp {
 entry:
   br label %loop
 
@@ -16,6 +16,6 @@ exit:
   ret double %r
 }
 
-define double @tgt() {
+define double @tgt() strictfp {
   ret double 1.0
 }
