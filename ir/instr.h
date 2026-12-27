@@ -756,6 +756,9 @@ public:
 
     unsigned subByteAccess = 0;
 
+    // Whether bytes of (potentially) different blocks are compared
+    bool comparesBytes = false;
+
     bool doesMemAccess() const { return byteSize; }
 
     static ByteAccessInfo intLoad(unsigned byteSize);

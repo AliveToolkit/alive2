@@ -94,6 +94,14 @@ public:
   bool poisonImpliesUB() const;
 
   uint64_t getDerefBytes() const;
+
+  // The max byte size that can be used to compare the contents of a byval
+  // argument. Returns 0 if not byval or if the callee cannot read it.
+  uint64_t getByValByteSize() const;
+
+  // Alignment of the copy of a byval argument, or 0 if not byval.
+  uint64_t getByValAlign() const { return has(ByVal) ? align : 0; }
+
   uint64_t maxAccessSize() const;
 
   void merge(const ParamAttrs &other);

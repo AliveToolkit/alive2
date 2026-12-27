@@ -2564,8 +2564,8 @@ uint64_t FnCall::getMaxAccessSize() const {
     sz = max(sz, attrs.derefOrNullBytes);
 
   for (auto &[arg, attrs] : args) {
-    if (attrs.has(ParamAttrs::Dereferenceable))
-      sz = max(sz, attrs.derefBytes);
+    // includes byval
+    sz = max(sz, attrs.getDerefBytes());
     if (attrs.has(ParamAttrs::DereferenceableOrNull))
       sz = max(sz, attrs.derefOrNullBytes);
   }
@@ -2629,8 +2629,18 @@ MemInstr::ByteAccessInfo FnCall::getByteAccessInfo() const {
   }
 #undef UPDATE
 
+  // byval arguments that can be read by the callee are compared byte-by-byte
+  // between src & tgt, possibly across different blocks.
+  uint64_t byval_size = 0;
+  if (retattr.mem.canRead(MemoryAccess::Args)) {
+    for (auto &[arg, attrs] : args) {
+      byval_size = gcd(byval_size, attrs.getByValByteSize());
+    }
+  }
+
   ByteAccessInfo info;
-  info.byteSize = bytesize;
+  info.byteSize = gcd(bytesize, byval_size);
+  info.comparesBytes = byval_size != 0;
   info.observesAddresses = has_ptr_args;
   return info;
 }
@@ -2747,6 +2757,7 @@ static void unpack_inputs(State &s, Value &argv, Type &ty,
       ptr_inputs.emplace_back(idx,
                               std::move(value),
                               expr::mkUInt(argflag.blockSize, 64),
+                              expr::mkUInt(argflag.getByValAlign(), 64),
                               argflag.has(ParamAttrs::NoRead),
                               argflag.has(ParamAttrs::NoWrite),
                               argflag.has(ParamAttrs::NoCapture));

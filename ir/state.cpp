@@ -1002,9 +1002,13 @@ expr State::FnCallInput::refinedBy(
   for (unsigned i = 0, e = args_ptr.size(); i != e; ++i) {
     auto &ptr1 = args_ptr[i];
     auto &ptr2 = args_ptr2[i];
+
+    // Use the attributes of src's call: they are at least as strong as tgt's,
+    // and m has no block values if src's call can't read memory.
+    expr byval_read = memaccess.canRead(MemoryAccess::Args) && !ptr1.noread;
     expr eq_val = Pointer(m, ptr1.val.value)
                     .fninputRefined(Pointer(m2, ptr2.val.value),
-                                    undef_vars, ptr2.byval);
+                                    undef_vars, ptr2.byval, byval_read);
     refines.add(ptr1.val.non_poison.implies(ptr2.val.non_poison &&
                                             eq_val &&
                                             ptr1.implies_attrs(ptr2)));
@@ -1025,10 +1029,10 @@ expr State::FnCallInput::refinedBy(
       assert(inaccessible_bid != -1u);
       unsigned bid = Memory::getInaccessibleBid(inaccessible_bid);
       dummy1.emplace_back(0,
-        StateValue(Pointer(m, bid, false).release(), true), 0,
+        StateValue(Pointer(m, bid, false).release(), true), 0, 0,
         false, false, false);
       dummy2.emplace_back(0,
-        StateValue(Pointer(m2, bid, false).release(), true), 0,
+        StateValue(Pointer(m2, bid, false).release(), true), 0, 0,
         false, false, false);
       assert(!restrict_ptrs && !restrict_ptrs2);
       restrict_ptrs = &dummy1;
@@ -1146,6 +1150,11 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
         auto &attrs = decl.inputs[ptr.idx].second;
         ptr.byval   = expr::mkIf(cmp, expr::mkUInt(attrs.blockSize, 64),
                                  ptr.byval);
+        // as with direct calls, merge the alignments of the call & declaration
+        auto align  = expr::mkUInt(attrs.getByValAlign(), 64);
+        if (attrs.has(ParamAttrs::ByVal))
+          align = align.umax(ptr.byval_align);
+        ptr.byval_align = expr::mkIf(cmp, align, ptr.byval_align);
         if (attrs.has(ParamAttrs::NoRead))
           ptr.noread |= cmp;
         if (attrs.has(ParamAttrs::NoWrite))

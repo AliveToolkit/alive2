@@ -160,7 +160,8 @@ public:
 
   smt::expr refined(const Pointer &other) const;
   smt::expr fninputRefined(const Pointer &other, std::set<smt::expr> &undef,
-                           const smt::expr &byval_bytes) const;
+                           const smt::expr &byval_bytes,
+                           const smt::expr &byval_read) const;
 
   const Memory& getMemory() const { return m; }
 

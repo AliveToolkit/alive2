@@ -482,6 +482,7 @@ public:
       if (fn && argidx < fn->arg_size())
         approx |= !handleParamAttrs(attrs_fndef.getAttributes(attr_argidx),
                                     pattr, &arg, true);
+      setDefaultByValAlign(pattr, i.getParamByValType(argidx));
 
       if (i.paramHasAttr(argidx, llvm::Attribute::NoUndef)) {
         if (i.getArgOperand(argidx)->getType()->isAggregateType())
@@ -1678,6 +1679,16 @@ public:
     return ret;
   }
 
+  // The alignment of a byval argument is that of its type, unless there's an
+  // explicit align attribute. Must be called after handling all the attributes
+  // of the parameter (from both the call site & the function declaration).
+  void setDefaultByValAlign(ParamAttrs &attrs, llvm::Type *byval_ty) {
+    if (!byval_ty || attrs.has(ParamAttrs::Align))
+      return;
+    attrs.set(ParamAttrs::Align);
+    attrs.align = DL().getABITypeAlign(byval_ty).value();
+  }
+
   // If is_callsite is true, encode attributes at call sites' params
   // Otherwise, encode attributes at function definition's arguments
   // TODO: Once attributes at a call site are fully supported, we should
@@ -1710,9 +1721,7 @@ public:
         auto ty = aset.getByValType();
         auto asz = DL().getTypeAllocSize(ty);
         attrs.blockSize = max(attrs.blockSize, asz.getFixedValue());
-
-        attrs.set(ParamAttrs::Align);
-        attrs.align = max(attrs.align, DL().getABITypeAlign(ty).value());
+        // the alignment is set by setDefaultByValAlign() if not explicit
         break;
       }
 
@@ -2032,6 +2041,7 @@ public:
       ParamAttrs pattr;
       handleParamAttrs(attrs_fndef.getAttributes(attr_argidx), pattr, arg,
                        true);
+      setDefaultByValAlign(pattr, fn->getParamByValType(idx));
       decl.inputs.emplace_back(ty, std::move(pattr));
     }
     alive_fn->addFnDecl(std::move(decl));
@@ -2084,6 +2094,7 @@ public:
 
       if (!handleParamAttrs(argattr, attrs, &newval, false))
         return {};
+      setDefaultByValAlign(attrs, argattr.getByValType());
       val->setAttributes(std::move(attrs));
       add_identifier(arg, *newval);
 

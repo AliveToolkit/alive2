@@ -391,6 +391,11 @@ public:
   smt::expr ptr2int(const smt::expr &ptr, bool escape = true);
   smt::expr int2ptr(const smt::expr &val);
 
+  // Check if the given number of bytes at src in this memory are refined by
+  // those at tgt in other. The pointers may refer to different blocks.
+  smt::expr bytesRefined(const Pointer &src, Memory &other, const Pointer &tgt,
+                         const smt::expr &bytes, std::set<smt::expr> &undef);
+
   std::tuple<smt::expr, Pointer, std::set<smt::expr>>
     refined(const Memory &other, bool fncall,
             const std::vector<PtrInput> *set_ptrs = nullptr,

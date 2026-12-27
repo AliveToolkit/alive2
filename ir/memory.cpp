@@ -130,6 +130,7 @@ static expr mk_block_if(const expr &cond, expr then, expr els) {
 
 
 static unsigned next_local_bid;
+static unsigned next_byval_idx;
 static unsigned next_const_bid;
 static unsigned next_global_bid;
 static unsigned next_ptr_input;
@@ -1757,6 +1758,7 @@ void Memory::resetGlobals() {
   next_const_bid  = has_null_block;
   next_global_bid = has_null_block + num_consts_src;
   next_local_bid = 0;
+  next_byval_idx = 0;
   next_ptr_input = 0;
 }
 
@@ -2790,6 +2792,82 @@ expr Memory::blockValRefined(const Pointer &src, const Memory &tgt,
       return cnstr;
     return src.getOffsetSizet().ult(src.blockSizeOffsetT()).implies(cnstr);
   }
+}
+
+expr Memory::bytesRefined(const Pointer &src0, Memory &other,
+                          const Pointer &tgt0, const expr &bytes,
+                          set<expr> &undef) {
+  // This also converts the pointers to logical
+  Pointer src = src0, tgt = tgt0;
+  expr deref_src = src.isDereferenceable(bytes, 1, false, true).first();
+  expr deref_tgt = tgt.isDereferenceable(bytes, 1, false, true).first();
+
+  auto check = [&](const Pointer &src, const Pointer &tgt, unsigned bytes) {
+    auto bytes_src = [&] {
+      TmpValueChange tmp(next_local_bid, numLocals());
+      return load(src, bytes, undef, 1);
+    }();
+
+    set<expr> undef_tgt;
+    auto bytes_tgt = other.load(tgt, bytes, undef_tgt, 1);
+
+    AndExpr refines;
+    for (unsigned i = 0, e = bytes_src.size(); i != e; ++i) {
+      if (!bytes_src[i].byte.eq(bytes_tgt[i].byte))
+        refines.add(bytes_src[i].refined(bytes_tgt[i]));
+    }
+    return refines();
+  };
+
+  auto result = [&](expr &&refines) {
+    return deref_src.implies(deref_tgt && refines);
+  };
+
+  unsigned bytesz = bits_byte / 8;
+  uint64_t n;
+  bool const_size = bytes.isUInt(n);
+  if (const_size && n / bytesz <= 8)
+    return result(check(src, tgt, n));
+
+  // The size is either large or not constant. Instead of unrolling, check an
+  // arbitrary byte.
+  // The index must be unique per comparison. Otherwise, when a tgt call is
+  // compared against multiple src calls, a single index would have to witness
+  // the mismatches of all of them.
+  unsigned idx_bits = Pointer::bitsShortOffset();
+  if (const_size)
+    idx_bits = min(idx_bits, ilog2_ceil(n / bytesz, false));
+
+  expr idx = expr::mkFreshVar("#idx_byval", expr::mkUInt(0, idx_bits));
+  expr offset = idx.zextOrTrunc(Pointer::bitsShortOffset())
+                   .concat_zeros(Pointer::zeroBitsShortOffset());
+
+  expr refines = check(src + offset, tgt + offset, bytesz);
+  if (!const_size || !is_power2(n / bytesz)) {
+    unsigned bits = max(offset.bits(), bytes.bits());
+    refines = offset.zextOrTrunc(bits).ult(bytes.zextOrTrunc(bits))
+                    .implies(refines);
+  }
+
+  // The index is existentially quantified after the universal variables, so it
+  // is a function of those. We only need the ones used in the formula, which
+  // already exist at this point, though those in undef are only registered in
+  // tgt's state by the caller. Tgt's memory may depend on the variables of its
+  // previous function calls.
+  auto &quant_vars  = state->getQuantVars();
+  auto &nondet_vars = state->getNondetVars();
+  auto &fn_vars     = other.state->getFnQuantVars();
+  vector<expr> qvars;
+  for (auto &var : refines.vars()) {
+    if (quant_vars.count(var) || nondet_vars.count(var) ||
+        fn_vars.count(var) || undef.count(var))
+      qvars.emplace_back(var);
+  }
+  if (!qvars.empty()) {
+    auto name = "#idx_byval_fn_" + to_string(next_byval_idx++);
+    refines = refines.subst(idx, expr::mkUF(name.c_str(), qvars, idx));
+  }
+  return result(std::move(refines));
 }
 
 tuple<expr, Pointer, set<expr>>
