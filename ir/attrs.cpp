@@ -12,6 +12,7 @@
 #include "util/compiler.h"
 #include <algorithm>
 #include <cassert>
+#include <numeric>
 
 using namespace std;
 using namespace smt;
@@ -361,6 +362,10 @@ uint64_t ParamAttrs::getDerefBytes() const {
   if (has(ParamAttrs::ByVal))
     bytes = max(bytes, blockSize);
   return bytes;
+}
+
+uint64_t ParamAttrs::getByValByteSize() const {
+  return has(ByVal) && !has(NoRead) ? gcd(blockSize, align) : 0;
 }
 
 uint64_t ParamAttrs::maxAccessSize() const {

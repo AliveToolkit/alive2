@@ -26,18 +26,20 @@ public:
 
       for (auto &inst : bb->instrs()) {
         data.exec(inst, glb_data);
-
-        if (dynamic_cast<const IR::Return*>(&inst)) {
-          ret_data.merge(data);
-        }
       }
 
+      bool is_exit = true;
       for (auto &dst : bb->targets()) {
+        is_exit = false;
         auto [I, inserted] = bb_data.try_emplace(&dst, data);
         if (!inserted) {
           I->second.merge(data);
         }
       }
+
+      // Not all exits have a return, as fn calls may not return.
+      if (is_exit)
+        ret_data.merge(data);
     }
   }
 

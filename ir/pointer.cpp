@@ -77,12 +77,10 @@ Pointer::Pointer(const Memory &m, const expr &bid, const expr &offset,
   assert(!bid.isValid() || !offset.isValid() || p.bits() == totalBits());
 }
 
-Pointer::Pointer(const Memory &m, const char *var_name,
-                 const ParamAttrs &attr, const set<expr> &fn_vars)
+Pointer::Pointer(const Memory &m, const char *var_name, const ParamAttrs &attr)
   : m(const_cast<Memory&>(m)) {
   auto ty = expr::mkUInt(0, bitsShortBid() + bits_for_offset);
-  vector<expr> vars(fn_vars.begin(), fn_vars.end());
-  p = expr::mkUF(var_name, vars, ty)
+  p = expr::mkVar(var_name, ty)
         .zext(hasLocalBit() + (1 + padding_logical()) * hasLogicalBit());
   if (bits_for_ptrattrs)
     p = p.concat(attr_to_bitvec(attr));
@@ -194,6 +192,73 @@ expr Pointer::isLogical() const {
   return hasLogicalBit() ? p.sign() == 0 : true;
 }
 
+expr Pointer::isPaddingZero(bool logical) const {
+  if (!hasLogicalBit())
+    return true;
+  unsigned pad = logical ? padding_logical() : padding_physical();
+  if (!pad)
+    return true;
+  return p.extract(totalBits() - 2, totalBits() - 1 - pad) == 0;
+}
+
+// Check if the local bit of a pointer is always zero because the pointer is
+// loaded from memory that can't have pointers to local blocks.
+// Looks through ites, which are used to merge memories & aliasing blocks.
+bool Pointer::isNeverLocal(const Memory &m, const expr &local_bit) {
+  // bit to extract from the values of the array, or -1u if e isn't an array
+  vector<pair<expr, unsigned>> todo = { { local_bit, -1u } };
+  unsigned budget = 32;
+
+  do {
+    if (budget-- == 0)
+      return false;
+
+    auto [e, bit] = std::move(todo.back());
+    todo.pop_back();
+    bool is_array = bit != -1u;
+
+    if (e.isZero())
+      continue;
+
+    switch (Memory::isInitialMemBlock(e, true)) {
+    case 0:  break;
+    case 1:  continue;
+    case 2:
+      // If no local escaped, pointers written to memory by a callee can't
+      // alias with a local pointer.
+      if (m.hasEscapedLocals())
+        return false;
+      continue;
+    default: UNREACHABLE();
+    }
+
+    expr a, b, c;
+    unsigned high, low;
+    if (e.isIf(c, a, b)) {
+      todo.emplace_back(std::move(a), bit);
+      todo.emplace_back(std::move(b), bit);
+    } else if (is_array) {
+      if (!e.isStore(a, b, c))
+        return false;
+      todo.emplace_back(std::move(a), bit);
+      todo.emplace_back(c.extract(bit, bit), -1u);
+    } else if (e.isExtract(a, high, low)) {
+      if (a.isIf(c, a, b)) {
+        todo.emplace_back(a.extract(high, low), -1u);
+        todo.emplace_back(b.extract(high, low), -1u);
+      } else if (a.isLoad(b, c)) {
+        todo.emplace_back(std::move(b), low);
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  } while (!todo.empty());
+
+  return true;
+}
+
 expr Pointer::isLocal(bool simplify) const {
   if (simplify || !hasLocalBit()) {
     if (m.numLocals() == 0)
@@ -205,19 +270,8 @@ expr Pointer::isLocal(bool simplify) const {
   auto bit = bits_for_bid - 1 + bits_for_offset + bits_for_ptrattrs;
   expr local = p.extract(bit, bit);
 
-  if (simplify) {
-    switch (m.isInitialMemBlock(local, true)) {
-      case 0:  break;
-      case 1:  return false;
-      case 2:
-        // If no local escaped, pointers written to memory by a callee can't
-        // alias with a local pointer.
-        if (!m.hasEscapedLocals())
-          return false;
-        break;
-      default: UNREACHABLE();
-    }
-  }
+  if (simplify && isNeverLocal(m, local))
+    return false;
 
   return local == 1;
 }
@@ -425,6 +479,17 @@ expr Pointer::isOfBlock(const Pointer &block, const expr &bytes,
 
   return addr.uge(block_addr) &&
          addr.ult(block_addr + block_size.zextOrTrunc(bits_ptr_address));
+}
+
+expr Pointer::refersToBlock(const Pointer &block) const {
+  expr is_log = isLogical();
+  expr log    = getBid() == block.getBid();
+  if (is_log.isTrue())
+    return log;
+
+  // physical pointers don't have a bid; must compare the address
+  expr one = expr::mkUInt(1, block.blockSizeOffsetT());
+  return expr::mkIf(is_log, log, isOfBlock(block, one, true));
 }
 
 expr Pointer::isInboundsOf(const Pointer &block, const expr &bytes0,
@@ -849,14 +914,25 @@ expr Pointer::refined(const Pointer &other) const {
 }
 
 expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
-                             const expr &byval_bytes) const {
+                             const expr &byval_bytes,
+                             const expr &byval_read) const {
   bool is_asm = other.m.isAsmMode();
+
+  // A byval argument is a copy of the pointee's first byval_bytes bytes; the
+  // value of the pointer itself is irrelevant. The contents only matter if the
+  // callee can read them.
+  expr is_byval = byval_bytes != 0;
+  expr cmp_bytes = is_byval && byval_read;
+  expr byval = true;
+  if (!cmp_bytes.isFalse())
+    byval = cmp_bytes.implies(
+              m.bytesRefined(*this, other.m, other, byval_bytes, undef));
+
+  if (is_byval.isTrue())
+    return byval;
+
   auto [p1l, d1] = toLogicalLocal();
   auto [p2l, d2] = other.toLogicalLocal();
-
-  // TODO: check block value for byval_bytes
-  if (!byval_bytes.isZero())
-    return true;
 
   expr local = d2 && (p2l.isLocal() || p2l.isByval()) &&
                at_least_same_offseting(p1l, p2l, false);
@@ -869,12 +945,13 @@ expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
 
   expr nonlocal = is_asm ? getAddress() == other.getAddress() : *this == other;
 
-  return expr::mkIf(
+  expr ptr = expr::mkIf(
       isNull(), other.isNull(),
       // allow log(0, offset) -> phy(offset), as in refined()
       expr::mkIf(isLogical() && !other.isLogical() && !is_asm && getBid() == 0,
                  getAddress() == other.getAddress(),
                  expr::mkIf(d1 && p1l.isLocal(), local, nonlocal)));
+  return expr::mkIf(is_byval, byval, ptr);
 }
 
 expr Pointer::isWritable() const {
