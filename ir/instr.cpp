@@ -1529,7 +1529,7 @@ void FpUnaryReductionOp::print(ostream &os) const {
   case FMaximumnum: str = "reduce_fmaximumnum "; break;
   }
 
-  os << getName() << " = " << str << *val;
+  os << getName() << " = " << str << fmath << *val;
 }
 
 StateValue FpUnaryReductionOp::toSMT(State &s) const {
@@ -1559,10 +1559,7 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
     // only nnan and ninf make sense
     FastMathFlags poison_flags{fmath.flags &
                               (FastMathFlags::NNaN | FastMathFlags::NInf)};
-    auto identity = [](const expr &x, const expr &rm) { return x; };
-    return fm_poison(s, res.value, res.non_poison, identity, getType(),
-                     poison_flags, {}, /*constrained=*/false,
-                     /*bitwise=*/true);
+    return fm_identity(s, res, getType(), poison_flags);
   }
 
   for (unsigned i = 1; i < elems; ++i)
