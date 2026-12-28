@@ -67,6 +67,7 @@ public:
   static bool hasLocalBit();
 
   smt::expr isLogical() const;
+  smt::expr isPaddingZero(bool logical) const;
 
   smt::expr isLocal(bool simplify = true) const;
   smt::expr isConstGlobal() const;
