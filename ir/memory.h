@@ -334,8 +334,7 @@ public:
   CallState mkCallState(const std::string &fnname, bool nofree,
                         unsigned num_ptr_args, const SMTMemoryAccess &access);
   void setState(const CallState &st, const SMTMemoryAccess &access,
-                const std::vector<PtrInput> &ptr_inputs,
-                unsigned inaccessible_bid);
+                const std::vector<PtrInput> &ptr_inputs);
 
   // Allocates a new memory block and returns (pointer expr, allocated).
   // If bid is not specified, it creates a fresh block id by increasing
@@ -361,7 +360,7 @@ public:
   void free(const StateValue &ptr, bool unconstrained);
 
   static unsigned getStoreByteSize(const Type &ty);
-  static unsigned getInaccessibleBid(unsigned idx);
+  static unsigned getInaccessibleBid();
   void store(const smt::expr &ptr, const StateValue &val, const Type &type,
              uint64_t align, const std::set<smt::expr> &undef_vars);
   std::pair<StateValue, std::pair<smt::AndExpr, smt::expr>>
@@ -397,7 +396,8 @@ public:
   std::tuple<smt::expr, Pointer, std::set<smt::expr>>
     refined(const Memory &other, bool fncall,
             const std::vector<PtrInput> *set_ptrs = nullptr,
-            const std::vector<PtrInput> *set_ptrs_other = nullptr) const;
+            const std::vector<PtrInput> *set_ptrs_other = nullptr,
+            bool cmp_inaccessible = true) const;
 
   void escapeLocalPtr(const smt::expr &ptr, const smt::expr &is_ptr);
   void observesAddr(const Pointer &ptr, bool escapes);

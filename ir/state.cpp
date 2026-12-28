@@ -140,11 +140,6 @@ State::ValueAnalysis::FnCallRanges::overlaps(const string &callee,
   auto skip
     = [call_access, &callee](const auto &fn, const SMTMemoryAccess &access) {
     if (access.canOnlyWrite(MemoryAccess::Inaccessible).isTrue()) {
-      // If this fn can only write to inaccessible memory, ignore if it's not
-      // our callee as callee can't read from that memory
-      if (fn != callee)
-        return true;
-
       // If the trace only writes to inaccessible memory, but the callee can't
       // read it, any mismatch in the number of calls is irrelevant
       if (call_access.canRead(MemoryAccess::Inaccessible).isFalse())
@@ -970,7 +965,7 @@ expr State::FnCallInput::refines(const FnCallInput &rhs) const {
 }
 
 expr State::FnCallInput::refinedBy(
-  State &s, const string &callee, unsigned inaccessible_bid,
+  State &s, const string &callee,
   const vector<StateValue> &args_nonptr2,
   const vector<PtrInput> &args_ptr2,
   const ValueAnalysis::FnCallRanges &fncall_ranges2,
@@ -1026,8 +1021,7 @@ expr State::FnCallInput::refinedBy(
     auto restrict_ptrs = argmemonly ? &args_ptr : nullptr;
     auto restrict_ptrs2 = argmemonly ? &args_ptr2 : nullptr;
     if (memaccess2.canOnlyRead(MemoryAccess::Inaccessible).isTrue()) {
-      assert(inaccessible_bid != -1u);
-      unsigned bid = Memory::getInaccessibleBid(inaccessible_bid);
+      unsigned bid = Memory::getInaccessibleBid();
       dummy1.emplace_back(0,
         StateValue(Pointer(m, bid, false).release(), true), 0, 0,
         false, false, false);
@@ -1038,7 +1032,10 @@ expr State::FnCallInput::refinedBy(
       restrict_ptrs = &dummy1;
       restrict_ptrs2 = &dummy2;
     }
-    auto data = m.refined(m2, true, restrict_ptrs, restrict_ptrs2);
+    bool read_inaccess
+      = !memaccess2.canRead(MemoryAccess::Inaccessible).isFalse();
+    auto data = m.refined(m2, true, restrict_ptrs, restrict_ptrs2,
+                          read_inaccess);
     refines.add(get<0>(data));
     for (auto &v : get<2>(data))
       s.addFnQuantVar(v);
@@ -1178,12 +1175,6 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
   }
 
   StateValue retval;
-  unsigned inaccessible_bid = -1u;
-  if (!memaccess.canOnlyRead(MemoryAccess::Inaccessible).isFalse() ||
-      !memaccess.canOnlyWrite(MemoryAccess::Inaccessible).isFalse())
-    inaccessible_bid
-      = inaccessiblemem_bids.try_emplace(name, inaccessiblemem_bids.size())
-                            .first->second;
 
   ValueAnalysis::FnCallRanges call_ranges;
   if (!memaccess.canRead(MemoryAccess::Inaccessible).isFalse() ||
@@ -1294,17 +1285,15 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
     addUB(I->second.ub);
     addNoReturn(I->second.noreturns);
     retval = I->second.retval;
-    memory.setState(I->second.callstate, memaccess, I->first.args_ptr,
-                    inaccessible_bid);
+    memory.setState(I->second.callstate, memaccess, I->first.args_ptr);
   }
   else {
     // target: this fn call must match one from the source, otherwise it's UB
     ChoiceExpr<FnCallOutput> data;
 
     for (auto &[in, out] : fn_call_data[name]) {
-      auto refined = in.refinedBy(*this, name, inaccessible_bid, inputs,
-                                  ptr_inputs, call_ranges, memory, memaccess,
-                                  noret, willret);
+      auto refined = in.refinedBy(*this, name, inputs, ptr_inputs, call_ranges,
+                                  memory, memaccess, noret, willret);
       data.add(ret_arg_ty ? out.replace(ret_arg) : out, std::move(refined));
     }
 
@@ -1347,7 +1336,7 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
       } else
         retval = std::move(d.retval);
 
-      memory.setState(d.callstate, memaccess, ptr_inputs, inaccessible_bid);
+      memory.setState(d.callstate, memaccess, ptr_inputs);
 
       fn_call_pre &= pre;
       if (qvar.isValid())
@@ -1529,7 +1518,6 @@ void State::syncSEdataWithSrc(State &src) {
     data.second = false;
   }
   fn_call_data = std::move(src.fn_call_data);
-  inaccessiblemem_bids = std::move(src.inaccessiblemem_bids);
   memory.syncWithSrc(src.returnMemory());
 
   src_state = &src;
