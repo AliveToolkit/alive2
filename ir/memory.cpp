@@ -1466,11 +1466,16 @@ void Memory::mkNonlocalValAxioms(const expr &block) const {
   }
   bid_cond &= bid.ule(upperbid);
 
+  // require every padding bit is zero
+  expr log_cond = !loadedptr.isLocal(false) && bid_cond &&
+                  loadedptr.isPaddingZero(true);
+  expr phy_cond = loadedptr.isPaddingZero(false);
+
   state->addAxiom(
     expr::mkForAll(1, &offset, &name,
-      byte.isPtr().implies(!loadedptr.isLocal(false) &&
-                           !loadedptr.isNocapture(false) &&
-                           bid_cond)));
+      byte.isPtr().implies(
+        !loadedptr.isNocapture(false) &&
+        mkIf_fold(loadedptr.isLogical(), log_cond, phy_cond))));
 }
 
 bool Memory::isAsmMode() const {
@@ -2038,19 +2043,16 @@ void Memory::setState(const Memory::CallState &st,
       if (!is_fncall_mem(bid)) {
         unsigned arg_idx = 0;
         for (auto &ptr_in : ptr_inputs) {
-          if (bid < next_nonlocal_bid) {
-            expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
-            expr cond = !ptr_in.nowrite &&
-                        ptr_in.byval == 0 &&
-                        access.canWrite(MemoryAccess::Args) &&
-                        writes;
+          expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
+          expr cond = !ptr_in.nowrite &&
+                      ptr_in.byval == 0 &&
+                      access.canWrite(MemoryAccess::Args) &&
+                      writes;
 
-            Pointer ptr(*this, ptr_in.val.value);
-            modifies |= cond &&
-                        !ptr.isNull() &&
-                        ptr.refersToBlock(Pointer(*this, bid, false));
-            ++arg_idx;
-          }
+          Pointer ptr(*this, ptr_in.val.value);
+          modifies |= cond &&
+                      ptr.refersToBlock(Pointer(*this, bid, false));
+          ++arg_idx;
         }
       }
 

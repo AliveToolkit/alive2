@@ -35,6 +35,8 @@ class Pointer {
                       const smt::FunctionExpr &nonlocal_fn,
                       const smt::expr &ret_type, bool src_name = false) const;
 
+  static bool isNeverLocal(const Memory &m, const smt::expr &local_bit);
+
 public:
   Pointer(const Memory &m, const smt::expr &bid, const smt::expr &offset,
           const smt::expr &attr);
@@ -67,6 +69,7 @@ public:
   static bool hasLocalBit();
 
   smt::expr isLogical() const;
+  smt::expr isPaddingZero(bool logical) const;
 
   smt::expr isLocal(bool simplify = true) const;
   smt::expr isConstGlobal() const;

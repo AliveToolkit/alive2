@@ -192,6 +192,73 @@ expr Pointer::isLogical() const {
   return hasLogicalBit() ? p.sign() == 0 : true;
 }
 
+expr Pointer::isPaddingZero(bool logical) const {
+  if (!hasLogicalBit())
+    return true;
+  unsigned pad = logical ? padding_logical() : padding_physical();
+  if (!pad)
+    return true;
+  return p.extract(totalBits() - 2, totalBits() - 1 - pad) == 0;
+}
+
+// Check if the local bit of a pointer is always zero because the pointer is
+// loaded from memory that can't have pointers to local blocks.
+// Looks through ites, which are used to merge memories & aliasing blocks.
+bool Pointer::isNeverLocal(const Memory &m, const expr &local_bit) {
+  // bit to extract from the values of the array, or -1u if e isn't an array
+  vector<pair<expr, unsigned>> todo = { { local_bit, -1u } };
+  unsigned budget = 32;
+
+  do {
+    if (budget-- == 0)
+      return false;
+
+    auto [e, bit] = std::move(todo.back());
+    todo.pop_back();
+    bool is_array = bit != -1u;
+
+    if (e.isZero())
+      continue;
+
+    switch (Memory::isInitialMemBlock(e, true)) {
+    case 0:  break;
+    case 1:  continue;
+    case 2:
+      // If no local escaped, pointers written to memory by a callee can't
+      // alias with a local pointer.
+      if (m.hasEscapedLocals())
+        return false;
+      continue;
+    default: UNREACHABLE();
+    }
+
+    expr a, b, c;
+    unsigned high, low;
+    if (e.isIf(c, a, b)) {
+      todo.emplace_back(std::move(a), bit);
+      todo.emplace_back(std::move(b), bit);
+    } else if (is_array) {
+      if (!e.isStore(a, b, c))
+        return false;
+      todo.emplace_back(std::move(a), bit);
+      todo.emplace_back(c.extract(bit, bit), -1u);
+    } else if (e.isExtract(a, high, low)) {
+      if (a.isIf(c, a, b)) {
+        todo.emplace_back(a.extract(high, low), -1u);
+        todo.emplace_back(b.extract(high, low), -1u);
+      } else if (a.isLoad(b, c)) {
+        todo.emplace_back(std::move(b), low);
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  } while (!todo.empty());
+
+  return true;
+}
+
 expr Pointer::isLocal(bool simplify) const {
   if (simplify || !hasLocalBit()) {
     if (m.numLocals() == 0)
@@ -203,19 +270,8 @@ expr Pointer::isLocal(bool simplify) const {
   auto bit = bits_for_bid - 1 + bits_for_offset + bits_for_ptrattrs;
   expr local = p.extract(bit, bit);
 
-  if (simplify) {
-    switch (m.isInitialMemBlock(local, true)) {
-      case 0:  break;
-      case 1:  return false;
-      case 2:
-        // If no local escaped, pointers written to memory by a callee can't
-        // alias with a local pointer.
-        if (!m.hasEscapedLocals())
-          return false;
-        break;
-      default: UNREACHABLE();
-    }
-  }
+  if (simplify && isNeverLocal(m, local))
+    return false;
 
   return local == 1;
 }
