@@ -58,6 +58,45 @@ static expr simplify_const(expr &&e, const expr &input,
   return std::move(e);
 }
 
+// Fast constant folding of BV expressions up to 128 bits. Calling Z3's
+// simplifier is quite expensive and these are the most frequent operations.
+#ifdef __SIZEOF_INT128__
+using uint128 = unsigned __int128;
+
+static bool get_bv_const(const expr &e, unsigned bits, uint128 &n) {
+  uint64_t n64;
+  if (bits > 128 || !e.isConst())
+    return false;
+  if (e.isUInt(n64)) {
+    n = n64;
+    return true;
+  }
+
+  n = 0;
+  for (char c : e.numeral_string()) {
+    n = n * 10 + (c - '0');
+  }
+  return true;
+}
+
+static expr mk_bv_const(uint128 n, unsigned bits) {
+  assert(bits > 0 && bits <= 128);
+  if (bits < 128)
+    n &= ((uint128)1 << bits) - 1;
+
+  if ((n >> 64) == 0)
+    return expr::mkUInt((uint64_t)n, bits);
+
+  char str[40];
+  char *p = str + sizeof(str);
+  *--p = '\0';
+  for (; n != 0; n /= 10) {
+    *--p = '0' + (char)(n % 10);
+  }
+  return expr::mkInt(p, bits);
+}
+#endif
+
 static bool is_power2(const expr &e, unsigned &log) {
   if (!e.isConst())
     return false;
@@ -1936,6 +1975,16 @@ expr expr::concat(const expr &rhs) const {
   if (isConst() && rhs.isConcat(a, b) && a.isConst())
     return concat(a).concat(b);
 
+#ifdef __SIZEOF_INT128__
+  if (isConst() && rhs.isConst()) {
+    uint128 n1, n2;
+    auto bw = bits(), bw_rhs = rhs.bits();
+    if (bw + bw_rhs <= 128 &&
+        get_bv_const(*this, bw, n1) && get_bv_const(rhs, bw_rhs, n2))
+      return mk_bv_const((n1 << bw_rhs) | n2, bw + bw_rhs);
+  }
+#endif
+
   return binop_fold(rhs, Z3_mk_concat);
 }
 
@@ -1947,8 +1996,14 @@ expr expr::extract(unsigned high, unsigned low, unsigned depth) const {
   C();
   assert(high >= low && high < bits());
 
-  if (low == 0 && high == bits()-1)
+  auto bw = bits();
+  if (low == 0 && high == bw-1)
     return *this;
+
+#ifdef __SIZEOF_INT128__
+  if (uint128 n; get_bv_const(*this, bw, n))
+    return mk_bv_const(n >> low, high - low + 1);
+#endif
 
   if (depth-- == 0)
     goto end;
