@@ -2,22 +2,32 @@ name: Build
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
+# A new push to a PR cancels the older run. Other pushes get a unique group, so
+# every commit on master is fully tested.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: ${{ matrix.os }} ${{ matrix.compiler }} ${{ matrix.build_type }} ${{ matrix.cache }}
     runs-on: ${{ matrix.os }}
 
     strategy:
+      fail-fast: false
       matrix:
-        os:         [ubuntu-24.04]
-        compiler:   [g++-14, clang++-23, clang++-24]
+        os:         [ubuntu-26.04]
+        compiler:   [g++-15, clang++-23, clang++-24]
         build_type: [Release, Debug]
         cache:      ['', Redis]
         include:
-          - os: macos-15
+          - os: macos-26
             compiler: clang++
             build_type: Release
-          - os: macos-15
+          - os: macos-26
             compiler: clang++
             build_type: Debug
 
@@ -28,20 +38,20 @@ jobs:
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          wget -O- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
+          wget -O- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
           if [[ ${{ matrix.compiler }} == "clang++-23" ]]; then
-            sudo add-apt-repository "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main"
+            sudo add-apt-repository "deb http://apt.llvm.org/resolute/ llvm-toolchain-resolute-23 main"
           fi
           if [[ ${{ matrix.compiler }} == "clang++-24" ]]; then
-            sudo add-apt-repository "deb http://apt.llvm.org/noble/ llvm-toolchain-noble main"
+            sudo add-apt-repository "deb http://apt.llvm.org/resolute/ llvm-toolchain-resolute main"
           fi
           sudo apt-get update
           sudo apt-get install z3 re2c ninja-build
           if [[ ${{ matrix.compiler }} == "clang++-23" ]]; then
-            sudo apt-get install clang++-23
+            sudo apt-get install clang-23
           fi
           if [[ ${{ matrix.compiler }} == "clang++-24" ]]; then
-            sudo apt-get install clang++-24
+            sudo apt-get install clang-24
           fi
           if [[ "${{ matrix.cache }}" == "Redis" ]]; then
             sudo apt-get install libhiredis-dev
