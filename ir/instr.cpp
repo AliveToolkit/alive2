@@ -1555,11 +1555,8 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
 
   StateValue res = vals[0];
   if (elems == 1) {
-    // with 1 lane the result is just the value from the lane, and
-    // only nnan and ninf make sense
-    FastMathFlags poison_flags{fmath.flags &
-                              (FastMathFlags::NNaN | FastMathFlags::NInf)};
-    return fm_identity(s, res, getType(), poison_flags);
+    return fm_identity(s, res, getType(),
+                     { fmath.flags & ~FastMathFlags::NSZ });
   }
 
   for (unsigned i = 1; i < elems; ++i)
