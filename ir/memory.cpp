@@ -2069,17 +2069,9 @@ void Memory::setState(const Memory::CallState &st,
 
       if (!modifies.isFalse()) {
         non_local_block_val[bid].type = DATA_ANY;
-
-        // We can only forget previous stores if they are surely overwritten, or
-        // if they were already checked as part of the refinement of the call's
-        // input memory. The latter compares all blocks only if the function can
-        // read any memory.
-        if (modifies.isTrue() ||
-            access.canRead(MemoryAccess::Other).isTrue()) {
-          auto &stores = stored_pointers[bid];
-          stores.first.clear();
-          stores.second = false;
-        }
+        auto &stores = stored_pointers[bid];
+        stores.first.clear();
+        stores.second = false;
       }
     }
     assert(idx == written_blocks);
