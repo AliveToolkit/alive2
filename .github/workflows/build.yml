@@ -74,12 +74,12 @@ jobs:
       CMAKE_CXX_COMPILER: ${{ matrix.compiler }}
       CMAKE_CXX_FLAGS: "-fsanitize=address,undefined -fno-sanitize-recover=all"
 
-  # Check that the LLVM-dependent code compiles against a recent LLVM snapshot.
+  # Build the LLVM-dependent code against a recent LLVM snapshot and run all tests.
   # The apt.llvm.org snapshot may lag behind LLVM's main branch, so this job may
   # fail for a while after Alive2 is updated for an LLVM API change.
   build-tv:
-    name: LLVM snapshot (build only)
-    runs-on: ubuntu-24.04
+    name: LLVM snapshot
+    runs-on: ubuntu-26.04
 
     steps:
       - name: Checkout code
@@ -87,12 +87,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          wget -O- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
-          sudo add-apt-repository "deb http://apt.llvm.org/noble/ llvm-toolchain-noble main"
+          wget -O- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          sudo add-apt-repository "deb http://apt.llvm.org/resolute/ llvm-toolchain-resolute main"
           sudo apt-get update
-          # LLVM's CMake files also need the zlib & zstd dev packages
-          sudo apt-get install z3 re2c ninja-build clang-24 llvm-24-dev \
-            zlib1g-dev libzstd-dev
+          # The tests need clang and opt (from llvm-24).
+          # LLVM's CMake files also need the zlib & zstd dev packages.
+          sudo apt-get install z3 re2c ninja-build clang-24 llvm-24 \
+            llvm-24-dev zlib1g-dev libzstd-dev
 
       - name: Compile
         run: |
@@ -100,3 +101,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++-24 \
             -DLLVM_DIR=/usr/lib/llvm-24/lib/cmake/llvm
           ninja -C build
+
+      - name: Run Tests
+        run: ninja check
+        working-directory: build
