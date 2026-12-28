@@ -2043,19 +2043,16 @@ void Memory::setState(const Memory::CallState &st,
       if (!is_fncall_mem(bid)) {
         unsigned arg_idx = 0;
         for (auto &ptr_in : ptr_inputs) {
-          if (bid < next_nonlocal_bid) {
-            expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
-            expr cond = !ptr_in.nowrite &&
-                        ptr_in.byval == 0 &&
-                        access.canWrite(MemoryAccess::Args) &&
-                        writes;
+          expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
+          expr cond = !ptr_in.nowrite &&
+                      ptr_in.byval == 0 &&
+                      access.canWrite(MemoryAccess::Args) &&
+                      writes;
 
-            Pointer ptr(*this, ptr_in.val.value);
-            modifies |= cond &&
-                        !ptr.isNull() &&
-                        ptr.refersToBlock(Pointer(*this, bid, false));
-            ++arg_idx;
-          }
+          Pointer ptr(*this, ptr_in.val.value);
+          modifies |= cond &&
+                      ptr.refersToBlock(Pointer(*this, bid, false));
+          ++arg_idx;
         }
       }
 
