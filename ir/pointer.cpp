@@ -192,6 +192,15 @@ expr Pointer::isLogical() const {
   return hasLogicalBit() ? p.sign() == 0 : true;
 }
 
+expr Pointer::isPaddingZero(bool logical) const {
+  if (!hasLogicalBit())
+    return true;
+  unsigned pad = logical ? padding_logical() : padding_physical();
+  if (!pad)
+    return true;
+  return p.extract(totalBits() - 2, totalBits() - 1 - pad) == 0;
+}
+
 expr Pointer::isLocal(bool simplify) const {
   if (simplify || !hasLocalBit()) {
     if (m.numLocals() == 0)
