@@ -1351,7 +1351,7 @@ public:
     }
     case llvm::Intrinsic::vp_merge: {
       PARSE_QUADOP();
-      addNoundefAssumes(i, {a, b, c, d});
+      handleIntrinsicArgAttrs(i, {&a, &b, &c, &d});
       auto mask = make_unique<VPMask>(a->getType(), value_name(i) + "#mask",
                                       *a, *d);
       ret = make_unique<Select>(*ty, value_name(i), *mask, *b, *c,
