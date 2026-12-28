@@ -369,6 +369,21 @@ static bool error(Errors &errs, State &src_state, State &tgt_state,
 }
 
 
+static void collect_undef_masks(const Input &in, const Type &ty,
+                                unsigned &next_child,
+                                vector<pair<expr, expr>> &repls) {
+  if (auto agg = ty.getAsAggregateType()) {
+    for (unsigned i = 0, e = agg->numElementsConst(); i < e; ++i) {
+      if (!agg->isPadding(i))
+        collect_undef_masks(in, agg->getChild(i), next_child, repls);
+    }
+    return;
+  }
+
+  auto var = in.getUndefVar(ty, next_child++);
+  repls.emplace_back(var, expr::mkUInt(0, var));
+}
+
 static void instantiate_undef(const Input *in, map<expr, expr> &instances,
                               const Type &ty, unsigned &next_child) {
   if (auto agg = ty.getAsAggregateType()) {
@@ -455,14 +470,29 @@ static expr preprocess(const Transform &t, const set<expr> &qvars0,
       hit_half_memory_limit())
     return expr::mkForAll(qvars, std::move(e));
 
+  // The source is UB if a noundef input is undef, hence refinement holds
+  // trivially. Avoid instantiating those cases, as each creates another copy of
+  // the whole formula.
+  vector<pair<expr, expr>> noundef_masks;
+  vector<const Input*> undef_inputs;
+  for (auto &i : t.src.getInputs()) {
+    if (auto in = dynamic_cast<const Input*>(&i)) {
+      if (in->getAttributes().poisonImpliesUB()) {
+        unsigned next_child = 0;
+        collect_undef_masks(*in, i.getType(), next_child, noundef_masks);
+      } else {
+        undef_inputs.emplace_back(in);
+      }
+    }
+  }
+  e = e.subst(noundef_masks);
+
   // manually instantiate undef masks
   map<expr, expr> instances({ { std::move(e), true } });
 
-  for (auto &i : t.src.getInputs()) {
-    if (auto in = dynamic_cast<const Input*>(&i)) {
-      unsigned next_child = 0;
-      instantiate_undef(in, instances, i.getType(), next_child);
-    }
+  for (auto *in : undef_inputs) {
+    unsigned next_child = 0;
+    instantiate_undef(in, instances, in->getType(), next_child);
   }
 
   expr insts(false);

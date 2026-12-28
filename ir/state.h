@@ -177,6 +177,9 @@ private:
   // Global variables' memory block ids & Memory::alloc has been called?
   std::unordered_map<std::string, std::pair<unsigned, bool>> glbvar_bids;
 
+  // Cache for isGVUsed(): bids of the used global variables
+  mutable std::optional<std::unordered_set<unsigned>> used_glbvars;
+
   // The value of a 'returned' input
   std::optional<StateValue> returned_input;
 

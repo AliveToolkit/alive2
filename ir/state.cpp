@@ -1507,12 +1507,18 @@ void State::markGlobalAsAllocated(const string &glbvar) {
 }
 
 bool State::isGVUsed(unsigned bid) const {
-  for (auto &[gv_name, data] : glbvar_bids) {
-    if (bid == data.first)
-      return getFn().getUsers().count(getFn().getGlobalVar(gv_name));
+  // All the bids of global variables are created in the initialization phase
+  assert(!isInitializationPhase());
+  if (!used_glbvars) {
+    used_glbvars.emplace();
+    auto users = getFn().getUsers();
+    for (auto *gv : getFn().getGlobalVars()) {
+      auto I = glbvar_bids.find(gv->getName());
+      if (I != glbvar_bids.end() && users.count(gv))
+        used_glbvars->emplace(I->second.first);
+    }
   }
-  assert(false);
-  return false;
+  return used_glbvars->count(bid);
 }
 
 void State::syncSEdataWithSrc(State &src) {
