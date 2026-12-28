@@ -600,7 +600,6 @@ void Function::unroll(unsigned k) {
   auto &forest = la.getLoopForest();
   auto &sink = getSinkBB();
 
-  // shared by all loops so that names of introduced phis are unique
   unsigned phi_counter = 0;
 
   vector<tuple<BasicBlock*, unsigned, bool>> worklist;
@@ -743,11 +742,7 @@ void Function::unroll(unsigned k) {
       UNREACHABLE();
     };
 
-    // Patch users outside of the loop.
-    // The original value and each of its copies are now all definitions of
-    // the same variable. For every use outside the loop we look up the
-    // definition that reaches it in the unrolled CFG, inserting phis at join
-    // points as needed (on-demand SSA construction a la Braun et al., CC'13).
+    // patch users outside of the loop
     for (auto &[val, copies] : vmap) {
       auto I = users.find(val);
       if (I == users.end())
