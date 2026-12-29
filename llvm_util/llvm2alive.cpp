@@ -1375,22 +1375,18 @@ public:
       }
       // BinOp divides every lane, so give disabled lanes a divisor of 1 to avoid
       // UB; the final select makes their result poison.
-      auto *one = get_operand(llvm::ConstantInt::get(i.getType(), 1));
-      if (!one)
-        return error(i);
+      auto &one = *get_operand(llvm::ConstantInt::get(i.getType(), 1));
       auto mask = make_unique<VPMask>(c->getType(), value_name(i) + "#mask",
                                       *c, *d, VPMask::PoisonEnabled);
       auto fr = make_unique<Freeze>(c->getType(), value_name(i) + "#fr", *mask);
       auto rhs = make_unique<Select>(*ty, value_name(i) + "#rhs", *fr, *b,
-                                     *one);
+                                     one);
       // For i1, 1 is also -1 and INT_MIN, so signed division by 1 can overflow.
       // Avoid that by dividing 0 in disabled lanes.
       unique_ptr<Instr> lhs;
       if (i.getType()->getScalarSizeInBits() == 1) {
-        auto *zero = get_operand(llvm::Constant::getNullValue(i.getType()));
-        if (!zero)
-          return error(i);
-        lhs = make_unique<Select>(*ty, value_name(i) + "#lhs", *fr, *a, *zero);
+        auto &zero = *get_operand(llvm::Constant::getNullValue(i.getType()));
+        lhs = make_unique<Select>(*ty, value_name(i) + "#lhs", *fr, *a, zero);
         a = lhs.get();
       }
       auto div = make_unique<BinOp>(*ty, value_name(i) + "#div", *a, *rhs, op);
