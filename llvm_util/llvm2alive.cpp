@@ -1353,10 +1353,44 @@ public:
       PARSE_QUADOP();
       handleIntrinsicArgAttrs(i, {&a, &b, &c, &d});
       auto mask = make_unique<VPMask>(a->getType(), value_name(i) + "#mask",
-                                      *a, *d);
+                                      *a, *d, VPMask::PoisonAll);
       ret = make_unique<Select>(*ty, value_name(i), *mask, *b, *c,
                                 parse_fmath(i));
       BB->addInstr(std::move(mask));
+      break;
+    }
+    case llvm::Intrinsic::vp_sdiv:
+    case llvm::Intrinsic::vp_udiv:
+    case llvm::Intrinsic::vp_srem:
+    case llvm::Intrinsic::vp_urem: {
+      PARSE_QUADOP();
+      handleIntrinsicArgAttrs(i, {&a, &b, &c, &d});
+      BinOp::Op op;
+      switch (i.getIntrinsicID()) {
+      case llvm::Intrinsic::vp_sdiv: op = BinOp::SDiv; break;
+      case llvm::Intrinsic::vp_udiv: op = BinOp::UDiv; break;
+      case llvm::Intrinsic::vp_srem: op = BinOp::SRem; break;
+      case llvm::Intrinsic::vp_urem: op = BinOp::URem; break;
+      default: UNREACHABLE();
+      }
+      // Divide by 1 in disabled lanes. The mask is frozen because lanes with a
+      // poison mask are divided as well. If evl is too large, the result is
+      // poison, but only the lanes enabled by the mask are divided.
+      auto *one = get_operand(llvm::ConstantInt::get(i.getType(), 1));
+      if (!one)
+        return error(i);
+      auto mask = make_unique<VPMask>(c->getType(), value_name(i) + "#mask",
+                                      *c, *d, VPMask::PoisonEnabled);
+      auto fr = make_unique<Freeze>(c->getType(), value_name(i) + "#fr", *mask);
+      auto rhs = make_unique<Select>(*ty, value_name(i) + "#rhs", *fr, *b,
+                                     *one);
+      auto div = make_unique<BinOp>(*ty, value_name(i) + "#div", *a, *rhs, op);
+      ret = make_unique<Select>(*ty, value_name(i), *mask, *div,
+                                *get_poison(*ty));
+      BB->addInstr(std::move(mask));
+      BB->addInstr(std::move(fr));
+      BB->addInstr(std::move(rhs));
+      BB->addInstr(std::move(div));
       break;
     }
 
