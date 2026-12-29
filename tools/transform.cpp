@@ -595,7 +595,32 @@ check_refinement(Errors &errs, const Transform &t, State &src_state,
     axioms_expr = std::move(axioms)();
   }
 
-  if (check_expr(axioms_expr && fndom_a, "ub_src").isUnsat()) {
+  // note that precondition->toSMT() may add stuff to getPre,
+  // so order here matters
+  // FIXME: broken handling of transformation precondition
+  //src_state.startParsingPre();
+  //expr pre = t.precondition ? t.precondition->toSMT(src_state) : true;
+  expr pre_src, pre_tgt;
+  {
+    auto pre_src_and = src_state.getPre();
+    auto &pre_tgt_and = tgt_state.getPre();
+
+    // optimization: rewrite "tgt /\ (src -> foo)" to "tgt /\ foo" if src=tgt
+    pre_src_and.del(pre_tgt_and);
+    pre_src = std::move(pre_src_and)();
+    pre_tgt = pre_tgt_and();
+  }
+
+  auto sink_src = src_state.sinkDomain(false);
+  auto sink_tgt = tgt_state.sinkDomain(false);
+
+  // The queries below are expected to be SAT. If their conjunction is SAT, then
+  // so is each of them. Otherwise, run them one by one to find which one fails.
+  bool sanity_failed
+    = check_expr(axioms_expr && fndom_a && (pre_src && pre_tgt) &&
+                 !sink_src && !sink_tgt, "sanity").isUnsat();
+
+  if (sanity_failed && check_expr(axioms_expr && fndom_a, "ub_src").isUnsat()) {
     if (config::fail_if_src_is_ub) {
       errs.add("Source function is always UB", false);
       return;
@@ -607,25 +632,10 @@ check_refinement(Errors &errs, const Transform &t, State &src_state,
     }
   }
 
-  // note that precondition->toSMT() may add stuff to getPre,
-  // so order here matters
-  // FIXME: broken handling of transformation precondition
-  //src_state.startParsingPre();
-  //expr pre = t.precondition ? t.precondition->toSMT(src_state) : true;
   expr pre, pre_src_forall;
   {
-    expr pre_src, pre_tgt;
-    {
-      auto pre_src_and = src_state.getPre();
-      auto &pre_tgt_and = tgt_state.getPre();
-
-      // optimization: rewrite "tgt /\ (src -> foo)" to "tgt /\ foo" if src=tgt
-      pre_src_and.del(pre_tgt_and);
-      pre_src = std::move(pre_src_and)();
-      pre_tgt = pre_tgt_and();
-    }
-
-    if (check_expr(axioms_expr && (pre_src && pre_tgt), "pre").isUnsat()) {
+    if (sanity_failed &&
+        check_expr(axioms_expr && (pre_src && pre_tgt), "pre").isUnsat()) {
       errs.add("Precondition is always false", false);
       return;
     }
@@ -642,8 +652,7 @@ check_refinement(Errors &errs, const Transform &t, State &src_state,
   }
   pre_src_forall &= tgt_state.getFnPre();
 
-  {
-    auto sink_src = src_state.sinkDomain(false);
+  if (sanity_failed) {
     if (!sink_src.isFalse() &&
         check_expr(axioms_expr && !sink_src, "return_src").isUnsat()) {
       errs.clear();
@@ -652,8 +661,7 @@ check_refinement(Errors &errs, const Transform &t, State &src_state,
       return;
     }
 
-    if (auto sink_tgt = tgt_state.sinkDomain(false);
-        !sink_src.eq(sink_tgt) &&
+    if (!sink_src.eq(sink_tgt) &&
         !sink_tgt.isFalse() &&
         check_expr(axioms_expr && (!sink_tgt || sink_src), "return_tgt").isUnsat()) {
       errs.clear();
@@ -662,6 +670,12 @@ check_refinement(Errors &errs, const Transform &t, State &src_state,
       return;
     }
   }
+
+  // not needed anymore; reduce memory usage
+  pre_src  = expr();
+  pre_tgt  = expr();
+  sink_src = expr();
+  sink_tgt = expr();
 
   auto mk_fml = [&](expr &&refines) -> expr {
     // from the check above we already know that
@@ -769,6 +783,8 @@ check_refinement(Errors &errs, const Transform &t, State &src_state,
   expr dom = retdom_a && retdom_b;
   if (check_each_var)
     dom &= fndom_a && fndom_b;
+  fndom_a = expr();
+  fndom_b = expr();
 
   if (!config::disallow_ub_exploitation) {
     CHECK(dom && !poison_cnstr,
