@@ -1395,7 +1395,7 @@ public:
         a = lhs.get();
       }
       auto div = make_unique<BinOp>(*ty, value_name(i) + "#div", *a, *rhs, op);
-      ret = make_unique<Select>(*ty, value_name(i), *mask, *div,
+      ret = make_unique<Select>(*ty, value_name(i), *fr, *div,
                                 *get_poison(*ty));
       BB->addInstr(std::move(mask));
       BB->addInstr(std::move(fr));
