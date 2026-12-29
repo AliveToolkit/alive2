@@ -1373,9 +1373,8 @@ public:
       case llvm::Intrinsic::vp_urem: op = BinOp::URem; break;
       default: UNREACHABLE();
       }
-      // Divide by 1 in disabled lanes. The mask is frozen because lanes with a
-      // poison mask are divided as well. If evl is too large, the result is
-      // poison, but only the lanes enabled by the mask are divided.
+      // BinOp divides every lane, so give disabled lanes a divisor of 1 to avoid
+      // UB; the final select makes their result poison.
       auto *one = get_operand(llvm::ConstantInt::get(i.getType(), 1));
       if (!one)
         return error(i);
