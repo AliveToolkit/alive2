@@ -1384,12 +1384,24 @@ public:
       auto fr = make_unique<Freeze>(c->getType(), value_name(i) + "#fr", *mask);
       auto rhs = make_unique<Select>(*ty, value_name(i) + "#rhs", *fr, *b,
                                      *one);
+      // For i1, 1 is also -1 and INT_MIN, so signed division by 1 can overflow.
+      // Avoid that by dividing 0 in disabled lanes.
+      unique_ptr<Instr> lhs;
+      if (i.getType()->getScalarSizeInBits() == 1) {
+        auto *zero = get_operand(llvm::Constant::getNullValue(i.getType()));
+        if (!zero)
+          return error(i);
+        lhs = make_unique<Select>(*ty, value_name(i) + "#lhs", *fr, *a, *zero);
+        a = lhs.get();
+      }
       auto div = make_unique<BinOp>(*ty, value_name(i) + "#div", *a, *rhs, op);
       ret = make_unique<Select>(*ty, value_name(i), *mask, *div,
                                 *get_poison(*ty));
       BB->addInstr(std::move(mask));
       BB->addInstr(std::move(fr));
       BB->addInstr(std::move(rhs));
+      if (lhs)
+        BB->addInstr(std::move(lhs));
       BB->addInstr(std::move(div));
       break;
     }
