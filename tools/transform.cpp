@@ -62,7 +62,9 @@ static void print_single_varval(ostream &os, State &st, const Model &m,
   expr partial = m.eval(val.value);
   vector<pair<expr,expr>> repls;
   for (auto &var : partial.vars()) {
-    repls.emplace_back(var, expr::some(var));
+    // arrays are handled by the model completion below
+    if (var.isBool() || var.isBV() || var.isFloat())
+      repls.emplace_back(var, expr::some(var));
   }
 
   expr full = partial.subst_simplify(repls);
