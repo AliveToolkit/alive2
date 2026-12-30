@@ -2468,12 +2468,12 @@ set<expr> expr::vars(const vector<const expr*> &exprs) {
 set<expr> expr::leafs(unsigned max) const {
   C();
   vector<expr> worklist = { *this };
-  unordered_set<Z3_ast> seen;
+  set<expr> seen;
   set<expr> ret;
   do {
     auto val = std::move(worklist.back());
     worklist.pop_back();
-    if (!seen.emplace(val()).second)
+    if (!seen.emplace(val).second)
       continue;
 
     expr cond, then, els, e, array, idx;

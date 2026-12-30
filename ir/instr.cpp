@@ -1529,7 +1529,7 @@ void FpUnaryReductionOp::print(ostream &os) const {
   case FMaximumnum: str = "reduce_fmaximumnum "; break;
   }
 
-  os << getName() << " = " << str << *val;
+  os << getName() << " = " << str << fmath << *val;
 }
 
 StateValue FpUnaryReductionOp::toSMT(State &s) const {
@@ -1554,6 +1554,11 @@ StateValue FpUnaryReductionOp::toSMT(State &s) const {
     vals.emplace_back(vecty->extract(vec, i));
 
   StateValue res = vals[0];
+  if (elems == 1) {
+    return fm_identity(s, res, getType(),
+                     { fmath.flags & ~FastMathFlags::NSZ });
+  }
+
   for (unsigned i = 1; i < elems; ++i)
     res = fp_minmax(s, bop, res, vals[i], getType(), fmath, rm,
                     /*constrained=*/false);
