@@ -1,8 +1,9 @@
 ; ERROR: Source is more defined than target
 ; CHECK: 0 correct transformations
-; CHECK: 9 incorrect transformations
+; CHECK: 11 incorrect transformations
 
 declare void @f(ptr)
+declare void @f_none(ptr) memory(none)
 declare void @f_ro_noret(ptr readonly) noreturn
 declare void @f_agg({ i64, ptr })
 declare ptr @reserve(i64, ptr) allocsize(0)
@@ -138,5 +139,31 @@ t:
   ret void
 e:
   tail call void @f(ptr writeonly %a)
+  ret void
+}
+
+define void @src10(ptr %fp) {
+  %a = alloca i32
+  call void %fp(ptr %a)
+  ret void
+}
+
+define void @tgt10(ptr %fp) {
+  %a = alloca i32
+  tail call void %fp(ptr %a)
+  ret void
+}
+
+define void @src11(i1 %c) {
+  %fp = select i1 %c, ptr @f_none, ptr @f
+  %a = alloca i32
+  call void %fp(ptr %a)
+  ret void
+}
+
+define void @tgt11(i1 %c) {
+  %fp = select i1 %c, ptr @f_none, ptr @f
+  %a = alloca i32
+  tail call void %fp(ptr %a)
   ret void
 }

@@ -1,4 +1,4 @@
-; CHECK: 8 correct transformations
+; CHECK: 11 correct transformations
 ; CHECK: 0 incorrect transformations
 
 declare void @f(ptr)
@@ -105,4 +105,58 @@ define i32 @tgt8(ptr %p) {
   tail call void @llvm.memcpy.p0.p0.i64(ptr %a, ptr %p, i64 0, i1 false)
   %r = tail call i32 @memcmp(ptr %a, ptr %p, i64 0)
   ret i32 %r
+}
+
+define void @src9(ptr %fp, ptr %p) {
+  call void %fp(ptr %p)
+  ret void
+}
+
+define void @tgt9(ptr %fp, ptr %p) {
+  tail call void %fp(ptr %p)
+  ret void
+}
+
+define void @src10(ptr %fp) {
+  %c = icmp eq ptr %fp, @f_none
+  br i1 %c, label %call, label %exit
+call:
+  %a = alloca i32
+  call void %fp(ptr %a)
+  ret void
+exit:
+  ret void
+}
+
+define void @tgt10(ptr %fp) {
+  %c = icmp eq ptr %fp, @f_none
+  br i1 %c, label %call, label %exit
+call:
+  %a = alloca i32
+  tail call void %fp(ptr %a)
+  ret void
+exit:
+  ret void
+}
+
+define void @src11(ptr %fp) {
+  %c = icmp eq ptr %fp, @f_none
+  br i1 %c, label %call, label %exit
+call:
+  %a = alloca i32
+  call void %fp(ptr %a)
+  ret void
+exit:
+  ret void
+}
+
+define void @tgt11(ptr %fp) {
+  %c = icmp eq ptr %fp, @f_none
+  br i1 %c, label %call, label %exit
+call:
+  %a = alloca i32
+  tail call void @f_none(ptr %a)
+  ret void
+exit:
+  ret void
 }
