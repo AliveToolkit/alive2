@@ -548,8 +548,14 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
                      const vector<Value*> &args)
                     -> pair<unique_ptr<Instr>, bool> {
     ENSURE(!implict_attrs_(fn, attrs, param_attrs, false, args));
+    // the function may have a non-standard name in some targets,
+    // e.g., fwrite$UNIX2003
+    auto target_name = TLI.getName(fn);
     auto call
-      = make_unique<FnCall>(ret_ty, value_name(i), name, std::move(attrs));
+      = make_unique<FnCall>(ret_ty, value_name(i),
+                            target_name.empty() ? name
+                                                : '@' + target_name.str(),
+                            std::move(attrs));
     for (unsigned idx = 0; idx != args.size(); ++idx) {
       call->addArg(*args[idx], std::move(param_attrs[idx]));
     }
