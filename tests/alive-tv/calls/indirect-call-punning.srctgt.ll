@@ -38,3 +38,14 @@ define i8 @src_4() {
 define i8 @tgt_4() {
   unreachable
 }
+
+declare void @variadic(i8, ...)
+
+define void @src_5(i8 %x) {
+  call void @variadic(i8 %x, i8 %x)
+  ret void
+}
+
+define void @tgt_5(i8 %x) {
+  unreachable
+}

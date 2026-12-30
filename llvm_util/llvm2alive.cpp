@@ -422,9 +422,6 @@ public:
         return make_unique<Assume>(*args.at(0), Assume::AndNonPoison);
       }
 
-      if (fn_decl->isVarArg())
-        vararg_idx = fn_decl->arg_size();
-
       // it's UB if there's a mismatch in the number of function arguments
       if (( fn_decl->isVarArg() && i.arg_size() < fn_decl->arg_size()) ||
           (!fn_decl->isVarArg() && i.arg_size() != fn_decl->arg_size())) {
@@ -438,9 +435,12 @@ public:
 
       if (!register_fn_decl(fn_decl, &args))
         return error(i);
-    } else if (i.getFunctionType()->isVarArg()) {
-      vararg_idx = i.getFunctionType()->getNumParams();
     }
+
+    // Use the type of the call rather than that of the callee. If these don't
+    // match, the call is UB.
+    if (i.getFunctionType()->isVarArg())
+      vararg_idx = i.getFunctionType()->getNumParams();
 
     FnAttrs attrs;
     vector<ParamAttrs> param_attrs;
