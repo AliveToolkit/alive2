@@ -1097,7 +1097,8 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
                  vector<PtrInput> &&ptr_inputs,
                  const Type &out_type, StateValue &&ret_arg,
                  const Type *ret_arg_ty, vector<StateValue> &&ret_args,
-                 const FnAttrs &attrs, unsigned indirect_call_hash) {
+                 const FnAttrs &attrs, unsigned indirect_call_hash,
+                 const Instr &instr, const TailCallInfo &tci) {
   bool noret   = attrs.has(FnAttrs::NoReturn);
   bool willret = attrs.has(FnAttrs::WillReturn);
   bool noundef = attrs.has(FnAttrs::NoUndef);
@@ -1199,6 +1200,21 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
     ret_arg = out_type.fromInt(ret_arg_ty->toInt(*this, std::move(ret_arg)));
   }
 
+  auto check_args = [&](const Memory::CallState &st,
+                        const vector<PtrInput> &ptrs) {
+    for (unsigned i = 0, e = ptrs.size(); i != e; ++i) {
+      auto &ptr_in = ptrs[i];
+      expr reads  = st.readsArg(i);
+      expr writes = st.writesArg(i);
+      addUB(reads.implies(!ptr_in.noread && ptr_in.byval == 0 &&
+                          memaccess.canRead(MemoryAccess::Args)));
+      addUB(writes.implies(!ptr_in.nowrite && ptr_in.byval == 0 &&
+                           memaccess.canWrite(MemoryAccess::Args)));
+      addUB((reads || writes).implies(ptr_in.val.non_poison));
+    }
+    tci.check(*this, instr, ptrs, st.accessesArgs());
+  };
+
   // source may create new fn symbols, target just references src symbols
   if (isSource()) {
     auto &calls_fn = fn_call_data[name];
@@ -1292,6 +1308,7 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
     }
 
     addUB(I->second.ub);
+    check_args(I->second.callstate, I->first.args_ptr);
     addNoReturn(I->second.noreturns);
     retval = I->second.retval;
     memory.setState(I->second.callstate, memaccess, I->first.args_ptr,
@@ -1312,6 +1329,7 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
       auto [d, domain, qvar, pre] = std::move(data)();
       addUB(std::move(domain));
       addUB(std::move(d.ub));
+      check_args(d.callstate, ptr_inputs);
       addNoReturn(std::move(d.noreturns));
 
       // functions never return poison in assembly
