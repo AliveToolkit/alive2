@@ -33,7 +33,7 @@ using namespace util;
 //      has_null_block + num_globals_src + num_ptrinputs -> ...
 // 5. a block reserved for encoding the memory touched by calls:
 //      num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall
-// 6. 1 block per inaccessiblememonly
+// 6. at most 1 block for inaccessible memory, shared by all functions
 //      + num_inaccessiblememonly_fns ~ num_nonlocals_src - 1
 // 7. constant global vars in target only:
 //      num_nonlocals_src ~ num_nonlocals - 1
@@ -1840,6 +1840,19 @@ expr Memory::CallState::getSize(unsigned bid) const {
                                       : expr::mkUInt(0, bits_size_t);
 }
 
+expr Memory::CallState::writesArg(unsigned idx) const {
+  return writes_args.extract(idx, idx) == 1;
+}
+
+expr Memory::CallState::readsArg(unsigned idx) const {
+  return reads_args.extract(idx, idx) == 1;
+}
+
+expr Memory::CallState::accessesArgs() const {
+  assert(writes_args.isValid() == reads_args.isValid());
+  return writes_args.isValid() ? (writes_args | reads_args) : expr(false);
+}
+
 Memory::CallState Memory::CallState::mkIf(const expr &cond,
                                           const CallState &then,
                                           const CallState &els) {
@@ -1871,7 +1884,10 @@ Memory::CallState Memory::CallState::mkIf(const expr &cond,
 
   ret.writes_block = expr::mkIf(cond, then.writes_block, els.writes_block);
   ret.frees_block = expr::mkIf(cond, then.frees_block, els.frees_block);
+  assert(then.writes_args.isValid() == els.writes_args.isValid());
+  assert(then.reads_args.isValid() == els.reads_args.isValid());
   ret.writes_args = expr::mkIf(cond, then.writes_args, els.writes_args);
+  ret.reads_args = expr::mkIf(cond, then.reads_args, els.reads_args);
   ret.non_local_liveness = expr::mkIf(cond, then.non_local_liveness,
                                       els.non_local_liveness);
   return ret;
@@ -1894,8 +1910,12 @@ expr Memory::CallState::operator==(const CallState &rhs) const {
 
   ret &= writes_block == rhs.writes_block;
   ret &= frees_block == rhs.frees_block;
+  assert(writes_args.isValid() == rhs.writes_args.isValid());
+  assert(reads_args.isValid() == rhs.reads_args.isValid());
   if (writes_args.isValid())
     ret &= writes_args == rhs.writes_args;
+  if (reads_args.isValid())
+    ret &= reads_args == rhs.reads_args;
   return ret;
 }
 
@@ -1917,10 +1937,15 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
     st.writes_block = expr::mkUInt(0, num_blocks);
   }
 
-  if (access.canWriteSomething().isFalse()) {
-    st.writes_args = expr::mkUInt(0, num_ptr_args);
-    return st;
+  if (num_ptr_args) {
+    st.reads_args
+      = expr::mkFreshVar("reads_args", expr::mkUInt(0, num_ptr_args));
+    st.writes_args
+      = expr::mkFreshVar("writes_args", expr::mkUInt(0, num_ptr_args));
   }
+
+  if (access.canWriteSomething().isFalse())
+    return st;
 
   if (!access.canWrite(MemoryAccess::Other).isFalse())
     st.non_local_sizes.resize(num_nonlocals_src, expr::mkUInt(0, bits_size_t));
@@ -1953,6 +1978,11 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
         expr::mkFreshVar("blk_val", mk_block_val_array(i)));
     }
     st.writes_block = expr::mkFreshVar("writes_block", st.writes_block);
+    // tgt's call may have weaker attributes, but it still can't write to
+    // inaccessible memory if src's doesn't. Clear bit 0 (inaccessible memory).
+    st.writes_block
+      = mkIf_fold(access.canWrite(MemoryAccess::Inaccessible), st.writes_block,
+                  st.writes_block & expr::mkInt(-2, st.writes_block));
     assert(st.writes_block.bits() == st.non_local_block_val.size());
   }
   else if (!only_write_inaccess.isFalse()) {
@@ -1962,9 +1992,6 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
     else
       st.writes_block = std::move(var);
   }
-
-  st.writes_args
-    = expr::mkFreshVar("writes_args", expr::mkUInt(0, num_ptr_args));
 
   if (num_nonlocals_src && !nofree) {
     auto may_free = access.canAccess(MemoryAccess::Other) ||
@@ -1988,8 +2015,7 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
 
 void Memory::setState(const Memory::CallState &st,
                       const SMTMemoryAccess &access,
-                      const vector<PtrInput> &ptr_inputs,
-                      unsigned inaccessible_bid) {
+                      const vector<PtrInput> &ptr_inputs) {
   assert(has_fncall);
 
   if (access.canWriteSomething().isFalse())
@@ -2003,12 +2029,12 @@ void Memory::setState(const Memory::CallState &st,
   // 1) Havoc memory
 
   expr only_write_inaccess = access.canOnlyWrite(MemoryAccess::Inaccessible);
-  if (!only_write_inaccess.isFalse()) {
-    assert(inaccessible_bid != -1u);
-    unsigned bid = getInaccessibleBid(inaccessible_bid);
+  expr write_inaccess = access.canWrite(MemoryAccess::Inaccessible);
+  if (num_inaccessiblememonly_fns && !write_inaccess.isFalse()) {
+    unsigned bid = getInaccessibleBid();
     assert(non_local_block_val[bid].undef.empty());
     auto &cur_val = non_local_block_val[bid].val;
-    cur_val = mk_block_if(only_write_inaccess && st.writes(0),
+    cur_val = mk_block_if(write_inaccess && st.writes(0),
                           st.non_local_block_val[0], cur_val);
   }
 
@@ -2019,22 +2045,6 @@ void Memory::setState(const Memory::CallState &st,
     unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
     const auto written_blocks = st.non_local_block_val.size();
 
-    // These constraints can't depend on the number of bids allocated so far, as
-    // that number may differ between src & tgt.
-    if (written_blocks > 1) {
-      unsigned arg_idx = 0;
-      for (auto &ptr_in : ptr_inputs) {
-        expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
-        expr cond = !ptr_in.nowrite &&
-                    ptr_in.byval == 0 &&
-                    access.canWrite(MemoryAccess::Args) &&
-                    writes;
-        state->addUB(cond.implies(ptr_in.val.non_poison));
-        state->addUB(ptr_in.nowrite.implies(!writes));
-        ++arg_idx;
-      }
-    }
-
     for (unsigned bid = 0; bid < limit && idx < written_blocks; ++bid) {
       if (always_nowrite(bid, true, true))
         continue;
@@ -2044,7 +2054,7 @@ void Memory::setState(const Memory::CallState &st,
       if (!is_fncall_mem(bid)) {
         unsigned arg_idx = 0;
         for (auto &ptr_in : ptr_inputs) {
-          expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
+          expr writes = st.writesArg(arg_idx);
           expr cond = !ptr_in.nowrite &&
                       ptr_in.byval == 0 &&
                       access.canWrite(MemoryAccess::Args) &&
@@ -2337,9 +2347,9 @@ void Memory::free(const StateValue &ptr, bool unconstrained) {
   }
 }
 
-unsigned Memory::getInaccessibleBid(unsigned idx) {
-  assert(idx < num_inaccessiblememonly_fns);
-  unsigned bid = num_nonlocals_src - num_inaccessiblememonly_fns + idx;
+unsigned Memory::getInaccessibleBid() {
+  assert(num_inaccessiblememonly_fns == 1);
+  unsigned bid = num_nonlocals_src - 1;
   assert(is_fncall_mem(bid));
   return bid;
 }
@@ -2818,7 +2828,8 @@ expr Memory::bytesRefined(const Pointer &src0, Memory &other,
 tuple<expr, Pointer, set<expr>>
 Memory::refined(const Memory &other, bool fncall,
                 const vector<PtrInput> *set_ptrs,
-                const vector<PtrInput> *set_ptrs2) const {
+                const vector<PtrInput> *set_ptrs2,
+                bool cmp_inaccessible) const {
   if (num_nonlocals == 0)
     return { true, Pointer(*this, expr()), {} };
 
@@ -2871,12 +2882,8 @@ Memory::refined(const Memory &other, bool fncall,
       if (has_write_fncall)
         block_alias.setMayAlias(false, get_fncallmem_bid());
 
-      if (!fncall) {
-        for (unsigned bid = num_nonlocals_src - num_inaccessiblememonly_fns;
-             bid < num_nonlocals_src; ++bid) {
-          block_alias.setMayAlias(false, bid);
-        }
-      }
+      if (cmp_inaccessible && num_inaccessiblememonly_fns)
+        block_alias.setMayAlias(false, getInaccessibleBid());
     }
   }
 

@@ -258,7 +258,7 @@ struct TailCallInfo final {
   bool has_same_calling_convention = true;
 
   void check(State &s, const Instr &i, const std::vector<PtrInput> &args,
-             const smt::expr *size = nullptr) const;
+             const smt::expr &accesses = true) const;
   friend std::ostream& operator<<(std::ostream &os, const TailCallInfo &tci);
 };
 

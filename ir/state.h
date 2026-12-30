@@ -218,7 +218,6 @@ private:
 
     smt::expr refines(const FnCallInput &rhs) const;
     smt::expr refinedBy(State &s, const std::string &callee,
-                        unsigned inaccessible_bid,
                         const std::vector<StateValue> &args_nonptr,
                         const std::vector<PtrInput> &args_ptr,
                         const ValueAnalysis::FnCallRanges &fncall_ranges,
@@ -245,7 +244,6 @@ private:
   std::map<std::string, std::map<FnCallInput, FnCallOutput>> fn_call_data;
   smt::expr fn_call_pre = true;
   std::set<smt::expr> fn_call_qvars;
-  std::unordered_map<std::string, unsigned> inaccessiblemem_bids;
 
   VarArgsData var_args_data;
 
@@ -316,7 +314,8 @@ public:
               const Type &out_type,
               StateValue &&ret_arg, const Type *ret_arg_ty,
               std::vector<StateValue> &&ret_args, const FnAttrs &attrs,
-              unsigned indirect_call_hash);
+              unsigned indirect_call_hash,
+              const Instr &instr, const TailCallInfo &tci);
 
   auto& getVarArgsData() { return var_args_data.data; }
 

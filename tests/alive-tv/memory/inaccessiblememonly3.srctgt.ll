@@ -1,3 +1,6 @@
+; ERROR: Source is more defined than target
+; @g may also access inaccessible memory
+
 define i4 @src(ptr %p) {
   call void @f()
   call void @g()

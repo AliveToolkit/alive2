@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <sstream>
 
 using namespace smt;
@@ -2894,15 +2895,13 @@ StateValue FnCall::toSMT(State &s) const {
     }
 
     unpack_inputs(s, *arg, arg->getType(), flags, std::move(sv), std::move(sv2),
-                  inputs, ptr_inputs, i);
+                  inputs, ptr_inputs, i++);
   }
 
   // Callee must return if caller must return
   if (s.getFn().has(FnAttrs::WillReturn) &&
       !attrs.has(FnAttrs::WillReturn))
     s.addGuardableUB(expr(false));
-
-  tci.check(s, *this, ptr_inputs);
 
   auto get_alloc_ptr = [&]() -> Value& {
     for (auto &[arg, flags] : args) {
@@ -2915,6 +2914,10 @@ StateValue FnCall::toSMT(State &s) const {
   if (attrs.has(AllocKind::Alloc) ||
       attrs.has(AllocKind::Realloc) ||
       attrs.has(FnAttrs::AllocSize)) {
+    tci.check(s, *this, ptr_inputs,
+              attrs.has(AllocKind::Realloc) ||
+              attrs.mem.canRead(MemoryAccess::Args) ||
+              attrs.mem.canWrite(MemoryAccess::Args));
     auto [size, np_size] = attrs.computeAllocSize(s, args);
     expr nonnull = attrs.isNonNull() ? expr(true)
                                      : expr::mkBoolVar("malloc_never_fails");
@@ -2972,6 +2975,7 @@ StateValue FnCall::toSMT(State &s) const {
                         getAlignArg());
   }
   else if (attrs.has(AllocKind::Free)) {
+    tci.check(s, *this, ptr_inputs);
     auto &allocptr = s.getAndAddPoisonUB(get_alloc_ptr()).value;
 
     if (!hasAttribute(FnAttrs::NoFree)) {
@@ -2988,7 +2992,8 @@ StateValue FnCall::toSMT(State &s) const {
 
   auto ret = s.addFnCall(getMangledName(ptr != nullptr), std::move(inputs),
                          std::move(ptr_inputs), getType(), std::move(ret_val),
-                         ret_arg_ty, std::move(ret_vals), attrs, indirect_hash);
+                         ret_arg_ty, std::move(ret_vals), attrs, indirect_hash,
+                         *this, tci);
 
   return isVoid() ? StateValue()
                   : pack_return(s, getType(), std::move(ret), attrs, args);
@@ -4654,7 +4659,7 @@ StateValue Memset::toSMT(State &s) const {
   auto &vbytes = s.getAndAddPoisonUB(*bytes, true).value;
   auto vptr = get_mem_access_ptr(s, *ptr, vbytes, align);
   check_can_store(s, vptr, &vbytes);
-  tci.check(s, *this, { vptr }, &vbytes);
+  tci.check(s, *this, { vptr }, vbytes != 0);
 
   s.getMemory().memset(vptr, s[*val].zextOrTrunc(8), vbytes, align,
                        s.getUndefVars());
@@ -4725,7 +4730,7 @@ StateValue MemsetPattern::toSMT(State &s) const {
   }
   check_can_store(s, vptr, &vbytes);
   check_can_load(s, vpattern, &vbytes);
-  tci.check(s, *this, { vptr, vpattern }, &vbytes);
+  tci.check(s, *this, { vptr, vpattern }, vbytes != 0);
 
   s.getMemory().memset_pattern(vptr, vpattern, vbytes, pattern_length);
   return {};
@@ -4788,7 +4793,7 @@ StateValue Memcpy::toSMT(State &s) const {
 
   check_can_load(s, vsrc, &vbytes);
   check_can_store(s, vdst, &vbytes);
-  tci.check(s, *this, { vsrc, vdst }, &vbytes);
+  tci.check(s, *this, { vsrc, vdst }, vbytes != 0);
 
   s.getMemory().memcpy(vdst, vsrc, vbytes, align_dst, align_src, move);
   return {};
@@ -4846,7 +4851,7 @@ StateValue Memcmp::toSMT(State &s) const {
   check_can_load(s, vptr1, &vnum);
   check_can_load(s, vptr2, &vnum);
   // use vptr1/2 here as we already added guardable UB for np1/2
-  tci.check(s, *this, { vptr1, vptr2 }, &vnum);
+  tci.check(s, *this, { vptr1, vptr2 }, vnum != 0);
 
   Pointer p1(s.getMemory(), vptr1), p2(s.getMemory(), vptr2);
   // memcmp can be optimized to load & icmps, and it requires this
@@ -5546,6 +5551,128 @@ expr VectorSplice::getTypeConstraints(const Function &f) const {
 unique_ptr<Instr> VectorSplice::dup(Function &f, const string &suffix) const {
   return make_unique<VectorSplice>(getType(), getName() + suffix,
                                    *v1, *v2, *offset, dir);
+}
+
+
+// return the first lane that a subvector operation at idx accesses,
+// or nullopt if out of bounds
+static optional<unsigned>
+subvector_start(const Type &vec, const Type &subvec, uint64_t idx) {
+  uint64_t n = vec.getAsAggregateType()->numElementsConst();
+  uint64_t sub_n = subvec.getAsAggregateType()->numElementsConst();
+  auto *sub_vty = dynamic_cast<const VectorType*>(&subvec);
+  uint64_t scale = sub_vty && sub_vty->isScalable() ? config::vscale_value : 1;
+
+  // avoid overflow: idx could be large
+  if (sub_n > n || idx > (n - sub_n) / scale)
+    return {};
+  return idx * scale;
+}
+
+static expr subvector_type_constraints(const Type &vec, const Type &subvec) {
+  return vec.enforceVectorType() &&
+         subvec.enforceVectorType() &&
+         vec.enforceVectorTypeSameChildTy(subvec);
+}
+
+vector<Value*> VectorExtract::operands() const {
+  return { vec };
+}
+
+bool VectorExtract::propagatesPoison() const {
+  return false;
+}
+
+bool VectorExtract::hasSideEffects() const {
+  return false;
+}
+
+void VectorExtract::rauw(const Value &what, Value &with) {
+  RAUW(vec);
+}
+
+void VectorExtract::print(ostream &os) const {
+  os << getName() << " = vector.extract " << getType() << ' ' << *vec << ", "
+     << idx;
+}
+
+StateValue VectorExtract::toSMT(State &s) const {
+  auto &v = s[*vec];
+  auto vty = vec->getType().getAsAggregateType();
+  auto retty = getType().getAsAggregateType();
+
+  auto start = subvector_start(vec->getType(), getType(), idx);
+  if (!start)
+    return retty->getDummyValue(false);
+
+  vector<StateValue> vals;
+  for (unsigned i = 0, n = retty->numElementsConst(); i != n; ++i) {
+    vals.emplace_back(vty->extract(v, *start + i));
+  }
+  return retty->aggregateVals(vals);
+}
+
+expr VectorExtract::getTypeConstraints(const Function &f) const {
+  return Value::getTypeConstraints() &&
+         subvector_type_constraints(vec->getType(), getType());
+}
+
+unique_ptr<Instr> VectorExtract::dup(Function &f, const string &suffix) const {
+  return make_unique<VectorExtract>(getType(), getName() + suffix, *vec, idx);
+}
+
+
+vector<Value*> VectorInsert::operands() const {
+  return { vec, subvec };
+}
+
+bool VectorInsert::propagatesPoison() const {
+  return false;
+}
+
+bool VectorInsert::hasSideEffects() const {
+  return false;
+}
+
+void VectorInsert::rauw(const Value &what, Value &with) {
+  RAUW(vec);
+  RAUW(subvec);
+}
+
+void VectorInsert::print(ostream &os) const {
+  os << getName() << " = vector.insert " << *vec << ", " << *subvec << ", "
+     << idx;
+}
+
+StateValue VectorInsert::toSMT(State &s) const {
+  auto &v = s[*vec];
+  auto &sub = s[*subvec];
+  auto vty = getType().getAsAggregateType();
+  auto sub_ty = subvec->getType().getAsAggregateType();
+
+  // out of bounds poisons the whole result, not just the inserted lanes
+  auto start = subvector_start(getType(), subvec->getType(), idx);
+  if (!start)
+    return vty->getDummyValue(false);
+
+  unsigned end = *start + sub_ty->numElementsConst();
+  vector<StateValue> vals;
+  for (unsigned i = 0, n = vty->numElementsConst(); i != n; ++i) {
+    vals.emplace_back(i >= *start && i < end ? sub_ty->extract(sub, i - *start)
+                                             : vty->extract(v, i));
+  }
+  return vty->aggregateVals(vals);
+}
+
+expr VectorInsert::getTypeConstraints(const Function &f) const {
+  return Value::getTypeConstraints() &&
+         getType() == vec->getType() &&
+         subvector_type_constraints(vec->getType(), subvec->getType());
+}
+
+unique_ptr<Instr> VectorInsert::dup(Function &f, const string &suffix) const {
+  return make_unique<VectorInsert>(getType(), getName() + suffix, *vec, *subvec,
+                                   idx);
 }
 
 
