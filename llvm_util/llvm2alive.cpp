@@ -686,15 +686,8 @@ public:
 
           for (unsigned i = 0; i < opvty->getElementCount().getKnownMinValue();
                ++i) {
-            llvm::Constant *constofs = nullptr;
-            if (auto cdv = dyn_cast<llvm::ConstantDataVector>(I.getOperand())) {
-              constofs = cdv->getElementAsConstant(i);
-            } else if (auto cv = dyn_cast<llvm::ConstantAggregateZero>(
-                I.getOperand())) {
-              constofs = cv->getSequentialElement();
-            } else {
-              assert(false);
-            }
+            auto *constofs
+              = cast<llvm::Constant>(I.getOperand())->getAggregateElement(i);
             offsets.push_back(llvm::ConstantInt::get(ofs_ty,
                 (uint64_t)gep_struct_ofs(structTy, constofs)));
           }
