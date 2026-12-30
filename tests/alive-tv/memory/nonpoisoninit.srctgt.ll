@@ -16,3 +16,19 @@ then:
 else:
   ret i8 0
 }
+
+@g = external global i8
+declare void @f() memory(read) willreturn
+
+define i8 @src_readonly_call() {
+  call void @f()
+  %v = load i8, ptr @g
+  %fr = freeze i8 %v
+  ret i8 %fr
+}
+
+define i8 @tgt_readonly_call() {
+  call void @f()
+  %v = load i8, ptr @g
+  ret i8 %v
+}
