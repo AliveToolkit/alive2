@@ -2327,6 +2327,11 @@ public:
       } else if (auto *tgt_gv = getGlobalVariable(name)) {
         if (!get_operand(tgt_gv))
           return {};
+      } else if (auto *tgt_fn = f.getParent()->getFunction(name)) {
+        // registers the declaration as well: its attributes are needed for
+        // indirect calls
+        if (!get_operand(tgt_fn))
+          return {};
       } else {
         // import from src
         // FIXME: this is wrong for IPO
