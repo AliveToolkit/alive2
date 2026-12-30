@@ -1026,8 +1026,7 @@ Memory::AliasSet Memory::computeAliasing(const Pointer &ptr, const expr &bytes,
 
   auto check_alias = [&](const Pointer &p, AliasSet &alias, bool local,
                          unsigned bid, const expr &offset) {
-    if (!alias.mayAlias(local, bid) &&
-        mayalias(p, local, bid, offset, bytes, align, write))
+    if (mayalias(p, local, bid, offset, bytes, align, write))
       alias.setMayAlias(local, bid);
   };
 
@@ -1063,6 +1062,8 @@ Memory::AliasSet Memory::computeAliasing(const Pointer &ptr, const expr &bytes,
       if ((local && is_local.isFalse()) || (!local && is_local.isTrue()))
         continue;
       for (unsigned i = 0, e = local ? sz_local : sz_nonlocal; i < e; ++i) {
+        if (this_alias.mayAlias(local, i))
+          continue;
         // initial memory doesn't have local ptrs stored
         if (local && is_init_memory)
           continue;
@@ -2077,17 +2078,18 @@ void Memory::setState(const Memory::CallState &st,
   if (!st.non_local_liveness.isAllOnes()) {
     expr one  = expr::mkUInt(1, num_nonlocals);
     expr zero = expr::mkUInt(0, one);
-    expr mask = always_nowrite(0) ? one : zero;
+    expr can_free = zero;
     expr may_free = access.canAccess(MemoryAccess::Other) ||
                     access.canAccess(MemoryAccess::Inaccessible);
 
     for (unsigned bid = always_nowrite(0); bid < num_nonlocals; ++bid) {
+      if (is_fncall_mem(bid))
+        continue;
       expr heap = Pointer(*this, bid, false).isHeapAllocated();
-      mask = mask | expr::mkIf(heap && may_free && !is_fncall_mem(bid) &&
-                                 st.frees_block.extract(bid, bid) == 1,
-                               zero,
-                               one << expr::mkUInt(bid, one));
+      can_free = can_free | expr::mkIf(heap && may_free,
+                                       one << expr::mkUInt(bid, one), zero);
     }
+    expr mask = ~(st.frees_block & can_free);
 
     // functions can free an object, but cannot bring a dead one back to live
     non_local_block_liveness
