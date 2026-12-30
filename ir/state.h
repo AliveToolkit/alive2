@@ -214,7 +214,7 @@ private:
     ValueAnalysis::FnCallRanges fncall_ranges;
     Memory m;
     SMTMemoryAccess memaccess;
-    bool noret, willret;
+    smt::expr noret, willret;
 
     smt::expr refines(const FnCallInput &rhs) const;
     smt::expr refinedBy(State &s, const std::string &callee,
@@ -222,7 +222,8 @@ private:
                         const std::vector<PtrInput> &args_ptr,
                         const ValueAnalysis::FnCallRanges &fncall_ranges,
                         const Memory &m, const SMTMemoryAccess &memaccess,
-                        bool noret, bool willret) const;
+                        const smt::expr &noret,
+                        const smt::expr &willret) const;
 
     auto operator<=>(const FnCallInput &rhs) const = default;
   };
