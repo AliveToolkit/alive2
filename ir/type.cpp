@@ -1535,7 +1535,7 @@ uint64_t getCommonAccessSize(const IR::Type &ty) {
     if (agg->isVectorType()) {
       auto &elemTy = agg->getChild(0);
       if (!elemTy.isPtrType()) {
-        uint64_t bits = agg->numElementsConst() * elemTy.bits();
+        uint64_t bits = uint64_t(agg->numElementsConst()) * elemTy.bits();
         // Non-zero padding only poisons the elements in the last 8-bit byte,
         // so memory bytes can't be wider than that.
         return bits % 8 ? 1 : bits / 8;
