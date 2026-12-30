@@ -1026,8 +1026,7 @@ Memory::AliasSet Memory::computeAliasing(const Pointer &ptr, const expr &bytes,
 
   auto check_alias = [&](const Pointer &p, AliasSet &alias, bool local,
                          unsigned bid, const expr &offset) {
-    if (!alias.mayAlias(local, bid) &&
-        mayalias(p, local, bid, offset, bytes, align, write))
+    if (mayalias(p, local, bid, offset, bytes, align, write))
       alias.setMayAlias(local, bid);
   };
 
@@ -1063,6 +1062,8 @@ Memory::AliasSet Memory::computeAliasing(const Pointer &ptr, const expr &bytes,
       if ((local && is_local.isFalse()) || (!local && is_local.isTrue()))
         continue;
       for (unsigned i = 0, e = local ? sz_local : sz_nonlocal; i < e; ++i) {
+        if (this_alias.mayAlias(local, i))
+          continue;
         // initial memory doesn't have local ptrs stored
         if (local && is_init_memory)
           continue;
