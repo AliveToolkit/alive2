@@ -1005,6 +1005,17 @@ expr State::FnCallInput::refinedBy(
     expr eq_val = Pointer(m, ptr1.val.value)
                     .fninputRefined(Pointer(m2, ptr2.val.value),
                                     undef_vars, ptr2.byval, byval_read);
+
+    // If the callee can't write to memory nor capture the pointer, it can't
+    // distinguish between a local copy and the original data.
+    expr is_copy = !memaccess.canWriteSomething() && ptr1.nocapture &&
+                   ptr2.byval == 0;
+    if (!eq_val.isTrue() && !is_copy.isFalse())
+      eq_val |= is_copy &&
+                Pointer(m, ptr1.val.value)
+                  .localCopyRefined(Pointer(m2, ptr2.val.value), undef_vars,
+                                    byval_read);
+
     refines.add(ptr1.val.non_poison.implies(ptr2.val.non_poison &&
                                             eq_val &&
                                             ptr1.implies_attrs(ptr2)));

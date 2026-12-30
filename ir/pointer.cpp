@@ -954,6 +954,18 @@ expr Pointer::fninputRefined(const Pointer &other, set<expr> &undef,
   return expr::mkIf(is_byval, byval, ptr);
 }
 
+expr Pointer::localCopyRefined(const Pointer &other, set<expr> &undef,
+                               const expr &reads) const {
+  if (!isLocal().isTrue() || other.isLocal().isTrue())
+    return false;
+
+  expr align = expr::mkUInt(1, 64) << blockAlignment().zextOrTrunc(64);
+  return getOffset() == 0 &&
+         Pointer(other).isAligned(align) &&
+         reads.implies(m.bytesRefined(*this, other.m, other,
+                                      blockSize().zextOrTrunc(64), undef));
+}
+
 expr Pointer::isWritable() const {
   auto bid = getShortBid();
   expr non_local

@@ -166,6 +166,10 @@ public:
   smt::expr fninputRefined(const Pointer &other, std::set<smt::expr> &undef,
                            const smt::expr &byval_bytes,
                            const smt::expr &byval_read) const;
+  // Whether 'other' can replace this pointer to a local block, when it's only
+  // used to read the block.
+  smt::expr localCopyRefined(const Pointer &other, std::set<smt::expr> &undef,
+                             const smt::expr &reads) const;
 
   const Memory& getMemory() const { return m; }
 
