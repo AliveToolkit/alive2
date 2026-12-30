@@ -1351,6 +1351,20 @@ public:
       ret = make_unique<VectorSplice>(*ty, value_name(i), *a, *b, *c, dir);
       break;
     }
+    case llvm::Intrinsic::vector_extract: {
+      PARSE_UNOP();
+      handleIntrinsicArgAttrs(i, {&val});
+      auto idx = cast<llvm::ConstantInt>(i.getArgOperand(1))->getZExtValue();
+      ret = make_unique<VectorExtract>(*ty, value_name(i), *val, idx);
+      break;
+    }
+    case llvm::Intrinsic::vector_insert: {
+      PARSE_BINOP();
+      handleIntrinsicArgAttrs(i, {&a, &b});
+      auto idx = cast<llvm::ConstantInt>(i.getArgOperand(2))->getZExtValue();
+      ret = make_unique<VectorInsert>(*ty, value_name(i), *a, *b, idx);
+      break;
+    }
     case llvm::Intrinsic::vp_merge: {
       PARSE_QUADOP();
       handleIntrinsicArgAttrs(i, {&a, &b, &c, &d});

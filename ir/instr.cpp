@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <sstream>
 
 using namespace smt;
@@ -5544,6 +5545,128 @@ expr VectorSplice::getTypeConstraints(const Function &f) const {
 unique_ptr<Instr> VectorSplice::dup(Function &f, const string &suffix) const {
   return make_unique<VectorSplice>(getType(), getName() + suffix,
                                    *v1, *v2, *offset, dir);
+}
+
+
+// return the first lane that a subvector operation at idx accesses,
+// or nullopt if out of bounds
+static optional<unsigned>
+subvector_start(const Type &vec, const Type &subvec, uint64_t idx) {
+  uint64_t n = vec.getAsAggregateType()->numElementsConst();
+  uint64_t sub_n = subvec.getAsAggregateType()->numElementsConst();
+  auto *sub_vty = dynamic_cast<const VectorType*>(&subvec);
+  uint64_t scale = sub_vty && sub_vty->isScalable() ? config::vscale_value : 1;
+
+  // avoid overflow: idx could be large
+  if (sub_n > n || idx > (n - sub_n) / scale)
+    return {};
+  return idx * scale;
+}
+
+static expr subvector_type_constraints(const Type &vec, const Type &subvec) {
+  return vec.enforceVectorType() &&
+         subvec.enforceVectorType() &&
+         vec.enforceVectorTypeSameChildTy(subvec);
+}
+
+vector<Value*> VectorExtract::operands() const {
+  return { vec };
+}
+
+bool VectorExtract::propagatesPoison() const {
+  return false;
+}
+
+bool VectorExtract::hasSideEffects() const {
+  return false;
+}
+
+void VectorExtract::rauw(const Value &what, Value &with) {
+  RAUW(vec);
+}
+
+void VectorExtract::print(ostream &os) const {
+  os << getName() << " = vector.extract " << getType() << ' ' << *vec << ", "
+     << idx;
+}
+
+StateValue VectorExtract::toSMT(State &s) const {
+  auto &v = s[*vec];
+  auto vty = vec->getType().getAsAggregateType();
+  auto retty = getType().getAsAggregateType();
+
+  auto start = subvector_start(vec->getType(), getType(), idx);
+  if (!start)
+    return retty->getDummyValue(false);
+
+  vector<StateValue> vals;
+  for (unsigned i = 0, n = retty->numElementsConst(); i != n; ++i) {
+    vals.emplace_back(vty->extract(v, *start + i));
+  }
+  return retty->aggregateVals(vals);
+}
+
+expr VectorExtract::getTypeConstraints(const Function &f) const {
+  return Value::getTypeConstraints() &&
+         subvector_type_constraints(vec->getType(), getType());
+}
+
+unique_ptr<Instr> VectorExtract::dup(Function &f, const string &suffix) const {
+  return make_unique<VectorExtract>(getType(), getName() + suffix, *vec, idx);
+}
+
+
+vector<Value*> VectorInsert::operands() const {
+  return { vec, subvec };
+}
+
+bool VectorInsert::propagatesPoison() const {
+  return false;
+}
+
+bool VectorInsert::hasSideEffects() const {
+  return false;
+}
+
+void VectorInsert::rauw(const Value &what, Value &with) {
+  RAUW(vec);
+  RAUW(subvec);
+}
+
+void VectorInsert::print(ostream &os) const {
+  os << getName() << " = vector.insert " << *vec << ", " << *subvec << ", "
+     << idx;
+}
+
+StateValue VectorInsert::toSMT(State &s) const {
+  auto &v = s[*vec];
+  auto &sub = s[*subvec];
+  auto vty = getType().getAsAggregateType();
+  auto sub_ty = subvec->getType().getAsAggregateType();
+
+  // out of bounds poisons the whole result, not just the inserted lanes
+  auto start = subvector_start(getType(), subvec->getType(), idx);
+  if (!start)
+    return vty->getDummyValue(false);
+
+  unsigned end = *start + sub_ty->numElementsConst();
+  vector<StateValue> vals;
+  for (unsigned i = 0, n = vty->numElementsConst(); i != n; ++i) {
+    vals.emplace_back(i >= *start && i < end ? sub_ty->extract(sub, i - *start)
+                                             : vty->extract(v, i));
+  }
+  return vty->aggregateVals(vals);
+}
+
+expr VectorInsert::getTypeConstraints(const Function &f) const {
+  return Value::getTypeConstraints() &&
+         getType() == vec->getType() &&
+         subvector_type_constraints(vec->getType(), subvec->getType());
+}
+
+unique_ptr<Instr> VectorInsert::dup(Function &f, const string &suffix) const {
+  return make_unique<VectorInsert>(getType(), getName() + suffix, *vec, *subvec,
+                                   idx);
 }
 
 
