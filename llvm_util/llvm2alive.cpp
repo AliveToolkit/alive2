@@ -2156,6 +2156,12 @@ public:
     metadata_idx = 0;
     range_idx = 0;
 
+    if (DL().getPointerSizeInBits() > 64) {
+      *out << "ERROR: Unsupported pointer size: " << DL().getPointerSizeInBits()
+           << " bits\n";
+      return {};
+    }
+
     // don't even bother if number of BBs or instructions is huge..
     if (distance(f.begin(), f.end()) > 5000 ||
         f.getInstructionCount() > 10000) {
