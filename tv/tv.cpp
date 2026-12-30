@@ -453,7 +453,10 @@ struct TVLegacyPass final : public llvm::ModulePass {
 };
 
 char TVLegacyPass::ID = 0;
-llvm::RegisterPass<TVLegacyPass> X("tv", "Translation Validator", false, false);
+// opt only accepts a fixed list of legacy passes (shouldPinPassToLegacyPM).
+// The polly- prefix is one of those accepted.
+llvm::RegisterPass<TVLegacyPass> X("polly-tv", "Translation Validator", false,
+                                   false);
 
 
 
