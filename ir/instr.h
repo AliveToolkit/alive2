@@ -1432,12 +1432,22 @@ public:
 };
 
 
+// Combines the mask and evl arguments of a VP intrinsic into a single mask
 class VPMask final : public Instr {
+public:
+  // Which lanes are poison if evl is larger than the vector:
+  // all of them, or only those not disabled by mask
+  enum EvlOOB { PoisonAll, PoisonEnabled };
+
+private:
   Value *mask, *evl;
+  EvlOOB evl_oob;
 
 public:
-  VPMask(Type &type, std::string &&name, Value &mask, Value &evl)
-    : Instr(type, std::move(name)), mask(&mask), evl(&evl) {}
+  VPMask(Type &type, std::string &&name, Value &mask, Value &evl,
+         EvlOOB evl_oob)
+    : Instr(type, std::move(name)), mask(&mask), evl(&evl),
+      evl_oob(evl_oob) {}
 
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;
