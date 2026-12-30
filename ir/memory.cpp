@@ -2077,17 +2077,18 @@ void Memory::setState(const Memory::CallState &st,
   if (!st.non_local_liveness.isAllOnes()) {
     expr one  = expr::mkUInt(1, num_nonlocals);
     expr zero = expr::mkUInt(0, one);
-    expr mask = always_nowrite(0) ? one : zero;
+    expr can_free = zero;
     expr may_free = access.canAccess(MemoryAccess::Other) ||
                     access.canAccess(MemoryAccess::Inaccessible);
 
     for (unsigned bid = always_nowrite(0); bid < num_nonlocals; ++bid) {
+      if (is_fncall_mem(bid))
+        continue;
       expr heap = Pointer(*this, bid, false).isHeapAllocated();
-      mask = mask | expr::mkIf(heap && may_free && !is_fncall_mem(bid) &&
-                                 st.frees_block.extract(bid, bid) == 1,
-                               zero,
-                               one << expr::mkUInt(bid, one));
+      can_free = can_free | expr::mkIf(heap && may_free,
+                                       one << expr::mkUInt(bid, one), zero);
     }
+    expr mask = ~(st.frees_block & can_free);
 
     // functions can free an object, but cannot bring a dead one back to live
     non_local_block_liveness
