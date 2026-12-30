@@ -1145,8 +1145,9 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
       decl_access.add(decl.attrs.mem, cmp);
 
       for (auto &ptr : ptr_inputs) {
-        if (decl.inputs.size() != ret_args.size() ||
-            (decl.is_varargs && ptr.idx < decl.inputs.size()))
+        // variadic arguments don't have attributes in the declaration
+        if (decl.is_varargs ? ptr.idx >= decl.inputs.size()
+                            : decl.inputs.size() != ret_args.size())
           continue;
         auto &attrs = decl.inputs[ptr.idx].second;
         ptr.byval   = expr::mkIf(cmp, expr::mkUInt(attrs.blockSize, 64),

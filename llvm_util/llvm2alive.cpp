@@ -437,6 +437,8 @@ public:
 
       if (!register_fn_decl(fn_decl, &args))
         return error(i);
+    } else if (i.getFunctionType()->isVarArg()) {
+      vararg_idx = i.getFunctionType()->getNumParams();
     }
 
     FnAttrs attrs;
