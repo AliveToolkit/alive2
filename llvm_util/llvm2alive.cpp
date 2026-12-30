@@ -5,6 +5,7 @@
 #include "ir/x86_intrinsics.h"
 #include "llvm_util/known_fns.h"
 #include "llvm_util/utils.h"
+#include "util/config.h"
 #include "util/sort.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
@@ -2122,6 +2123,31 @@ public:
   }
 
 
+  bool dependsOnVScale() const {
+    if (f.getReturnType()->isScalableTy() ||
+        ranges::any_of(f.args(),
+                       [](auto &a) { return a.getType()->isScalableTy(); }))
+      return true;
+
+    for (auto &bb : f) {
+      for (auto &i : bb) {
+        if (i.getType()->isScalableTy() ||
+            ranges::any_of(i.operand_values(), [](auto *op) {
+              return op->getType()->isScalableTy(); }))
+          return true;
+
+        if (auto *gep = dyn_cast<llvm::GetElementPtrInst>(&i))
+          if (gep->getSourceElementType()->isScalableTy())
+            return true;
+
+        if (auto *call = dyn_cast<llvm::IntrinsicInst>(&i))
+          if (call->getIntrinsicID() == llvm::Intrinsic::vscale)
+            return true;
+      }
+    }
+    return false;
+  }
+
   optional<Function> run() {
     hit_limits = false;
     constexpr_idx = 0;
@@ -2135,6 +2161,18 @@ public:
         f.getInstructionCount() > 10000) {
       *out << "ERROR: Function is too large\n";
       return {};
+    }
+
+    // Scalable vectors are only checked for a single value of vscale
+    if (auto attr = f.getFnAttribute(llvm::Attribute::VScaleRange);
+        attr.isValid() && dependsOnVScale()) {
+      auto max = attr.getVScaleRangeMax();
+      if (config::vscale_value < attr.getVScaleRangeMin() ||
+          (max && config::vscale_value > *max)) {
+        *out << "ERROR: Unsupported vscale_range: doesn't include vscale="
+             << config::vscale_value << '\n';
+        return {};
+      }
     }
 
     auto type = llvm_type2alive(f.getReturnType());
