@@ -972,7 +972,8 @@ expr State::FnCallInput::refinedBy(
   const Memory &m2, const SMTMemoryAccess &memaccess2, bool noret2,
   bool willret2) const {
 
-  if (!fncall_ranges.overlaps(callee, memaccess2, fncall_ranges2))
+  // Use the attributes of src's call, as they are at least as strong as tgt's
+  if (!fncall_ranges.overlaps(callee, memaccess, fncall_ranges2))
     return false;
 
   // we can remove attributes, but not add new ones
@@ -1033,7 +1034,7 @@ expr State::FnCallInput::refinedBy(
       restrict_ptrs2 = &dummy2;
     }
     bool read_inaccess
-      = !memaccess2.canRead(MemoryAccess::Inaccessible).isFalse();
+      = !memaccess.canRead(MemoryAccess::Inaccessible).isFalse();
     auto data = m.refined(m2, true, restrict_ptrs, restrict_ptrs2,
                           read_inaccess);
     refines.add(get<0>(data));

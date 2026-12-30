@@ -1978,11 +1978,11 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
         expr::mkFreshVar("blk_val", mk_block_val_array(i)));
     }
     st.writes_block = expr::mkFreshVar("writes_block", st.writes_block);
-    // tgt's call may have weaker attributes
-    if (access.canWrite(MemoryAccess::Inaccessible).isFalse()) {
-      // clear bit 0 (inaccessible memory)
-      st.writes_block = st.writes_block & expr::mkInt(-2, st.writes_block);
-    }
+    // tgt's call may have weaker attributes, but it still can't write to
+    // inaccessible memory if src's doesn't. Clear bit 0 (inaccessible memory).
+    st.writes_block
+      = mkIf_fold(access.canWrite(MemoryAccess::Inaccessible), st.writes_block,
+                  st.writes_block & expr::mkInt(-2, st.writes_block));
     assert(st.writes_block.bits() == st.non_local_block_val.size());
   }
   else if (!only_write_inaccess.isFalse()) {
