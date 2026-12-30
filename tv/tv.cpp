@@ -482,6 +482,15 @@ const llvm::Module *unwrapModule(llvm::IRUnitRef IR) {
   llvm_unreachable("Unknown IR unit");
 }
 
+// Returns null if the IR unit isn't a function nor part of one.
+const llvm::Function *unwrapFunction(llvm::IRUnitRef IR) {
+  if (auto *F = dyn_cast<llvm::Function>(IR))
+    return F;
+  if (auto *L = dyn_cast<llvm::Loop>(IR))
+    return L->getHeader()->getParent();
+  return nullptr;
+}
+
 // List 'leaf' interprocedural passes only.
 // For example, ModuleInlinerWrapperPass shouldn't be here because it is an
 // interprocedural pass having other passes as children.
@@ -553,6 +562,14 @@ struct TVPass : public llvm::RequiredPassInfoMixin<TVPass> {
 
   static bool dont_verify;
 
+  // What a pass is running on. We can't keep the IR unit itself as the pass may
+  // delete it (e.g., a loop).
+  struct IRUnit {
+    llvm::Module *M = nullptr;
+    llvm::Function *F = nullptr; // null if not a function or loop pass
+  };
+  static vector<IRUnit> running_passes;
+
   // A reference counter for TVPass objects.
   // If this counter reaches zero, finalization should be called.
   // Note that this is necessary for opt + NPM only.
@@ -587,9 +604,11 @@ struct TVPass : public llvm::RequiredPassInfoMixin<TVPass> {
     return llvm::PreservedAnalyses::all();
   }
 
+  // If update_src is true, M is not verified. It becomes the new source.
   template <typename Ty>
   void run(Ty &M,
-           const function<llvm::TargetLibraryInfo*(llvm::Function&)> &get_TLI) {
+           const function<llvm::TargetLibraryInfo*(llvm::Function&)> &get_TLI,
+           bool update_src = false) {
     if (!initialized)
       TVLegacyPass::initialize(M);
 
@@ -650,7 +669,7 @@ struct TVPass : public llvm::RequiredPassInfoMixin<TVPass> {
         return;
 
       TVLegacyPass tv;
-      tv.unsupported_transform = unsupported || check_skip;
+      tv.unsupported_transform = unsupported || check_skip || update_src;
       tv.nop_transform = nop;
 
       tv.TLI_override = &get_TLI;
@@ -664,10 +683,11 @@ string TVPass::batched_pass_begin_name;
 bool TVPass::batch_started = false;
 unsigned TVPass::batched_pass_count = 0;
 bool TVPass::dont_verify = false;
+vector<TVPass::IRUnit> TVPass::running_passes;
 unsigned TVPass::num_instances = 0;
 
 template <typename Ty>
-void runTVPass(Ty &M) {
+void runTVPass(Ty &M, bool update_src = false) {
   static optional<llvm::TargetLibraryInfoImpl> TLIImpl;
   optional<llvm::TargetLibraryInfo> TLI_holder;
 
@@ -678,7 +698,22 @@ void runTVPass(Ty &M) {
   };
 
   TVPass tv;
-  tv.run(M, get_TLI);
+  tv.run(M, get_TLI, update_src);
+}
+
+// Runs TV before/after a pass
+void runTVPass(llvm::StringRef pass, const TVPass::IRUnit &unit,
+               bool update_src) {
+  pass_name = pass.str();
+  if (!unit.M || is_clangtv_done)
+    return;
+
+  if (unit.F) {
+    runTVPass(*unit.F, update_src);
+  } else {
+    saveBitcode(unit.M);
+    runTVPass(*unit.M, update_src);
+  }
 }
 
 struct ClangTVFinalizePass
@@ -766,30 +801,39 @@ llvmGetPassPluginInfo() {
         });
 
       } else {
-        auto fn = [](llvm::StringRef P, llvm::IRUnitRef IR) {
-          pass_name = P.str();
-          if (is_clangtv && !is_clangtv_done) {
-            if (auto *F = dyn_cast<llvm::Function>(IR)) {
-              runTVPass(*const_cast<llvm::Function *>(F));
-            } else if (auto *L = dyn_cast<llvm::Loop>(IR)) {
-              runTVPass(
-                  *const_cast<llvm::Function *>(L->getHeader()->getParent()));
-            } else {
-              auto *M = unwrapModule(IR);
-              saveBitcode(M);
-              runTVPass(*const_cast<llvm::Module*>(M));
-            }
-          }
-        };
         // For non-batched clang tv, manually run TVPass after each pass
         // We also need to run it before everything else as sometimes we have
         // a transformation pass in the beginning of the pipeline
         // This varies per LLVM version!
-        instrument->registerBeforeNonSkippedPassCallback(fn);
+        // The run before a pass only updates the source: the attributes of the
+        // callees may have changed since this function was last processed
+        // (e.g., CVP infers the range of the return value).
+        instrument->registerBeforeNonSkippedPassCallback(
+          [](llvm::StringRef P, llvm::IRUnitRef IR) {
+            auto &unit = TVPass::running_passes.emplace_back();
+            if (is_clangtv && !is_clangtv_done) {
+              unit.M = const_cast<llvm::Module*>(unwrapModule(IR));
+              unit.F = const_cast<llvm::Function*>(unwrapFunction(IR));
+            }
+            runTVPass(P, unit, true);
+        });
+
+        auto after_pass = [](llvm::StringRef P) {
+          assert(!TVPass::running_passes.empty());
+          auto unit = TVPass::running_passes.back();
+          TVPass::running_passes.pop_back();
+          runTVPass(P, unit, false);
+        };
         instrument->registerAfterPassCallback(
-          [fn](llvm::StringRef P, llvm::IRUnitRef IR,
-             const llvm::PreservedAnalyses &PA) {
-            return fn(P, IR);
+          [after_pass](llvm::StringRef P, llvm::IRUnitRef,
+                       const llvm::PreservedAnalyses &) {
+            after_pass(P);
+        });
+        // The pass deleted the loop or the SCC. We can still verify the function
+        // that had the loop, or the functions of the module that still exist.
+        instrument->registerAfterPassInvalidatedCallback(
+          [after_pass](llvm::StringRef P, const llvm::PreservedAnalyses &) {
+            after_pass(P);
         });
       }
     }
