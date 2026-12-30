@@ -5568,6 +5568,8 @@ void VPMask::rauw(const Value &what, Value &with) {
 
 void VPMask::print(ostream &os) const {
   os << getName() << " = vp.mask " << *mask << ", " << *evl;
+  if (evl_oob == PoisonEnabled)
+    os << ", poison_enabled";
 }
 
 StateValue VPMask::toSMT(State &s) const {
@@ -5576,15 +5578,16 @@ StateValue VPMask::toSMT(State &s) const {
   auto vty = getType().getAsAggregateType();
   unsigned n = vty->numElementsConst();
 
-  // evl > n yields poison
-  expr len_np = len.non_poison && len.value.ule(n);
+  expr in_bounds = len.value.ule(n);
 
   vector<StateValue> vals;
   for (unsigned i = 0; i != n; ++i) {
     auto lane = vty->extract(m, i);
     expr enabled = len.value.ugt(i);
+    expr oob_np = evl_oob == PoisonEnabled ? lane.value == 0 : expr(false);
     vals.emplace_back(expr::mkIf(enabled, lane.value, expr::mkUInt(0, 1)),
-                      len_np && enabled.implies(lane.non_poison));
+                      len.non_poison && enabled.implies(lane.non_poison) &&
+                        (in_bounds || oob_np));
   }
   return vty->aggregateVals(vals);
 }
@@ -5598,7 +5601,8 @@ expr VPMask::getTypeConstraints(const Function &f) const {
 }
 
 unique_ptr<Instr> VPMask::dup(Function &f, const string &suffix) const {
-  return make_unique<VPMask>(getType(), getName() + suffix, *mask, *evl);
+  return make_unique<VPMask>(getType(), getName() + suffix, *mask, *evl,
+                             evl_oob);
 }
 
 

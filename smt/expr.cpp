@@ -1685,11 +1685,15 @@ expr expr::cmp_eq(const expr &rhs, bool simplify) const {
   {
     expr a, b;
     if (isAdd(a, b)) {
-      // Pre: a >= 0, b >= 0, rhs u< b
+      if (b.isConst())
+        swap(a, b);
+
+      // Pre: a >= 0, b >= 0, rhs u< a
       // a + b == rhs -> false
-      if (a.isNegative().isFalse() &&
-          b.isNegative().isFalse() &&
-          (rhs.ult(a).isTrue() || rhs.ult(b).isTrue()))
+      int64_t n;
+      uint64_t m;
+      if (a.isInt(n) && n > 0 && rhs.isUInt(m) && m < (uint64_t)n &&
+          b.min_leading_zeros() > 0)
         return false;
     }
 
