@@ -1,6 +1,6 @@
 ; ERROR: Source is more defined than target
 ; CHECK: 0 correct transformations
-; CHECK: 7 incorrect transformations
+; CHECK: 9 incorrect transformations
 
 declare void @f(ptr)
 declare void @f_ro_noret(ptr readonly) noreturn
@@ -95,4 +95,48 @@ define ptr @tgt7() {
   store i8 7, ptr %a
   %r = tail call ptr @reserve(i64 16, ptr %a)
   ret ptr %r
+}
+
+define void @src8(i1 %c) {
+  %a = alloca i8
+  br i1 %c, label %t, label %e
+t:
+  call void @f(ptr %a) memory(readwrite, argmem: none)
+  ret void
+e:
+  call void @f(ptr %a)
+  ret void
+}
+
+define void @tgt8(i1 %c) {
+  %a = alloca i8
+  br i1 %c, label %t, label %e
+t:
+  call void @f(ptr %a) memory(readwrite, argmem: none)
+  ret void
+e:
+  tail call void @f(ptr %a)
+  ret void
+}
+
+define void @src9(i1 %c) {
+  %a = alloca i8
+  br i1 %c, label %t, label %e
+t:
+  call void @f(ptr writeonly %a) memory(inaccessiblemem: read)
+  ret void
+e:
+  call void @f(ptr writeonly %a)
+  ret void
+}
+
+define void @tgt9(i1 %c) {
+  %a = alloca i8
+  br i1 %c, label %t, label %e
+t:
+  call void @f(ptr writeonly %a) memory(inaccessiblemem: read)
+  ret void
+e:
+  tail call void @f(ptr writeonly %a)
+  ret void
 }

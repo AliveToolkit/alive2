@@ -1937,17 +1937,15 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
     st.writes_block = expr::mkUInt(0, num_blocks);
   }
 
-  if (num_ptr_args)
+  if (num_ptr_args) {
     st.reads_args
-      = access.canRead(MemoryAccess::Args).isFalse()
-          ? expr::mkUInt(0, num_ptr_args)
-          : expr::mkFreshVar("reads_args", expr::mkUInt(0, num_ptr_args));
-
-  if (access.canWriteSomething().isFalse()) {
-    if (num_ptr_args)
-      st.writes_args = expr::mkUInt(0, num_ptr_args);
-    return st;
+      = expr::mkFreshVar("reads_args", expr::mkUInt(0, num_ptr_args));
+    st.writes_args
+      = expr::mkFreshVar("writes_args", expr::mkUInt(0, num_ptr_args));
   }
+
+  if (access.canWriteSomething().isFalse())
+    return st;
 
   if (!access.canWrite(MemoryAccess::Other).isFalse())
     st.non_local_sizes.resize(num_nonlocals_src, expr::mkUInt(0, bits_size_t));
@@ -1989,12 +1987,6 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
     else
       st.writes_block = std::move(var);
   }
-
-  if (num_ptr_args)
-    st.writes_args
-      = access.canWrite(MemoryAccess::Args).isFalse()
-          ? expr::mkUInt(0, num_ptr_args)
-          : expr::mkFreshVar("writes_args", expr::mkUInt(0, num_ptr_args));
 
   if (num_nonlocals_src && !nofree) {
     auto may_free = access.canAccess(MemoryAccess::Other) ||
