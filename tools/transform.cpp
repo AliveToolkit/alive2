@@ -1185,7 +1185,6 @@ static void calculateAndInitConstants(Transform &t) {
   has_ptr_arg = false;
   has_initializes_attr = false;
 
-  set<string> inaccessiblememonly_fns;
   num_inaccessiblememonly_fns = 0;
 
   // Minimum access size (in bytes)
@@ -1265,24 +1264,22 @@ static void calculateAndInitConstants(Transform &t) {
         has_fncall |= true;
         auto &attrs = call->getAttributes();
         if (!attrs.isAlloc()) {
-          auto count_fn = [&](bool indirect) {
-            if (inaccessiblememonly_fns.emplace(call->getMangledName(indirect))
-                  .second)
-              ++num_inaccessiblememonly_fns;
-          };
-          if (attrs.mem.canOnlyWrite(MemoryAccess::Inaccessible)) {
-            count_fn(call->isIndirect());
-          } else {
-            if (attrs.mem.canOnlyRead(MemoryAccess::Inaccessible))
-              count_fn(call->isIndirect());
-            has_write_fncall |= attrs.mem.canWriteSomething();
-          }
-          if (!call->isIndirect() && fn->getGlobalVar(call->getFnName()))
-            count_fn(true);
+          auto &mem = attrs.mem;
+          if (!mem.canOnlyWrite(MemoryAccess::Inaccessible))
+            has_write_fncall |= mem.canWriteSomething();
+
+          // Accesses to inaccessible memory are already tracked by the fn call
+          // block if all functions that do them can also access other memory
+          if ((mem.canRead(MemoryAccess::Inaccessible) &&
+               !mem.canRead(MemoryAccess::Other)) ||
+              (mem.canWrite(MemoryAccess::Inaccessible) &&
+               !mem.canWrite(MemoryAccess::Other)) ||
+              (!call->isIndirect() && fn->getGlobalVar(call->getFnName())))
+            num_inaccessiblememonly_fns = 1;
         }
         if (call->isIndirect()) {
           has_indirect_fncalls = true;
-          num_inaccessiblememonly_fns += is_src;
+          num_inaccessiblememonly_fns = 1;
         }
       }
 
