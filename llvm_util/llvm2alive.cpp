@@ -510,6 +510,10 @@ public:
       call->addArg(*arg, std::move(pattr));
     }
 
+    // The call may be replaced with one to a vector variant of the function.
+    // We don't know the relationship between the two functions.
+    approx |= i.hasFnAttr("vector-function-abi-variant");
+
     call->setApproximated(approx);
     call->setTailCallSite(parse_fn_tailcall(i));
 
