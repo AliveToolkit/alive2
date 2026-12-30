@@ -5544,8 +5544,8 @@ unique_ptr<Instr> VectorSplice::dup(Function &f, const string &suffix) const {
 }
 
 
-// Returns the first lane of vec that a subvector operation at index idx
-// accesses, or nullopt if any of the accessed lanes is out of bounds.
+// return the first lane that a subvector operation at idx accesses,
+// or nullopt if out of bounds
 static optional<unsigned>
 subvector_start(const Type &vec, const Type &subvec, uint64_t idx) {
   uint64_t n = vec.getAsAggregateType()->numElementsConst();
@@ -5553,7 +5553,7 @@ subvector_start(const Type &vec, const Type &subvec, uint64_t idx) {
   auto *sub_vty = dynamic_cast<const VectorType*>(&subvec);
   uint64_t scale = sub_vty && sub_vty->isScalable() ? config::vscale_value : 1;
 
-  // written this way to avoid overflow, as idx may be arbitrarily large
+  // avoid overflow: idx could be large
   if (sub_n > n || idx > (n - sub_n) / scale)
     return {};
   return idx * scale;
@@ -5570,7 +5570,6 @@ vector<Value*> VectorExtract::operands() const {
 }
 
 bool VectorExtract::propagatesPoison() const {
-  // lane poison does not propagate to all lanes
   return false;
 }
 
@@ -5618,7 +5617,6 @@ vector<Value*> VectorInsert::operands() const {
 }
 
 bool VectorInsert::propagatesPoison() const {
-  // lane poison does not propagate to all lanes
   return false;
 }
 

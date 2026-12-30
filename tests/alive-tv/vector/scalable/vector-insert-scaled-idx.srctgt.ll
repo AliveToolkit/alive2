@@ -1,6 +1,8 @@
 ; TEST-ARGS: --single-vscale=2
+
 ; both indices are multiplied by vscale, since the subvectors are scalable, so
 ; this splits %v into halves and puts it back together
+
 define <vscale x 4 x i32> @src(<vscale x 4 x i32> %v) {
   ret <vscale x 4 x i32> %v
 }

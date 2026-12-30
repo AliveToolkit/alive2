@@ -1,5 +1,5 @@
 ; TEST-ARGS: --single-vscale=2
-; the index isn't multiplied by vscale, since the subvector is fixed-length
+
 define <vscale x 4 x i32> @src(<vscale x 4 x i32> %v, <2 x i32> %s) {
   %s0 = extractelement <2 x i32> %s, i64 0
   %s1 = extractelement <2 x i32> %s, i64 1

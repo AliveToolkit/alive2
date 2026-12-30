@@ -1,5 +1,5 @@
 ; TEST-ARGS: --single-vscale=2
-; the index isn't multiplied by vscale, since the result is fixed-length
+
 define <2 x i32> @src(<vscale x 4 x i32> %v) {
   %e0 = extractelement <vscale x 4 x i32> %v, i64 2
   %e1 = extractelement <vscale x 4 x i32> %v, i64 3
