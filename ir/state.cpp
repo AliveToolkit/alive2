@@ -1547,6 +1547,15 @@ bool State::isGVUsed(unsigned bid) const {
   return used_glbvars->count(bid);
 }
 
+unsigned State::getAllocFamily(const string &name) {
+  if (name.empty())
+    return 0;
+  unsigned id = alloc_families.try_emplace(name, alloc_families.size() + 1)
+                  .first->second;
+  ENSURE(id < (1u << Pointer::bits_alloc_family));
+  return id;
+}
+
 void State::syncSEdataWithSrc(State &src) {
   assert(glbvar_bids.empty());
   assert(src.isSource() && !isSource());
@@ -1554,6 +1563,7 @@ void State::syncSEdataWithSrc(State &src) {
   for (auto &[gv_name, data] : glbvar_bids) {
     data.second = false;
   }
+  alloc_families = src.alloc_families;
   fn_call_data = std::move(src.fn_call_data);
   memory.syncWithSrc(src.returnMemory());
 

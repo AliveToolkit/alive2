@@ -831,6 +831,12 @@ expr Pointer::getAllocType() const {
                    expr::mkUInt(0, 3));
 }
 
+expr Pointer::getAllocFamily() const {
+  // The family of non-local blocks can't change
+  return getValue("blk_family", m.local_blk_family, {},
+                  expr::mkUInt(0, bits_alloc_family));
+}
+
 expr Pointer::isStackAllocated(bool simplify) const {
   // 1) if a stack object is returned by a callee it's UB
   // 2) if a stack object is given as argument by the caller, we can upgrade it
@@ -849,6 +855,12 @@ expr Pointer::isGrowableAlloc() const {
   return getAllocType() == GROWABLE;
 }
 
+// The alloc-family is observable by the function that frees the block
+static expr same_alloc_type(const Pointer &p1, const Pointer &p2) {
+  return p1.getAllocType() == p2.getAllocType() &&
+         p1.getAllocFamily() == p2.getAllocFamily();
+}
+
 static expr at_least_same_offseting(const Pointer &p1, const Pointer &p2,
                                     bool any_stack) {
   expr size  = p1.blockSizeOffsetT();
@@ -857,7 +869,7 @@ static expr at_least_same_offseting(const Pointer &p1, const Pointer &p2,
   expr off2  = p2.getOffsetSizet();
   return
     expr::mkIf(p1.isHeapAllocated(),
-               p1.getAllocType() == p2.getAllocType() &&
+               same_alloc_type(p1, p2) &&
                  off == off2 && size == size2,
 
                any_stack
@@ -880,7 +892,7 @@ expr Pointer::refined(const Pointer &other) const {
 
   // This refers to a block that was malloc'ed within the function
   expr local = d2 && p2l.isLocal(false);
-  local &= p1l.getAllocType() == p2l.getAllocType();
+  local &= same_alloc_type(p1l, p2l);
   if (is_asm) {
     local &= at_least_same_offseting(p1l, p2l, true);
   } else {

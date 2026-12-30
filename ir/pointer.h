@@ -151,6 +151,10 @@ public:
     NUM_ALLOC_TYPES
   };
   smt::expr getAllocType() const;
+
+  static constexpr unsigned bits_alloc_family = 8;
+  // Id of the alloc-family of a heap block; 0 if none. See State::getAllocFamily
+  smt::expr getAllocFamily() const;
   smt::expr isStackAllocated(bool simplify = true) const;
   smt::expr isHeapAllocated() const;
   smt::expr isGrowableAlloc() const;

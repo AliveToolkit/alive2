@@ -1541,6 +1541,7 @@ Memory Memory::dupNoRead() const {
   ret.local_blk_align = local_blk_align;
   ret.local_blk_size = local_blk_size;
   ret.local_blk_kind = local_blk_kind;
+  ret.local_blk_family = local_blk_family;
   return ret;
 }
 
@@ -1746,6 +1747,7 @@ Memory::FnRetData Memory::FnRetData::mkIf(const expr &cond, const FnRetData &a,
                                           const FnRetData &b) {
   return { expr::mkIf(cond, a.size, b.size),
            expr::mkIf(cond, a.align, b.align),
+           expr::mkIf(cond, a.family, b.family),
            expr::mkIf(cond, a.var, b.var) };
 }
 
@@ -1766,6 +1768,10 @@ Memory::mkFnRet(const char *name0, const vector<PtrInput> &ptr_inputs,
     expr align = data ? data->align
                       : expr::mkFreshVar((name + "#align").c_str(),
                                          expr::mkUInt(0, bitsAlignmentInfo()));
+    expr family
+      = data ? data->family
+             : expr::mkFreshVar((name + "#family").c_str(),
+                                expr::mkUInt(0, Pointer::bits_alloc_family));
 
     expr var
       = data ? data->var
@@ -1788,9 +1794,11 @@ Memory::mkFnRet(const char *name0, const vector<PtrInput> &ptr_inputs,
 
     static_assert((Pointer::MALLOC & 2) == 2 && (Pointer::CXX_NEW & 2) == 2);
     local_blk_kind.add(short_bid, expr::mkUInt(1, 2).concat(alloc_ty));
+    local_blk_family.add(short_bid, expr(family));
 
     return { expr::mkIf(is_null, Pointer::mkNullPointer(*this)(), ptr()),
-             { std::move(size), std::move(align), std::move(var) } };
+             { std::move(size), std::move(align), std::move(family),
+               std::move(var) } };
   }
 
   bool has_local = hasEscapedLocals();
@@ -2196,7 +2204,8 @@ void Memory::mkLocalDisjAddrAxioms(const expr &allocated, const expr &short_bid,
 pair<expr, expr>
 Memory::alloc(const expr *size, uint64_t align, BlockKind blockKind,
               const expr &precond, const expr &nonnull,
-              optional<unsigned> bidopt, unsigned *bid_out, bool is_function) {
+              optional<unsigned> bidopt, unsigned *bid_out, bool is_function,
+              unsigned family) {
   assert(!memory_unused());
 
   // Produce a local block if blockKind is heap or stack.
@@ -2274,6 +2283,9 @@ Memory::alloc(const expr *size, uint64_t align, BlockKind blockKind,
     .add(short_bid, std::move(align_expr));
   (is_local ? local_blk_kind : non_local_blk_kind)
     .add(short_bid, expr::mkUInt(alloc_ty, 3));
+  if (is_local)
+    local_blk_family.add(short_bid,
+                         expr::mkUInt(family, Pointer::bits_alloc_family));
 
   if (Pointer(*this, bid, is_local).isBlkSingleByte()) {
     if (is_local)
@@ -3138,6 +3150,7 @@ Memory Memory::mkIf(const expr &cond, Memory &&then, Memory &&els) {
   ret.local_blk_size.add(els.local_blk_size);
   ret.local_blk_align.add(els.local_blk_align);
   ret.local_blk_kind.add(els.local_blk_kind);
+  ret.local_blk_family.add(els.local_blk_family);
   ret.non_local_blk_size
     = FunctionExpr::mkIf(cond, then.non_local_blk_size, els.non_local_blk_size);
   ret.non_local_blk_align.add(els.non_local_blk_align);

@@ -2929,10 +2929,10 @@ StateValue FnCall::toSMT(State &s) const {
     auto [size, np_size] = attrs.computeAllocSize(s, args);
     expr nonnull = attrs.isNonNull() ? expr(true)
                                      : expr::mkBoolVar("malloc_never_fails");
-    // FIXME: alloc-family below
     // FIXME: take allocalign into account
     auto [p_new, allocated]
-      = m.alloc(&size, getAlign(), Memory::MALLOC, np_size, nonnull);
+      = m.alloc(&size, getAlign(), Memory::MALLOC, np_size, nonnull, nullopt,
+                nullptr, false, s.getAllocFamily(attrs.allocfamily));
 
     // pointer must be null if:
     // 1) alignment is not a power of 2
@@ -2994,8 +2994,29 @@ StateValue FnCall::toSMT(State &s) const {
         s.addGuardableUB(ptr.isNull() || ptr.isLocal());
       }
     }
-    assert(isVoid());
-    return {};
+    if (isVoid())
+      return {};
+
+    // LangRef: must return 0 when freeing memory returned by an alloc function
+    // of the same family. The result is unspecified otherwise.
+    // TODO: the unspecified result may depend on more than just the arguments
+    assert(getType().isIntType());
+    expr same_family = Pointer(m, allocptr).getAllocFamily() ==
+                         s.getAllocFamily(attrs.allocfamily);
+
+    vector<expr> uf_args;
+    for (auto &[arg, flags] : args) {
+      auto &v = s[*arg];
+      uf_args.emplace_back(v.value);
+      uf_args.emplace_back(v.non_poison);
+    }
+
+    expr zero = expr::mkUInt(0, getType().bits());
+    return pack_return(s, getType(),
+                       { expr::mkIf(same_family, zero,
+                                    expr::mkUF(fnName + "#ret", uf_args, zero)),
+                         expr::mkUF(fnName + "#ret_np", uf_args, true) },
+                       attrs, args);
   }
 
   auto ret = s.addFnCall(getMangledName(ptr != nullptr), std::move(inputs),
