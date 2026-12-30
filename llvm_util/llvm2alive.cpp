@@ -1970,7 +1970,8 @@ public:
     };
   }
 
-  static void handleFnAttrs(const llvm::AttributeSet &aset, FnAttrs &attrs) {
+  static void handleFnAttrs(const llvm::AttributeSet &aset, FnAttrs &attrs,
+                            const llvm::Type *ret_ty) {
     for (const llvm::Attribute &llvmattr : aset) {
       if (llvmattr.isStringAttribute()) {
         auto str = llvmattr.getKindAsString();
@@ -1990,6 +1991,10 @@ public:
         break;
 
       case llvm::Attribute::AllocSize: {
+        // TODO: support functions that return a pointer within an aggregate,
+        // e.g., __size_returning_new
+        if (!ret_ty->isPointerTy())
+          break;
         attrs.set(FnAttrs::AllocSize);
         auto args = llvmattr.getAllocSizeArgs();
         attrs.allocsize_0 = args.first;
@@ -2068,7 +2073,7 @@ public:
     auto ret = llvm::AttributeList::ReturnIndex;
     auto fnidx = llvm::AttributeList::FunctionIndex;
     handleRetAttrs(attrs_fndef.getAttributes(ret), attrs);
-    handleFnAttrs(attrs_fndef.getAttributes(fnidx), attrs);
+    handleFnAttrs(attrs_fndef.getAttributes(fnidx), attrs, fn->getReturnType());
     attrs.mem.setFullAccess();
     attrs.mem &= handleMemAttrs(fn->getMemoryEffects());
     attrs.inferImpliedAttributes();
@@ -2084,7 +2089,7 @@ public:
     auto ret = llvm::AttributeList::ReturnIndex;
     auto fnidx = llvm::AttributeList::FunctionIndex;
     handleRetAttrs(attrs_callsite.getAttributes(ret), attrs);
-    handleFnAttrs(attrs_callsite.getAttributes(fnidx), attrs);
+    handleFnAttrs(attrs_callsite.getAttributes(fnidx), attrs, i.getType());
     attrs.mem &= handleMemAttrs(i.getMemoryEffects());
     attrs.inferImpliedAttributes();
   }
@@ -2192,7 +2197,7 @@ public:
     const auto &ridx = llvm::AttributeList::ReturnIndex;
     const auto &fnidx = llvm::AttributeList::FunctionIndex;
     handleRetAttrs(attrlist.getAttributes(ridx), attrs);
-    handleFnAttrs(attrlist.getAttributes(fnidx), attrs);
+    handleFnAttrs(attrlist.getAttributes(fnidx), attrs, f.getReturnType());
     attrs.mem = handleMemAttrs(f.getMemoryEffects());
     attrs.inferImpliedAttributes();
 
