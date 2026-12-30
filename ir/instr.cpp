@@ -2894,7 +2894,7 @@ StateValue FnCall::toSMT(State &s) const {
     }
 
     unpack_inputs(s, *arg, arg->getType(), flags, std::move(sv), std::move(sv2),
-                  inputs, ptr_inputs, i);
+                  inputs, ptr_inputs, i++);
   }
 
   // Callee must return if caller must return
