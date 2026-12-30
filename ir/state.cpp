@@ -1297,15 +1297,22 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
             memory.mkCallState(name, attrs.has(FnAttrs::NoFree),
                                I->first.args_ptr.size(), memaccess),
             std::move(ret_data) };
+    }
 
-      // add equality constraints between source's function calls
-      for (auto II = calls_fn.begin(), E = calls_fn.end(); II != E; ++II) {
-        if (II == I)
-          continue;
-        auto in_eq = I->first.refines(II->first);
-        if (!in_eq.isFalse())
-          fn_call_pre &= in_eq.implies(I->second.refines(II->second, out_type));
-      }
+    // add equality constraints between source's function calls
+    for (auto II = calls_fn.begin(), E = calls_fn.end(); II != E; ++II) {
+      // The output of a call satisfies its memory attributes by construction.
+      // If they differ from those of the other call, the outputs are only
+      // related if this call is executed. Otherwise, we would assume that the
+      // function satisfies attributes of calls that aren't executed.
+      bool same_access = memaccess == II->first.memaccess;
+      if (II == I || (!inserted && same_access))
+        continue;
+      auto in_eq = I->first.refines(II->first);
+      if (!same_access)
+        in_eq &= domain.path;
+      if (!in_eq.isFalse())
+        fn_call_pre &= in_eq.implies(I->second.refines(II->second, out_type));
     }
 
     addUB(I->second.ub);
