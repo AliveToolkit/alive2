@@ -535,6 +535,8 @@ public:
     if (!ptr || !val || !bytes)
       return error(i);
 
+    handleIntrinsicArgAttrs(i, {&ptr, &val, &bytes});
+
     return make_unique<Memset>(*ptr, *val, *bytes,
                                i.getDestAlign().valueOrOne().value(),
                                parse_fn_tailcall(i));
@@ -547,6 +549,8 @@ public:
     // TODO: add isvolatile
     if (!dst || !src || !bytes)
       return error(i);
+
+    handleIntrinsicArgAttrs(i, {&dst, &src, &bytes});
 
     return make_unique<Memcpy>(*dst, *src, *bytes,
                                i.getDestAlign().valueOrOne().value(),
