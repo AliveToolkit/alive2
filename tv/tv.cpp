@@ -730,6 +730,13 @@ struct ClangTVFinalizePass
     }
     return llvm::PreservedAnalyses::all();
   }
+
+  // opt checks that the output of -print-pipeline-passes can be parsed
+  void printPipeline(
+      llvm::raw_ostream &os,
+      llvm::function_ref<llvm::StringRef(llvm::StringRef)>) const {
+    os << "tv-finalize";
+  }
 };
 
 // Entry point for this plugin
@@ -743,6 +750,11 @@ llvmGetPassPluginInfo() {
           [](llvm::StringRef Name,
              llvm::ModulePassManager &MPM,
              llvm::ArrayRef<llvm::PassBuilder::PipelineElement>) {
+          if (Name == "tv-finalize") {
+            MPM.addPass(ClangTVFinalizePass());
+            return true;
+          }
+
           if (Name != "tv")
             return false;
 
