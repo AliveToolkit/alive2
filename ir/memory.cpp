@@ -1432,13 +1432,14 @@ static expr mk_liveness_array() {
   return expr::mkInt(-1, num_nonlocals);
 }
 
-void Memory::mkNonlocalValAxioms(const expr &block) const {
+void Memory::mkNonlocalValAxioms(const expr &block,
+                                 bool is_initial_mem) const {
   expr offset = expr::mkQVar(0, Pointer::bitsShortOffset());
   const char *name = "#axoff";
   TypedByte byte(Byte(*this, ::raw_load(block, offset)), DATA_ANY);
 
   // Users may request the initial memory to be non-poisonous
-  if ((config::disable_poison_input && state->isSource()) &&
+  if (is_initial_mem && config::disable_poison_input && state->isSource() &&
       (does_int_mem_access() || does_ptr_mem_access())) {
     state->addAxiom(expr::mkForAll(1, &offset, &name, !byte.isPoison()));
   }
@@ -1466,6 +1467,13 @@ void Memory::mkNonlocalValAxioms(const expr &block) const {
     }
   }
   bid_cond &= bid.ule(upperbid);
+
+  if (is_initial_mem) {
+    // initial memory cannot contain a pointer to a byval block
+    for (auto [byval_bid, is_const] : byval_blks) {
+      bid_cond &= bid != byval_bid;
+    }
+  }
 
   // require every padding bit is zero
   expr log_cond = !loadedptr.isLocal(false) && bid_cond &&
@@ -1550,10 +1558,10 @@ void Memory::mkAxioms(const Memory &tgt) const {
   if (memory_unused())
     return;
 
-  // Non-local blocks cannot initially contain pointers to local blocks
-  // and no-capture pointers.
+  // Non-local blocks cannot initially contain pointers to local blocks,
+  // byval blocks, or no-capture pointers.
   for (unsigned i = skip_null(), e = numNonlocals(); i != e; ++i) {
-    mkNonlocalValAxioms(mk_block_val_array(i));
+    mkNonlocalValAxioms(mk_block_val_array(i), true);
   }
 
   auto skip_bid = [&](unsigned bid) {
@@ -2015,7 +2023,7 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
   }
 
   for (auto &block : st.non_local_block_val) {
-    mkNonlocalValAxioms(block);
+    mkNonlocalValAxioms(block, false);
   }
 
   return st;

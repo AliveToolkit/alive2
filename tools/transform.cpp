@@ -1368,7 +1368,7 @@ static void calculateAndInitConstants(Transform &t) {
   // check if null block is needed
   // Global variables cannot be null pointers
   has_null_block = num_null_ptrinputs > 0 || has_null_pointer ||
-                   does_ptr_load || has_fncall || has_int2ptr;
+                   does_ptr_load || does_ptr_store || has_fncall || has_int2ptr;
 
   num_nonlocals_src = num_globals_src + num_ptrinputs + num_nonlocals_inst_src +
                       num_inaccessiblememonly_fns + has_null_block;
