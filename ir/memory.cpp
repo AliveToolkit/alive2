@@ -2100,13 +2100,19 @@ void Memory::setState(const Memory::CallState &st,
       if (!modifies.isFalse()) {
         non_local_block_val[bid].type = DATA_ANY;
 
-        // We can only forget previous stores if they are surely overwritten, or
-        // if they were already checked as part of the refinement of the call's
-        // input memory. The latter compares all blocks only if the function can
-        // read any memory.
-        if (modifies.isTrue() ||
-            access.canRead(MemoryAccess::Other).isTrue()) {
-          auto &stores = stored_pointers[bid];
+        auto &stores = stored_pointers[bid];
+        if (!access.canWrite(MemoryAccess::Other).isTrue()) {
+          // The fn call block doesn't track writes done only through arguments,
+          // so a missing call in tgt would go unnoticed. Check the whole block.
+          stores.first.clear();
+          stores.second = true;
+        } else if (modifies.isTrue() ||
+                   access.canRead(MemoryAccess::Other).isTrue()) {
+          // We can only forget previous stores if they are surely overwritten,
+          // or if they were already checked as part of the refinement of the
+          // call's input memory. The latter compares all blocks only if the
+          // function can read any memory. If tgt doesn't have a matching call,
+          // the fn call block won't match.
           stores.first.clear();
           stores.second = false;
         }
