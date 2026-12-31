@@ -17,8 +17,6 @@ extern unsigned num_globals_src;
 
 extern unsigned num_ptrinputs;
 
-extern unsigned num_inaccessiblememonly_fns;
-
 /// Number of non-constant globals introduced in tgt
 extern unsigned num_extra_nonconst_tgt;
 
@@ -56,6 +54,9 @@ extern unsigned memcmp_unroll_cnt;
 
 extern bool little_endian;
 
+/// Whether FP operations may return NaNs with a target-specific payload
+extern bool has_target_nans;
+
 /// Whether pointer addresses are observed
 extern bool observes_addresses;
 extern bool has_int2ptr;
@@ -67,6 +68,9 @@ extern bool has_fncall;
 
 // has a function call that writes to global memory (not-inaccessible only)
 extern bool has_write_fncall;
+
+/// Whether there is a block for the inaccessible memory accessed by fn calls
+extern bool has_inaccessiblememonly_fns;
 
 /// Whether any function argument (not function call arg) has the attribute
 extern bool has_nocapture;

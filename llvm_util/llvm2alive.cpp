@@ -5,6 +5,7 @@
 #include "ir/x86_intrinsics.h"
 #include "llvm_util/known_fns.h"
 #include "llvm_util/utils.h"
+#include "util/config.h"
 #include "util/sort.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
@@ -21,6 +22,7 @@
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/ModRef.h"
+#include "llvm/TargetParser/Triple.h"
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
@@ -228,14 +230,28 @@ class llvm2alive_ : public llvm::InstVisitor<llvm2alive_, unique_ptr<Instr>> {
     return make_unique<Assume>(*make_intconst(0, 1), Assume::AndNonPoison);
   }
 
-  void addNoundefAssumes(const llvm::CallBase &i,
-                         const std::initializer_list<Value *> &args) {
+  // Encode the attributes of an intrinsic call's argument that constrain its
+  // value: range and noundef. An argument with a range attribute is replaced
+  // by the constrained value.
+  void handleIntrinsicArgAttrs(const llvm::CallBase &i, unsigned idx,
+                               Value *&arg) {
+    bool noundef = i.paramHasAttr(idx, llvm::Attribute::NoUndef);
+    if (noundef)
+      BB->addInstr(make_unique<Assume>(*arg, Assume::WellDefined));
+
+    // LLVM discards attributes written on an intrinsic's declaration, so
+    // only the call site can have a range.
+    auto range = i.getParamAttr(idx, llvm::Attribute::Range);
+    if (range.isValid())
+      arg = handleRangeAttr(range, *arg, noundef);
+  }
+
+  // Arguments are given in call order.
+  void handleIntrinsicArgAttrs(const llvm::CallBase &i,
+                               const std::initializer_list<Value **> &args) {
     unsigned idx = 0;
-    for (auto *arg : args) {
-      if (i.paramHasAttr(idx, llvm::Attribute::NoUndef))
-        BB->addInstr(make_unique<Assume>(*arg, Assume::WellDefined));
-      ++idx;
-    }
+    for (auto **arg : args)
+      handleIntrinsicArgAttrs(i, idx++, *arg);
   }
 
 public:
@@ -407,9 +423,6 @@ public:
         return make_unique<Assume>(*args.at(0), Assume::AndNonPoison);
       }
 
-      if (fn_decl->isVarArg())
-        vararg_idx = fn_decl->arg_size();
-
       // it's UB if there's a mismatch in the number of function arguments
       if (( fn_decl->isVarArg() && i.arg_size() < fn_decl->arg_size()) ||
           (!fn_decl->isVarArg() && i.arg_size() != fn_decl->arg_size())) {
@@ -424,6 +437,11 @@ public:
       if (!register_fn_decl(fn_decl, &args))
         return error(i);
     }
+
+    // Use the type of the call rather than that of the callee. If these don't
+    // match, the call is UB.
+    if (i.getFunctionType()->isVarArg())
+      vararg_idx = i.getFunctionType()->getNumParams();
 
     FnAttrs attrs;
     vector<ParamAttrs> param_attrs;
@@ -493,6 +511,10 @@ public:
       call->addArg(*arg, std::move(pattr));
     }
 
+    // The call may be replaced with one to a vector variant of the function.
+    // We don't know the relationship between the two functions.
+    approx |= i.hasFnAttr("vector-function-abi-variant");
+
     call->setApproximated(approx);
     call->setTailCallSite(parse_fn_tailcall(i));
 
@@ -519,6 +541,8 @@ public:
     if (!ptr || !val || !bytes)
       return error(i);
 
+    handleIntrinsicArgAttrs(i, {&ptr, &val, &bytes});
+
     return make_unique<Memset>(*ptr, *val, *bytes,
                                i.getDestAlign().valueOrOne().value(),
                                parse_fn_tailcall(i));
@@ -531,6 +555,8 @@ public:
     // TODO: add isvolatile
     if (!dst || !src || !bytes)
       return error(i);
+
+    handleIntrinsicArgAttrs(i, {&dst, &src, &bytes});
 
     return make_unique<Memcpy>(*dst, *src, *bytes,
                                i.getDestAlign().valueOrOne().value(),
@@ -666,15 +692,8 @@ public:
 
           for (unsigned i = 0; i < opvty->getElementCount().getKnownMinValue();
                ++i) {
-            llvm::Constant *constofs = nullptr;
-            if (auto cdv = dyn_cast<llvm::ConstantDataVector>(I.getOperand())) {
-              constofs = cdv->getElementAsConstant(i);
-            } else if (auto cv = dyn_cast<llvm::ConstantAggregateZero>(
-                I.getOperand())) {
-              constofs = cv->getSequentialElement();
-            } else {
-              assert(false);
-            }
+            auto *constofs
+              = cast<llvm::Constant>(I.getOperand())->getAggregateElement(i);
             offsets.push_back(llvm::ConstantInt::get(ofs_ty,
                 (uint64_t)gep_struct_ofs(structTy, constofs)));
           }
@@ -690,7 +709,8 @@ public:
       }
 
       auto stride = I.getSequentialElementStride(DL());
-      gep->addIdx(stride.getKnownMinValue(), *op, stride.isScalable());
+      gep->addIdx(stride.getKnownMinValue(), *op,
+                  stride.isScalable() ? get_scalable_type() : nullptr);
     }
     return gep;
   }
@@ -869,7 +889,7 @@ public:
     case llvm::Intrinsic::umulh:
     case llvm::Intrinsic::smulh: {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       BinOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::sadd_with_overflow: op=BinOp::SAdd_Overflow; break;
@@ -912,7 +932,7 @@ public:
     case llvm::Intrinsic::is_constant:
     case llvm::Intrinsic::riscv_orc_b: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       UnaryOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::bitreverse:  op = UnaryOp::BitReverse; break;
@@ -939,7 +959,7 @@ public:
     case llvm::Intrinsic::vector_reduce_umax:
     case llvm::Intrinsic::vector_reduce_umin: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       UnaryReductionOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::vector_reduce_add: op = UnaryReductionOp::Add; break;
@@ -963,7 +983,7 @@ public:
     case llvm::Intrinsic::vector_reduce_fminimumnum:
     case llvm::Intrinsic::vector_reduce_fmaximumnum: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       FpUnaryReductionOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::vector_reduce_fmin:     op = FpUnaryReductionOp::FMin; break;
@@ -992,7 +1012,7 @@ public:
     case llvm::Intrinsic::objectsize:
     {
       PARSE_TRIOP();
-      addNoundefAssumes(i, {a, b, c});
+      handleIntrinsicArgAttrs(i, {&a, &b, &c});
       TernaryOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::fshl:         op = TernaryOp::FShl; break;
@@ -1013,7 +1033,7 @@ public:
     case llvm::Intrinsic::experimental_constrained_fmuladd:
     {
       PARSE_TRIOP();
-      addNoundefAssumes(i, {a, b, c});
+      handleIntrinsicArgAttrs(i, {&a, &b, &c});
       FpTernaryOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::fma:
@@ -1044,7 +1064,7 @@ public:
     case llvm::Intrinsic::experimental_constrained_maximum:
     {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       FpBinOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::copysign:                         op = FpBinOp::CopySign; break;
@@ -1089,7 +1109,7 @@ public:
     case llvm::Intrinsic::experimental_constrained_trunc:
     {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       FpUnaryOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::canonicalize:                       op = FpUnaryOp::Canonicalize; break;
@@ -1120,7 +1140,7 @@ public:
     case llvm::Intrinsic::frexp:
     {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       FpUnaryOpVerticalZip::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::frexp: op = FpUnaryOpVerticalZip::FrExp; break;
@@ -1148,7 +1168,7 @@ public:
     case llvm::Intrinsic::fptosi_sat:
     {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       FpConversionOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::experimental_constrained_sitofp:  op = FpConversionOp::SIntToFP; break;
@@ -1180,7 +1200,7 @@ public:
     case llvm::Intrinsic::experimental_constrained_fcmps:
     {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       auto *fcmp = cast<llvm::ConstrainedFPCmpIntrinsic>(&i);
       auto cond = parse_fcmp_cond(fcmp->getPredicate());
       ret = make_unique<FCmp>(*ty, value_name(i), cond, *a, *b, FastMathFlags(),
@@ -1191,7 +1211,7 @@ public:
     case llvm::Intrinsic::is_fpclass:
     {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       TestOp::Op op;
       switch (i.getIntrinsicID()) {
       case llvm::Intrinsic::is_fpclass: op = TestOp::Is_FPClass; break;
@@ -1204,7 +1224,7 @@ public:
     case llvm::Intrinsic::lifetime_end:
     {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       if (isa<llvm::PoisonValue>(i.getOperand(1)))
         return NOP(i);
       if (i.getIntrinsicID() == llvm::Intrinsic::lifetime_end)
@@ -1236,7 +1256,7 @@ public:
     case llvm::Intrinsic::ptrmask:
     {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       ret = make_unique<PtrMask>(*ty, value_name(i), *a, *b);
       break;
     }
@@ -1258,24 +1278,24 @@ public:
     }
     case llvm::Intrinsic::vastart: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       return make_unique<VaStart>(*val);
     }
     case llvm::Intrinsic::vaend: {
       PARSE_UNOP();
-      addNoundefAssumes(i, {val});
+      handleIntrinsicArgAttrs(i, {&val});
       return make_unique<VaEnd>(*val);
     }
     case llvm::Intrinsic::vacopy: {
       PARSE_BINOP();
-      addNoundefAssumes(i, {a, b});
+      handleIntrinsicArgAttrs(i, {&a, &b});
       return make_unique<VaCopy>(*a, *b);
     }
     case llvm::Intrinsic::vscale: {
       auto ty = llvm_type2alive(i.getType());
       if (!ty)
         return error(i);
-      auto vscale = make_unique<VScaleConst>(*ty);
+      auto vscale = make_unique<VScaleConst>(*ty, *get_scalable_type());
       auto *val = vscale.get();
       alive_fn->addConstant(std::move(vscale));
       ret = make_unique<UnaryOp>(*ty, value_name(i), *val, UnaryOp::Copy);
@@ -1314,15 +1334,14 @@ public:
           return error(i);
         args.emplace_back(a);
       }
-      for (unsigned idx = 0; idx < args.size(); ++idx) {
-        if (i.paramHasAttr(idx, llvm::Attribute::NoUndef))
-          BB->addInstr(make_unique<Assume>(*args[idx], Assume::WellDefined));
-      }
+      for (unsigned idx = 0; idx < args.size(); ++idx)
+        handleIntrinsicArgAttrs(i, idx, args[idx]);
       return make_unique<VectorInterleave>(*ty, value_name(i), std::move(args),
                                            factor, op);
     }
     case llvm::Intrinsic::vector_reverse: {
       PARSE_UNOP();
+      handleIntrinsicArgAttrs(i, {&val});
       ret = make_unique<ShuffleVector>(*ty, value_name(i), *val, *val,
                                        vector<unsigned>(), true);
       break;
@@ -1330,19 +1349,75 @@ public:
     case llvm::Intrinsic::vector_splice_left:
     case llvm::Intrinsic::vector_splice_right: {
       PARSE_TRIOP();
+      handleIntrinsicArgAttrs(i, {&a, &b, &c});
       auto dir = i.getIntrinsicID() == llvm::Intrinsic::vector_splice_left
                    ? VectorSplice::Left : VectorSplice::Right;
       ret = make_unique<VectorSplice>(*ty, value_name(i), *a, *b, *c, dir);
       break;
     }
+    case llvm::Intrinsic::vector_extract: {
+      PARSE_UNOP();
+      handleIntrinsicArgAttrs(i, {&val});
+      auto idx = cast<llvm::ConstantInt>(i.getArgOperand(1))->getZExtValue();
+      ret = make_unique<VectorExtract>(*ty, value_name(i), *val, idx);
+      break;
+    }
+    case llvm::Intrinsic::vector_insert: {
+      PARSE_BINOP();
+      handleIntrinsicArgAttrs(i, {&a, &b});
+      auto idx = cast<llvm::ConstantInt>(i.getArgOperand(2))->getZExtValue();
+      ret = make_unique<VectorInsert>(*ty, value_name(i), *a, *b, idx);
+      break;
+    }
     case llvm::Intrinsic::vp_merge: {
       PARSE_QUADOP();
-      addNoundefAssumes(i, {a, b, c, d});
+      handleIntrinsicArgAttrs(i, {&a, &b, &c, &d});
       auto mask = make_unique<VPMask>(a->getType(), value_name(i) + "#mask",
-                                      *a, *d);
+                                      *a, *d, VPMask::PoisonAll);
       ret = make_unique<Select>(*ty, value_name(i), *mask, *b, *c,
                                 parse_fmath(i));
       BB->addInstr(std::move(mask));
+      break;
+    }
+    case llvm::Intrinsic::vp_sdiv:
+    case llvm::Intrinsic::vp_udiv:
+    case llvm::Intrinsic::vp_srem:
+    case llvm::Intrinsic::vp_urem: {
+      PARSE_QUADOP();
+      handleIntrinsicArgAttrs(i, {&a, &b, &c, &d});
+      BinOp::Op op;
+      switch (i.getIntrinsicID()) {
+      case llvm::Intrinsic::vp_sdiv: op = BinOp::SDiv; break;
+      case llvm::Intrinsic::vp_udiv: op = BinOp::UDiv; break;
+      case llvm::Intrinsic::vp_srem: op = BinOp::SRem; break;
+      case llvm::Intrinsic::vp_urem: op = BinOp::URem; break;
+      default: UNREACHABLE();
+      }
+      // BinOp divides every lane, so give disabled lanes a divisor of 1 to avoid
+      // UB; the final select makes their result poison.
+      auto &one = *get_operand(llvm::ConstantInt::get(i.getType(), 1));
+      auto mask = make_unique<VPMask>(c->getType(), value_name(i) + "#mask",
+                                      *c, *d, VPMask::PoisonEnabled);
+      auto fr = make_unique<Freeze>(c->getType(), value_name(i) + "#fr", *mask);
+      auto rhs = make_unique<Select>(*ty, value_name(i) + "#rhs", *fr, *b,
+                                     one);
+      // For i1, 1 is also -1 and INT_MIN, so signed division by 1 can overflow.
+      // Avoid that by dividing 0 in disabled lanes.
+      unique_ptr<Instr> lhs;
+      if (i.getType()->getScalarSizeInBits() == 1) {
+        auto &zero = *get_operand(llvm::Constant::getNullValue(i.getType()));
+        lhs = make_unique<Select>(*ty, value_name(i) + "#lhs", *fr, *a, zero);
+        a = lhs.get();
+      }
+      auto div = make_unique<BinOp>(*ty, value_name(i) + "#div", *a, *rhs, op);
+      ret = make_unique<Select>(*ty, value_name(i), *fr, *div,
+                                *get_poison(*ty));
+      BB->addInstr(std::move(mask));
+      BB->addInstr(std::move(fr));
+      BB->addInstr(std::move(rhs));
+      if (lhs)
+        BB->addInstr(std::move(lhs));
+      BB->addInstr(std::move(div));
       break;
     }
 
@@ -1364,7 +1439,7 @@ public:
 #undef PROCESS
       {
         PARSE_BINOP();
-        addNoundefAssumes(i, {a, b});
+        handleIntrinsicArgAttrs(i, {&a, &b});
         X86IntrinBinOp::Op op;
         switch (i.getIntrinsicID()) {
 #define PROCESS(NAME, A, B, C, D, E, F)                                        \
@@ -1384,7 +1459,7 @@ public:
 #undef PROCESS
       {
         PARSE_TRIOP();
-        addNoundefAssumes(i, {a, b, c});
+        handleIntrinsicArgAttrs(i, {&a, &b, &c});
         X86IntrinTerOp::Op op;
         switch (i.getIntrinsicID()) {
 #define PROCESS(NAME, A, B, C, D, E, F, G, H)                                  \
@@ -1404,7 +1479,7 @@ public:
 #undef PROCESS
       {
         PARSE_QUADOP();
-        addNoundefAssumes(i, {a, b, c, d});
+        handleIntrinsicArgAttrs(i, {&a, &b, &c, &d});
         X86IntrinQuadOp::Op op;
         switch (i.getIntrinsicID()) {
 #define PROCESS(NAME)                                                          \
@@ -1902,7 +1977,8 @@ public:
     };
   }
 
-  static void handleFnAttrs(const llvm::AttributeSet &aset, FnAttrs &attrs) {
+  static void handleFnAttrs(const llvm::AttributeSet &aset, FnAttrs &attrs,
+                            const llvm::Type *ret_ty) {
     for (const llvm::Attribute &llvmattr : aset) {
       if (llvmattr.isStringAttribute()) {
         auto str = llvmattr.getKindAsString();
@@ -1922,6 +1998,10 @@ public:
         break;
 
       case llvm::Attribute::AllocSize: {
+        // TODO: support functions that return a pointer within an aggregate,
+        // e.g., __size_returning_new
+        if (!ret_ty->isPointerTy())
+          break;
         attrs.set(FnAttrs::AllocSize);
         auto args = llvmattr.getAllocSizeArgs();
         attrs.allocsize_0 = args.first;
@@ -1965,6 +2045,11 @@ public:
         attrs.set(FnAttrs::NullPointerIsValid);
         break;
 
+      case llvm::Attribute::VScaleRange:
+        attrs.vscaleMin = llvmattr.getVScaleRangeMin();
+        attrs.vscaleMax = llvmattr.getVScaleRangeMax().value_or(0);
+        break;
+
       default:
         break;
       }
@@ -2000,7 +2085,7 @@ public:
     auto ret = llvm::AttributeList::ReturnIndex;
     auto fnidx = llvm::AttributeList::FunctionIndex;
     handleRetAttrs(attrs_fndef.getAttributes(ret), attrs);
-    handleFnAttrs(attrs_fndef.getAttributes(fnidx), attrs);
+    handleFnAttrs(attrs_fndef.getAttributes(fnidx), attrs, fn->getReturnType());
     attrs.mem.setFullAccess();
     attrs.mem &= handleMemAttrs(fn->getMemoryEffects());
     attrs.inferImpliedAttributes();
@@ -2016,7 +2101,7 @@ public:
     auto ret = llvm::AttributeList::ReturnIndex;
     auto fnidx = llvm::AttributeList::FunctionIndex;
     handleRetAttrs(attrs_callsite.getAttributes(ret), attrs);
-    handleFnAttrs(attrs_callsite.getAttributes(fnidx), attrs);
+    handleFnAttrs(attrs_callsite.getAttributes(fnidx), attrs, i.getType());
     attrs.mem &= handleMemAttrs(i.getMemoryEffects());
     attrs.inferImpliedAttributes();
   }
@@ -2049,6 +2134,38 @@ public:
   }
 
 
+  // <vscale x 1 x i1>, for the instructions that need to know vscale
+  VectorType* get_scalable_type() const {
+    auto *i1 = llvm::Type::getInt1Ty(f.getContext());
+    return static_cast<VectorType*>(
+      llvm_type2alive(llvm::ScalableVectorType::get(i1, 1)));
+  }
+
+  bool dependsOnVScale() const {
+    if (f.getReturnType()->isScalableTy() ||
+        ranges::any_of(f.args(),
+                       [](auto &a) { return a.getType()->isScalableTy(); }))
+      return true;
+
+    for (auto &bb : f) {
+      for (auto &i : bb) {
+        if (i.getType()->isScalableTy() ||
+            ranges::any_of(i.operand_values(), [](auto *op) {
+              return op->getType()->isScalableTy(); }))
+          return true;
+
+        if (auto *gep = dyn_cast<llvm::GetElementPtrInst>(&i))
+          if (gep->getSourceElementType()->isScalableTy())
+            return true;
+
+        if (auto *call = dyn_cast<llvm::IntrinsicInst>(&i))
+          if (call->getIntrinsicID() == llvm::Intrinsic::vscale)
+            return true;
+      }
+    }
+    return false;
+  }
+
   optional<Function> run() {
     hit_limits = false;
     constexpr_idx = 0;
@@ -2057,6 +2174,12 @@ public:
     metadata_idx = 0;
     range_idx = 0;
 
+    if (DL().getPointerSizeInBits() > 64) {
+      *out << "ERROR: Unsupported pointer size: " << DL().getPointerSizeInBits()
+           << " bits\n";
+      return {};
+    }
+
     // don't even bother if number of BBs or instructions is huge..
     if (distance(f.begin(), f.end()) > 5000 ||
         f.getInstructionCount() > 10000) {
@@ -2064,13 +2187,34 @@ public:
       return {};
     }
 
+    // The vscales to check may be limited through the command line
+    if (auto attr = f.getFnAttribute(llvm::Attribute::VScaleRange);
+        attr.isValid() && dependsOnVScale()) {
+      auto max = attr.getVScaleRangeMax();
+      if ((config::max_vscale &&
+           config::max_vscale < attr.getVScaleRangeMin()) ||
+          (max && config::min_vscale > *max)) {
+        *out << "ERROR: Unsupported vscale_range: doesn't include vscale="
+             << config::min_vscale;
+        if (config::min_vscale != config::max_vscale)
+          *out << ".." << config::max_vscale;
+        *out << '\n';
+        return {};
+      }
+    }
+
     auto type = llvm_type2alive(f.getReturnType());
     if (!type)
       return {};
 
+    // LangRef: the set of extra NaN payloads is empty on x86 and ARM
+    auto &triple = f.getParent()->getTargetTriple();
+    bool has_target_nans = !triple.isX86() && !triple.isARM() &&
+                           !triple.isThumb() && !triple.isAArch64();
+
     Function Fn(*type, f.getName().str(), 8 * DL().getPointerSize(),
                 DL().getIndexSizeInBits(0), DL().isLittleEndian(),
-                f.isVarArg());
+                f.isVarArg(), has_target_nans);
     reset_state(Fn);
 
     alive_fn = &Fn;
@@ -2124,7 +2268,7 @@ public:
     const auto &ridx = llvm::AttributeList::ReturnIndex;
     const auto &fnidx = llvm::AttributeList::FunctionIndex;
     handleRetAttrs(attrlist.getAttributes(ridx), attrs);
-    handleFnAttrs(attrlist.getAttributes(fnidx), attrs);
+    handleFnAttrs(attrlist.getAttributes(fnidx), attrs, f.getReturnType());
     attrs.mem = handleMemAttrs(f.getMemoryEffects());
     attrs.inferImpliedAttributes();
 
@@ -2253,6 +2397,11 @@ public:
         // ok
       } else if (auto *tgt_gv = getGlobalVariable(name)) {
         if (!get_operand(tgt_gv))
+          return {};
+      } else if (auto *tgt_fn = f.getParent()->getFunction(name)) {
+        // registers the declaration as well: its attributes are needed for
+        // indirect calls
+        if (!get_operand(tgt_fn))
           return {};
       } else {
         // import from src

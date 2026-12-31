@@ -382,7 +382,7 @@ static Type& parse_vector_type() {
 
   uint64_t count = elements;
   if (scalable)
-    count *= util::config::vscale_value;
+    count *= util::config::min_vscale;
   if (count == 0 || count > max_vector_elements)
     error("Vector type must have between 1 and " +
           to_string(max_vector_elements) + " elements; got: " +

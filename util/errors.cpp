@@ -33,6 +33,13 @@ void Errors::add(AliveException &&e) {
   add(std::move(e.msg), e.is_unsound);
 }
 
+void Errors::add(Errors &&other) {
+  for (auto &[msg, unsound] : other.errs) {
+    add(string(msg), unsound);
+  }
+  warnings.merge(std::move(other.warnings));
+}
+
 void Errors::addWarning(const char *str) {
   warnings.emplace(str);
 }
@@ -48,6 +55,10 @@ bool Errors::isUnsound() const {
       return true;
   }
   return false;
+}
+
+bool Errors::isTimeout() const {
+  return errs.size() == 1 && errs.begin()->first == "Timeout";
 }
 
 ostream& operator<<(ostream &os, const Errors &errs) {

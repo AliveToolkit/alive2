@@ -33,12 +33,14 @@ public:
   void add(const char *str, bool is_unsound);
   void add(std::string &&str, bool is_unsound);
   void add(AliveException &&e);
+  void add(Errors &&other);
   void addWarning(const char *str);
 
   void clear();
 
   explicit operator bool() const { return !errs.empty(); }
   bool isUnsound() const;
+  bool isTimeout() const;
   bool hasWarnings() const { return !warnings.empty(); }
 
   friend std::ostream& operator<<(std::ostream &os, const Errors &e);

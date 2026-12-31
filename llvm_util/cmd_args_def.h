@@ -27,12 +27,27 @@ config::quiet = opt_quiet;
 config::max_offset_bits = opt_max_offset_in_bits;
 config::max_sizet_bits  = opt_max_sizet_in_bits;
 
-if (!std::has_single_bit(unsigned(opt_single_vscale))) {
-  cerr << "Alive2: " LLVM_ARGS_PREFIX
-          "single-vscale must be a positive power of two!" << endl;
+auto check_vscale = [](unsigned vscale, const char *name) {
+  if (vscale > 32768 || !std::has_single_bit(vscale)) {
+    cerr << "Alive2: " LLVM_ARGS_PREFIX << name
+         << " must be a positive power of two no greater than 32768!" << endl;
+    exit(1);
+  }
+};
+bool has_single_vscale = opt_single_vscale.getNumOccurrences();
+bool has_max_vscale = opt_max_vscale.getNumOccurrences();
+if (has_single_vscale && has_max_vscale) {
+  cerr << "Alive2: " LLVM_ARGS_PREFIX "max-vscale and " LLVM_ARGS_PREFIX
+          "single-vscale are mutually exclusive!" << endl;
   exit(1);
 }
-config::vscale_value = opt_single_vscale;
+if (has_single_vscale)
+  check_vscale(opt_single_vscale, "single-vscale");
+if (has_max_vscale)
+  check_vscale(opt_max_vscale, "max-vscale");
+
+config::min_vscale = has_single_vscale ? opt_single_vscale : 1;
+config::max_vscale = has_single_vscale ? opt_single_vscale : opt_max_vscale;
 
 if ((config::disallow_ub_exploitation = opt_disallow_ub_exploitation)) {
   config::disable_undef_input = true;

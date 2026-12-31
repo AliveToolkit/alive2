@@ -45,9 +45,12 @@ public:
   operator bool() const;
   void operator++(void);
   bool hasSingleTyping() const { return has_only_one_solution; }
+  void fixupTypes(IR::Function &f) const;
   bool hasError() const {
     return !has_only_one_solution && !r.isSat() && !r.isUnsat();
   }
+  // print the values of the type variables
+  friend std::ostream& operator<<(std::ostream &os, const TypingAssignments &t);
 
   friend class TransformVerify;
 };
@@ -62,6 +65,9 @@ public:
   TransformVerify(Transform &t, bool check_each_var);
   std::pair<std::unique_ptr<IR::State>,std::unique_ptr<IR::State>> exec() const;
   util::Errors verify() const;
+  // Verify all typings until a bug is found. Prints the result of each typing if
+  // the types aren't concrete.
+  util::Errors verify(TypingAssignments &types, std::ostream &os);
   TypingAssignments getTypings() const;
   void fixupTypes(const TypingAssignments &ty);
 };

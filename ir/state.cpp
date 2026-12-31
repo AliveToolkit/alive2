@@ -140,11 +140,6 @@ State::ValueAnalysis::FnCallRanges::overlaps(const string &callee,
   auto skip
     = [call_access, &callee](const auto &fn, const SMTMemoryAccess &access) {
     if (access.canOnlyWrite(MemoryAccess::Inaccessible).isTrue()) {
-      // If this fn can only write to inaccessible memory, ignore if it's not
-      // our callee as callee can't read from that memory
-      if (fn != callee)
-        return true;
-
       // If the trace only writes to inaccessible memory, but the callee can't
       // read it, any mismatch in the number of calls is irrelevant
       if (call_access.canRead(MemoryAccess::Inaccessible).isFalse())
@@ -951,13 +946,10 @@ expr State::FnCallInput::refines(const FnCallInput &rhs) const {
       (fncall_ranges != rhs.fncall_ranges || is_neq(m <=> rhs.m)))
     return false;
 
-  // we can remove attributes, but not add new ones
-  if (noret && !rhs.noret)
-    return false;
-  if (willret && !rhs.willret)
-    return false;
-
   AndExpr eq;
+  // we can remove attributes, but not add new ones
+  eq.add(noret.implies(rhs.noret));
+  eq.add(willret.implies(rhs.willret));
   eq.add(memaccess.refinedBy(rhs.memaccess));
   for (unsigned i = 0, e = args_nonptr.size(); i != e; ++i) {
     eq.add(args_nonptr[i].implies(rhs.args_nonptr[i]));
@@ -970,23 +962,21 @@ expr State::FnCallInput::refines(const FnCallInput &rhs) const {
 }
 
 expr State::FnCallInput::refinedBy(
-  State &s, const string &callee, unsigned inaccessible_bid,
+  State &s, const string &callee,
   const vector<StateValue> &args_nonptr2,
   const vector<PtrInput> &args_ptr2,
   const ValueAnalysis::FnCallRanges &fncall_ranges2,
-  const Memory &m2, const SMTMemoryAccess &memaccess2, bool noret2,
-  bool willret2) const {
+  const Memory &m2, const SMTMemoryAccess &memaccess2, const expr &noret2,
+  const expr &willret2) const {
 
-  if (!fncall_ranges.overlaps(callee, memaccess2, fncall_ranges2))
-    return false;
-
-  // we can remove attributes, but not add new ones
-  if (noret2 && !noret)
-    return false;
-  if (willret2 && !willret)
+  // Use the attributes of src's call, as they are at least as strong as tgt's
+  if (!fncall_ranges.overlaps(callee, memaccess, fncall_ranges2))
     return false;
 
   AndExpr refines;
+  // we can remove attributes, but not add new ones
+  refines.add(noret2.implies(noret));
+  refines.add(willret2.implies(willret));
   refines.add(memaccess.refinedBy(memaccess2));
 
   assert(args_nonptr.size() == args_nonptr2.size());
@@ -1009,6 +999,17 @@ expr State::FnCallInput::refinedBy(
     expr eq_val = Pointer(m, ptr1.val.value)
                     .fninputRefined(Pointer(m2, ptr2.val.value),
                                     undef_vars, ptr2.byval, byval_read);
+
+    // If the callee can't write to memory nor capture the pointer, it can't
+    // distinguish between a local copy and the original data.
+    expr is_copy = !memaccess.canWriteSomething() && ptr1.nocapture &&
+                   ptr2.byval == 0;
+    if (!eq_val.isTrue() && !is_copy.isFalse())
+      eq_val |= is_copy &&
+                Pointer(m, ptr1.val.value)
+                  .localCopyRefined(Pointer(m2, ptr2.val.value), undef_vars,
+                                    byval_read);
+
     refines.add(ptr1.val.non_poison.implies(ptr2.val.non_poison &&
                                             eq_val &&
                                             ptr1.implies_attrs(ptr2)));
@@ -1026,8 +1027,7 @@ expr State::FnCallInput::refinedBy(
     auto restrict_ptrs = argmemonly ? &args_ptr : nullptr;
     auto restrict_ptrs2 = argmemonly ? &args_ptr2 : nullptr;
     if (memaccess2.canOnlyRead(MemoryAccess::Inaccessible).isTrue()) {
-      assert(inaccessible_bid != -1u);
-      unsigned bid = Memory::getInaccessibleBid(inaccessible_bid);
+      unsigned bid = Memory::getInaccessibleBid();
       dummy1.emplace_back(0,
         StateValue(Pointer(m, bid, false).release(), true), 0, 0,
         false, false, false);
@@ -1038,7 +1038,10 @@ expr State::FnCallInput::refinedBy(
       restrict_ptrs = &dummy1;
       restrict_ptrs2 = &dummy2;
     }
-    auto data = m.refined(m2, true, restrict_ptrs, restrict_ptrs2);
+    bool read_inaccess
+      = !memaccess.canRead(MemoryAccess::Inaccessible).isFalse();
+    auto data = m.refined(m2, true, restrict_ptrs, restrict_ptrs2,
+                          read_inaccess);
     refines.add(get<0>(data));
     for (auto &v : get<2>(data))
       s.addFnQuantVar(v);
@@ -1097,9 +1100,10 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
                  vector<PtrInput> &&ptr_inputs,
                  const Type &out_type, StateValue &&ret_arg,
                  const Type *ret_arg_ty, vector<StateValue> &&ret_args,
-                 const FnAttrs &attrs, unsigned indirect_call_hash) {
-  bool noret   = attrs.has(FnAttrs::NoReturn);
-  bool willret = attrs.has(FnAttrs::WillReturn);
+                 const FnAttrs &attrs, unsigned indirect_call_hash,
+                 const Instr &instr, const TailCallInfo &tci) {
+  expr noret   = attrs.has(FnAttrs::NoReturn);
+  expr willret = attrs.has(FnAttrs::WillReturn);
   bool noundef = attrs.has(FnAttrs::NoUndef);
   bool noalias = attrs.has(FnAttrs::NoAlias);
   bool is_indirect = name.starts_with("#indirect_call");
@@ -1110,7 +1114,7 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
     fn_ptr_bid = inputs[0].value;
   }
 
-  assert(!noret || !willret);
+  assert(!noret.isTrue() || !willret.isTrue());
 
   bool all_valid
     = ranges::all_of(inputs, [](auto &v) { return v.isValid(); }) &&
@@ -1142,10 +1146,15 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
         continue;
 
       decl_access.add(decl.attrs.mem, cmp);
+      if (decl.attrs.has(FnAttrs::NoReturn))
+        noret |= cmp;
+      if (decl.attrs.has(FnAttrs::WillReturn))
+        willret |= cmp;
 
       for (auto &ptr : ptr_inputs) {
-        if (decl.inputs.size() != ret_args.size() ||
-            (decl.is_varargs && ptr.idx < decl.inputs.size()))
+        // variadic arguments don't have attributes in the declaration
+        if (decl.is_varargs ? ptr.idx >= decl.inputs.size()
+                            : decl.inputs.size() != ret_args.size())
           continue;
         auto &attrs = decl.inputs[ptr.idx].second;
         ptr.byval   = expr::mkIf(cmp, expr::mkUInt(attrs.blockSize, 64),
@@ -1178,12 +1187,6 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
   }
 
   StateValue retval;
-  unsigned inaccessible_bid = -1u;
-  if (!memaccess.canOnlyRead(MemoryAccess::Inaccessible).isFalse() ||
-      !memaccess.canOnlyWrite(MemoryAccess::Inaccessible).isFalse())
-    inaccessible_bid
-      = inaccessiblemem_bids.try_emplace(name, inaccessiblemem_bids.size())
-                            .first->second;
 
   ValueAnalysis::FnCallRanges call_ranges;
   if (!memaccess.canRead(MemoryAccess::Inaccessible).isFalse() ||
@@ -1198,6 +1201,21 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
   if (ret_arg_ty && (*ret_arg_ty == out_type).isFalse()) {
     ret_arg = out_type.fromInt(ret_arg_ty->toInt(*this, std::move(ret_arg)));
   }
+
+  auto check_args = [&](const Memory::CallState &st,
+                        const vector<PtrInput> &ptrs) {
+    for (unsigned i = 0, e = ptrs.size(); i != e; ++i) {
+      auto &ptr_in = ptrs[i];
+      expr reads  = st.readsArg(i);
+      expr writes = st.writesArg(i);
+      addUB(reads.implies(!ptr_in.noread && ptr_in.byval == 0 &&
+                          memaccess.canRead(MemoryAccess::Args)));
+      addUB(writes.implies(!ptr_in.nowrite && ptr_in.byval == 0 &&
+                           memaccess.canWrite(MemoryAccess::Args)));
+      addUB((reads || writes).implies(ptr_in.val.non_poison));
+    }
+    tci.check(*this, instr, ptrs, st.accessesArgs());
+  };
 
   // source may create new fn symbols, target just references src symbols
   if (isSource()) {
@@ -1274,37 +1292,44 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
 
       I->second
         = { std::move(output), expr::mkFreshVar((name + "#ub").c_str(), false),
-            (noret || willret)
-              ? expr(noret)
-              : expr::mkFreshVar((name + "#noreturn").c_str(), false),
+            (noret || willret).isTrue()
+              ? noret
+              : noret || (!willret &&
+                          expr::mkFreshVar((name + "#noreturn").c_str(),false)),
             memory.mkCallState(name, attrs.has(FnAttrs::NoFree),
                                I->first.args_ptr.size(), memaccess),
             std::move(ret_data) };
+    }
 
-      // add equality constraints between source's function calls
-      for (auto II = calls_fn.begin(), E = calls_fn.end(); II != E; ++II) {
-        if (II == I)
-          continue;
-        auto in_eq = I->first.refines(II->first);
-        if (!in_eq.isFalse())
-          fn_call_pre &= in_eq.implies(I->second.refines(II->second, out_type));
-      }
+    // add equality constraints between source's function calls
+    for (auto II = calls_fn.begin(), E = calls_fn.end(); II != E; ++II) {
+      // The output of a call satisfies its memory attributes by construction.
+      // If they differ from those of the other call, the outputs are only
+      // related if this call is executed. Otherwise, we would assume that the
+      // function satisfies attributes of calls that aren't executed.
+      bool same_access = memaccess == II->first.memaccess;
+      if (II == I || (!inserted && same_access))
+        continue;
+      auto in_eq = I->first.refines(II->first);
+      if (!same_access)
+        in_eq &= domain.path;
+      if (!in_eq.isFalse())
+        fn_call_pre &= in_eq.implies(I->second.refines(II->second, out_type));
     }
 
     addUB(I->second.ub);
+    check_args(I->second.callstate, I->first.args_ptr);
     addNoReturn(I->second.noreturns);
     retval = I->second.retval;
-    memory.setState(I->second.callstate, memaccess, I->first.args_ptr,
-                    inaccessible_bid);
+    memory.setState(I->second.callstate, memaccess, I->first.args_ptr);
   }
   else {
     // target: this fn call must match one from the source, otherwise it's UB
     ChoiceExpr<FnCallOutput> data;
 
     for (auto &[in, out] : fn_call_data[name]) {
-      auto refined = in.refinedBy(*this, name, inaccessible_bid, inputs,
-                                  ptr_inputs, call_ranges, memory, memaccess,
-                                  noret, willret);
+      auto refined = in.refinedBy(*this, name, inputs, ptr_inputs, call_ranges,
+                                  memory, memaccess, noret, willret);
       data.add(ret_arg_ty ? out.replace(ret_arg) : out, std::move(refined));
     }
 
@@ -1312,6 +1337,7 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
       auto [d, domain, qvar, pre] = std::move(data)();
       addUB(std::move(domain));
       addUB(std::move(d.ub));
+      check_args(d.callstate, ptr_inputs);
       addNoReturn(std::move(d.noreturns));
 
       // functions never return poison in assembly
@@ -1347,7 +1373,7 @@ State::addFnCall(const string &name, vector<StateValue> &&inputs,
       } else
         retval = std::move(d.retval);
 
-      memory.setState(d.callstate, memaccess, ptr_inputs, inaccessible_bid);
+      memory.setState(d.callstate, memaccess, ptr_inputs);
 
       fn_call_pre &= pre;
       if (qvar.isValid())
@@ -1521,6 +1547,15 @@ bool State::isGVUsed(unsigned bid) const {
   return used_glbvars->count(bid);
 }
 
+unsigned State::getAllocFamily(const string &name) {
+  if (name.empty())
+    return 0;
+  unsigned id = alloc_families.try_emplace(name, alloc_families.size() + 1)
+                  .first->second;
+  ENSURE(id < (1u << Pointer::bits_alloc_family));
+  return id;
+}
+
 void State::syncSEdataWithSrc(State &src) {
   assert(glbvar_bids.empty());
   assert(src.isSource() && !isSource());
@@ -1528,8 +1563,8 @@ void State::syncSEdataWithSrc(State &src) {
   for (auto &[gv_name, data] : glbvar_bids) {
     data.second = false;
   }
+  alloc_families = src.alloc_families;
   fn_call_data = std::move(src.fn_call_data);
-  inaccessiblemem_bids = std::move(src.inaccessiblemem_bids);
   memory.syncWithSrc(src.returnMemory());
 
   src_state = &src;

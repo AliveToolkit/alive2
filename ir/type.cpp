@@ -37,6 +37,10 @@ unsigned Type::np_bits(bool fromInt) const {
   return min(bw, (unsigned)divide_up(bw * bits_poison_per_byte, bits_byte));
 }
 
+expr vscale_var() {
+  return expr::mkVar("vscale", var_elements_bits);
+}
+
 expr Type::var(const char *var, unsigned bits) const {
   auto str = name + '_' + var;
   return expr::mkVar(str.c_str(), bits);
@@ -402,6 +406,26 @@ void IntType::print(ostream &os) const {
 }
 
 
+unsigned ScalablePaddingType::np_bits(bool fromInt) const {
+  return bits() == 0 ? 0 : IntType::np_bits(fromInt);
+}
+
+expr ScalablePaddingType::getTypeConstraints() const {
+  return true;
+}
+
+expr ScalablePaddingType::sizeVar() const {
+  auto vscale = vscale_var().zextOrTrunc(var_size_bits);
+  auto num = [&](uint64_t n) { return expr::mkUInt(n, vscale); };
+  expr data_bytes = (vscale * num(data_bits) + num(7)).udiv(num(8));
+  return (vscale * num(space_bytes) - data_bytes) * num(8);
+}
+
+void ScalablePaddingType::print(ostream &os) const {
+  os << "vscale padding";
+}
+
+
 // total bits, exponent bits
 static array<pair<unsigned, unsigned>, 5> float_sizes = {
   /* Half */   make_pair(16, 5),
@@ -496,16 +520,20 @@ expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
 
   // 4) target specific preferred QNaN (a set, possibly empty)
   // approximated by adding just one more value
-  auto preferred_qnan_fraction
-    = expr::mkVar("#preferred_qnan", expr::mkUInt(0, fraction_bits - 1));
-  exprs.add(expr::mkUInt(1, 1).concat(preferred_qnan_fraction), expr(true));
+  if (has_target_nans) {
+    auto preferred_qnan_fraction
+      = expr::mkVar("#preferred_qnan", expr::mkUInt(0, fraction_bits - 1));
+    exprs.add(expr::mkUInt(1, 1).concat(preferred_qnan_fraction), expr(true));
+  }
 
   auto [fraction, domain, choice_var, pre] = std::move(exprs)();
   assert(!domain.isValid() || domain.isTrue());
   expr nan = var.sign().concat(expr::mkInt(-1, expBits())).concat(fraction);
   assert(isNaNInt(nan));
 
-  s.addNonDetVar(std::move(choice_var));
+  // there's nothing to choose if there's a single option
+  if (choice_var.isValid())
+    s.addNonDetVar(std::move(choice_var));
   s.addPre(std::move(pre));
 
   return expr::mkIf(isnan, nan, val);
@@ -799,6 +827,8 @@ AggregateType::AggregateType(string &&name, vector<Type*> &&vchildren,
 }
 
 expr AggregateType::numElements() const {
+  if (vscale_min_elements)
+    return vscale_var() * expr::mkUInt(vscale_min_elements, var_elements_bits);
   return defined ? expr::mkUInt(elements, var_elements_bits) :
                    var("elements", var_elements_bits);
 }
@@ -835,8 +865,8 @@ StateValue AggregateType::aggregateVals(const vector<StateValue> &vals) const {
   unsigned val_idx = 0;
   for (unsigned idx = 0; idx < elements; ++idx) {
     if (children[idx]->bits() == 0) {
-      assert(!isPadding(idx));
-      val_idx++;
+      if (!isPadding(idx))
+        val_idx++;
       continue;
     }
 
@@ -939,8 +969,10 @@ expr AggregateType::sizeVar() const {
 expr AggregateType::operator==(const AggregateType &rhs) const {
   expr elems = numElements();
   expr res = elems == rhs.numElements();
-  for (unsigned i = 0, e = min(children.size(), rhs.children.size());
-       i != e; ++i) {
+  unsigned e = min(children.size(), rhs.children.size());
+  if (vscale_min_elements && rhs.vscale_min_elements)
+    e = min(e, 1u);
+  for (unsigned i = 0; i != e; ++i) {
     res &= elems.ugt(i).implies(*children[i] == *rhs.children[i]);
   }
   return res;
@@ -1020,6 +1052,8 @@ AggregateType::refines(State &src_s, State &tgt_s, const StateValue &src,
                        const StateValue &tgt) const {
   set<expr> poison, value;
   for (unsigned i = 0; i < elements; ++i) {
+    if (children[i]->bits() == 0)
+      continue;
     auto [p, v] = children[i]->refines(src_s, tgt_s, extract(src, i),
                                        extract(tgt, i));
     poison.insert(std::move(p));
@@ -1102,10 +1136,10 @@ void ArrayType::print(ostream &os) const {
 
 VectorType::VectorType(string &&name, unsigned elements, Type &elementTy,
                        bool scalable)
-  : AggregateType(std::move(name), false), scalable(scalable) {
+  : AggregateType(std::move(name), false) {
   assert(elements != 0);
   if (scalable)
-    elements *= util::config::vscale_value;
+    vscale_min_elements = elements;
   this->elements = elements;
   defined = true;
   children.resize(elements, &elementTy);
@@ -1160,11 +1194,16 @@ StateValue VectorType::update(const StateValue &vector,
 
 expr VectorType::getTypeConstraints() const {
   auto &elementTy = *children[0];
-  expr r = AggregateType::getTypeConstraints() &&
-           (elementTy.enforceIntType() ||
+  expr r = (elementTy.enforceIntType() ||
             elementTy.enforceFloatType() ||
             elementTy.enforcePtrType()) &&
            numElements() != 0;
+
+  if (vscale_min_elements)
+    return r && elementTy.getTypeConstraints() &&
+           vscale_var().ule(max_vector_elements / vscale_min_elements);
+
+  r &= AggregateType::getTypeConstraints();
 
   // all elements have the same type
   for (unsigned i = 1, e = children.size(); i != e; ++i) {
@@ -1172,6 +1211,38 @@ expr VectorType::getTypeConstraints() const {
   }
 
   return r;
+}
+
+void VectorType::fixup(const Model &m) {
+  if (!vscale_min_elements) {
+    AggregateType::fixup(m);
+    return;
+  }
+  elements = m.getUInt(numElements());
+  assert(elements <= max_vector_elements);
+  auto *child = children[0];
+  children.resize(elements, child);
+  is_padding.resize(elements, false);
+  child->fixup(m);
+  vscale_fixed = true;
+}
+
+void VectorType::resetVScale() {
+  if (!vscale_fixed)
+    return;
+  elements = vscale_min_elements;
+  children.resize(elements);
+  is_padding.resize(elements);
+  vscale_fixed = false;
+}
+
+expr VectorType::sizeVar() const {
+  // keep this in the form vscale * const so that equal sizes have equal exprs
+  if (vscale_min_elements)
+    return vscale_var().zextOrTrunc(var_size_bits) *
+           (expr::mkUInt(vscale_min_elements, var_size_bits) *
+            children[0]->sizeVar());
+  return AggregateType::sizeVar();
 }
 
 expr VectorType::scalarSize() const {
@@ -1191,10 +1262,17 @@ void VectorType::print(ostream &os) const {
   if (!elements)
     return;
   os << '<';
-  if (scalable)
-    os << "vscale:" << util::config::vscale_value << " x ";
-  os << (scalable ? elements / util::config::vscale_value : elements)
-     << " x " << *children[0] << '>';
+  if (vscale_min_elements) {
+    os << "vscale";
+    if (vscale_fixed)
+      os << ':' << getVScale();
+    else if (util::config::min_vscale == util::config::max_vscale)
+      os << ':' << util::config::min_vscale;
+    os << " x " << vscale_min_elements;
+  } else {
+    os << elements;
+  }
+  os << " x " << *children[0] << '>';
 }
 
 
@@ -1535,7 +1613,7 @@ uint64_t getCommonAccessSize(const IR::Type &ty) {
     if (agg->isVectorType()) {
       auto &elemTy = agg->getChild(0);
       if (!elemTy.isPtrType()) {
-        uint64_t bits = agg->numElementsConst() * elemTy.bits();
+        uint64_t bits = uint64_t(agg->numElementsConst()) * elemTy.bits();
         // Non-zero padding only poisons the elements in the last 8-bit byte,
         // so memory bytes can't be wider than that.
         return bits % 8 ? 1 : bits / 8;
