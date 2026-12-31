@@ -514,7 +514,7 @@ bool FnAttrs::isNonNull() const {
 
 bool FnAttrs::poisonImpliesUB() const {
   return has(NoUndef) || has(Dereferenceable) || has(DereferenceableOrNull) ||
-         has(AllocSize) || has(NNaN);
+         has(AllocSize);
 }
 
 void FnAttrs::setFPDenormal(FPDenormalAttrs attr, unsigned bits) {

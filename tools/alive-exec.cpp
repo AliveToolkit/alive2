@@ -2,6 +2,7 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "cache/cache.h"
+#include "ir/globals.h"
 #include "llvm_util/llvm2alive.h"
 #include "llvm_util/utils.h"
 #include "smt/smt.h"
@@ -93,6 +94,14 @@ StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
     }
     return true;
   };
+
+  // Only the function's inputs can be nocapture pointers. If there are none,
+  // skip the expensive check for captured pointers on return.
+  has_nocapture = false;
+  for (auto &v : Func->getInputs()) {
+    auto *in = dynamic_cast<const Input*>(&v);
+    has_nocapture |= in && in->hasAttribute(ParamAttrs::NoCapture);
+  }
 
   try {
     State state(*Func, true);
