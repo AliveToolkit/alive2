@@ -81,10 +81,13 @@ Results verify(llvm::Function &F1, llvm::Function &F2,
       r.status = Results::TYPE_CHECKER_FAILED;
       return r;
     }
-    assert(types.hasSingleTyping());
+
+    stringstream progress;
+    r.errs = verifier.verify(types, config::quiet ? progress : out);
+    if (r.errs)
+      out << std::move(progress).str();
   }
 
-  r.errs = verifier.verify();
   if (r.errs) {
     r.status = r.errs.isUnsound() ? Results::UNSOUND : Results::FAILED_TO_PROVE;
   } else {

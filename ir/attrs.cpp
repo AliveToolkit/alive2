@@ -10,7 +10,9 @@
 #include "ir/state_value.h"
 #include "ir/type.h"
 #include "util/compiler.h"
+#include "util/config.h"
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <numeric>
 
@@ -167,7 +169,10 @@ ostream& operator<<(ostream &os, const FnAttrs &attr) {
     os << " asm";
   if (attr.has(FnAttrs::NoFreeObj))
     os << " nofreeobj";
-  return os << attr.mem;
+  os << attr.mem;
+  if (!attr.hasDefaultVScaleRange())
+    os << " vscale_range(" << attr.vscaleMin << ", " << attr.vscaleMax << ')';
+  return os;
 }
 
 
@@ -527,6 +532,22 @@ FPDenormalAttrs FnAttrs::getFPDenormal(const Type &ty) const {
   }
 }
 
+expr FnAttrs::getVScaleConstraints() const {
+  auto vscale = vscale_var();
+  // vscale is a power of two
+  uint64_t val = bit_ceil(max(config::min_vscale, vscaleMin));
+  uint64_t max_val = config::max_vscale ? config::max_vscale : 4 * val;
+  if (vscaleMax)
+    max_val = min(max_val, (uint64_t)vscaleMax);
+  max_val = min(max_val, (uint64_t)max_vector_elements);
+
+  expr ret(false);
+  for (; val <= max_val; val *= 2) {
+    ret |= vscale == val;
+  }
+  return ret;
+}
+
 bool FnAttrs::refinedBy(const FnAttrs &other) const {
   // check attributes that can't be added, removed, or changed
   unsigned attrs =
@@ -539,7 +560,8 @@ bool FnAttrs::refinedBy(const FnAttrs &other) const {
   if (has(NoReturn) && other.has(WillReturn))
     return false;
 
-  return fp_denormal == other.fp_denormal &&
+  return other.vscaleRangeIncludes(*this) &&
+         fp_denormal == other.fp_denormal &&
          fp_denormal32 == other.fp_denormal32;
 }
 

@@ -20,6 +20,10 @@ namespace IR {
 
 static constexpr unsigned max_vector_elements = 65535;
 
+// vscale is a type variable. Scalable types only have a concrete size after
+// fixup(). Use VectorType::getVScale() to get the vscale of the current typing.
+smt::expr vscale_var();
+
 class AggregateType;
 class FloatType;
 class IntType;
@@ -152,7 +156,7 @@ public:
 };
 
 
-class IntType final : public Type {
+class IntType : public Type {
   unsigned bitwidth = 0;
   bool defined = false;
 
@@ -177,6 +181,25 @@ public:
     mkInput(State &s, const char *name, const ParamAttrs &attrs) const override;
   void printVal(std::ostream &os, const State &s,
                 const smt::expr &e) const override;
+  void print(std::ostream &os) const override;
+};
+
+
+// Padding after an element of a scalable aggregate. The element has
+// vscale * data_bits bits, and it's allocated vscale * space_bytes bytes.
+// The padding may be empty for some values of vscale.
+class ScalablePaddingType final : public IntType {
+  uint64_t space_bytes, data_bits;
+
+public:
+  ScalablePaddingType(std::string &&name, uint64_t space_bytes,
+                      uint64_t data_bits)
+    : IntType(std::move(name)), space_bytes(space_bytes),
+      data_bits(data_bits) {}
+
+  unsigned np_bits(bool fromInt) const override;
+  smt::expr getTypeConstraints() const override;
+  smt::expr sizeVar() const override;
   void print(std::ostream &os) const override;
 };
 
@@ -272,6 +295,8 @@ protected:
   std::vector<bool> is_padding;
   std::vector<std::unique_ptr<SymbolicType>> sym;
   unsigned elements;
+  // non-zero for scalable vectors, which have vscale * this elements
+  unsigned vscale_min_elements = 0;
   bool defined = false;
 
   AggregateType(std::string &&name, bool symbolic = true);
@@ -335,14 +360,22 @@ public:
 
 
 class VectorType final : public AggregateType {
-  bool scalable = false;
+  bool vscale_fixed = false;
 
 public:
   VectorType(std::string &&name) : AggregateType(std::move(name)) {}
   VectorType(std::string &&name, unsigned elements, Type &elementTy,
              bool scalable = false);
 
-  bool isScalable() const { return scalable; }
+  bool isScalable() const { return vscale_min_elements != 0; }
+  // 1 if the vector isn't scalable. Only valid after fixup().
+  unsigned getVScale() const {
+    return isScalable() ? elements / vscale_min_elements : 1;
+  }
+  smt::expr sizeVar() const override;
+  void fixup(const smt::Model &m) override;
+  // Undo fixup(): vscale is unknown again, and the type has its minimum size
+  void resetVScale();
 
   IR::StateValue extract(const IR::StateValue &vector,
                          const smt::expr &index) const;

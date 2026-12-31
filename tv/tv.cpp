@@ -261,8 +261,13 @@ struct TVLegacyPass final : public llvm::ModulePass {
 
     // Since we have an open connection to the Redis server, we have
     // to do this before forking. Anyway, this is fast.
-    if (opt_assume_cache_hit ||
-        (cache && cache->lookup(src_tostr + "===\n" + tgt_tostr))) {
+    auto cache_key = src_tostr + "===\n" + tgt_tostr;
+    // the IR doesn't have which vscales are checked
+    if (cache_key.find("vscale") != string::npos)
+      cache_key += "===\nvscale=" + to_string(config::min_vscale) + ".." +
+                   to_string(config::max_vscale);
+
+    if (opt_assume_cache_hit || (cache && cache->lookup(cache_key))) {
       if (!config::quiet)
         *out << "Skipping repeated query\n\n";
       return;
@@ -325,17 +330,17 @@ struct TVLegacyPass final : public llvm::ModulePass {
                 "ERROR: program doesn't type check!\n\n";
         goto done;
       }
-      assert(types.hasSingleTyping());
-    }
 
-    {
-      Errors errs = verifier.verify();
+      stringstream progress;
+      Errors errs = verifier.verify(types, config::quiet ? progress : *out);
       if (errs.hasWarnings())
         errs.printWarnings(*out);
 
       if (errs) {
-        if (config::quiet)
+        if (config::quiet) {
           t.print(*out);
+          *out << progress.str();
+        }
 
         *out << "Transformation doesn't verify!" <<
                 (errs.isUnsound() ? " (unsound)\n" : " (not unsound)\n")

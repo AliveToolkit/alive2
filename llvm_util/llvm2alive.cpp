@@ -709,7 +709,8 @@ public:
       }
 
       auto stride = I.getSequentialElementStride(DL());
-      gep->addIdx(stride.getKnownMinValue(), *op, stride.isScalable());
+      gep->addIdx(stride.getKnownMinValue(), *op,
+                  stride.isScalable() ? get_scalable_type() : nullptr);
     }
     return gep;
   }
@@ -1294,7 +1295,7 @@ public:
       auto ty = llvm_type2alive(i.getType());
       if (!ty)
         return error(i);
-      auto vscale = make_unique<VScaleConst>(*ty);
+      auto vscale = make_unique<VScaleConst>(*ty, *get_scalable_type());
       auto *val = vscale.get();
       alive_fn->addConstant(std::move(vscale));
       ret = make_unique<UnaryOp>(*ty, value_name(i), *val, UnaryOp::Copy);
@@ -2044,6 +2045,11 @@ public:
         attrs.set(FnAttrs::NullPointerIsValid);
         break;
 
+      case llvm::Attribute::VScaleRange:
+        attrs.vscaleMin = llvmattr.getVScaleRangeMin();
+        attrs.vscaleMax = llvmattr.getVScaleRangeMax().value_or(0);
+        break;
+
       default:
         break;
       }
@@ -2128,6 +2134,13 @@ public:
   }
 
 
+  // <vscale x 1 x i1>, for the instructions that need to know vscale
+  VectorType* get_scalable_type() const {
+    auto *i1 = llvm::Type::getInt1Ty(f.getContext());
+    return static_cast<VectorType*>(
+      llvm_type2alive(llvm::ScalableVectorType::get(i1, 1)));
+  }
+
   bool dependsOnVScale() const {
     if (f.getReturnType()->isScalableTy() ||
         ranges::any_of(f.args(),
@@ -2174,14 +2187,18 @@ public:
       return {};
     }
 
-    // Scalable vectors are only checked for a single value of vscale
+    // The vscales to check may be limited through the command line
     if (auto attr = f.getFnAttribute(llvm::Attribute::VScaleRange);
         attr.isValid() && dependsOnVScale()) {
       auto max = attr.getVScaleRangeMax();
-      if (config::vscale_value < attr.getVScaleRangeMin() ||
-          (max && config::vscale_value > *max)) {
+      if ((config::max_vscale &&
+           config::max_vscale < attr.getVScaleRangeMin()) ||
+          (max && config::min_vscale > *max)) {
         *out << "ERROR: Unsupported vscale_range: doesn't include vscale="
-             << config::vscale_value << '\n';
+             << config::min_vscale;
+        if (config::min_vscale != config::max_vscale)
+          *out << ".." << config::max_vscale;
+        *out << '\n';
         return {};
       }
     }

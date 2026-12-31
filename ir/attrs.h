@@ -166,6 +166,20 @@ public:
 
   uint16_t nofpclass = 0;
 
+  // vscale_range; vscaleMax == 0 means there is no upper bound
+  unsigned vscaleMin = 1;
+  unsigned vscaleMax = 0;
+  // the values of vscale to check
+  smt::expr getVScaleConstraints() const;
+  bool hasDefaultVScaleRange() const {
+    return vscaleMin == 1 && vscaleMax == 0;
+  }
+  bool vscaleRangeIncludes(const FnAttrs &other) const {
+    return vscaleMin <= other.vscaleMin &&
+           (vscaleMax == 0 || (other.vscaleMax != 0 &&
+                               other.vscaleMax <= vscaleMax));
+  }
+
   void add(AllocKind k) { allockind |= (uint8_t)k; }
   bool has(AllocKind k) const { return allockind & (uint8_t)k; }
   bool isAlloc() const { return allockind != 0 || has(AllocSize); }

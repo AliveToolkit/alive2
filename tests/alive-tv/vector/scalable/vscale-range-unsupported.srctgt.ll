@@ -1,3 +1,4 @@
+; TEST-ARGS: --single-vscale=2
 ; SKIP-IDENTITY
 ; ERROR: Unsupported vscale_range
 define i64 @src() vscale_range(4,4) {

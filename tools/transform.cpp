@@ -102,6 +102,9 @@ static void print_model_val_impl(ostream &os, State &st, const Model &m,
   os << (type.isStructType() ? "{ " : "< ");
   auto agg = type.getAsAggregateType();
   for (unsigned i = 0, e = agg->numElementsConst(); i < e; ++i) {
+    // the padding of scalable aggregates may be empty
+    if (agg->isPadding(i) && agg->getChild(i).bits() == 0)
+      continue;
     if (i != 0)
       os << ", ";
     unsigned padding_child = 0;
@@ -964,9 +967,9 @@ static pair<Value*, uint64_t> collect_gep_offsets(Value &v) {
 
   while (auto gep = dynamic_cast<GEP*>(ptr)) {
     uint64_t gep_off = 0;
-    for (auto &[size, idx, scalable] : gep->getIdxs()) {
+    for (auto &[size, idx, scalable_ty] : gep->getIdxs()) {
       auto n = getInt(*idx);
-      if (!n || scalable)
+      if (!n || scalable_ty)
         return { ptr, offset };
       gep_off += size * (uint64_t)*n;
     }
@@ -1643,6 +1646,31 @@ Errors TransformVerify::verify() const {
 }
 
 
+Errors TransformVerify::verify(TypingAssignments &types, ostream &os) {
+  Errors errs;
+  for (; types; ++types) {
+    fixupTypes(types);
+    auto new_errs = verify();
+
+    if (!types.hasSingleTyping())
+      os << types << (new_errs.isUnsound() ? ": incorrect\n" :
+                      new_errs.isTimeout() ? ": timeout\n" :
+                      new_errs             ? ": failed to prove\n"
+                                           : ": correct\n");
+
+    // Other typings may still have a bug if we can't conclude anything about
+    // this one.
+    errs.add(std::move(new_errs));
+    if (errs.isUnsound())
+      return errs;
+  }
+
+  if (types.hasError())
+    errs.add("Could not solve typing constraints", false);
+  return errs;
+}
+
+
 TypingAssignments::TypingAssignments(const expr &e) : s(true), sneg(true) {
   if (e.isTrue()) {
     has_only_one_solution = true;
@@ -1668,8 +1696,27 @@ void TypingAssignments::operator++(void) {
   }
 }
 
+void TypingAssignments::fixupTypes(Function &f) const {
+  if (!has_only_one_solution)
+    f.fixupTypes(r.getModel());
+}
+
+ostream& operator<<(ostream &os, const TypingAssignments &types) {
+  if (types.has_only_one_solution)
+    return os;
+
+  bool first = true;
+  for (const auto &[var, val] : types.r.getModel()) {
+    os << (first ? "" : ", ") << var.fn_name() << " = ";
+    val.printUnsigned(os);
+    first = false;
+  }
+  return os;
+}
+
 TypingAssignments TransformVerify::getTypings() const {
-  auto c = t.src.getTypeConstraints() && t.tgt.getTypeConstraints();
+  auto c = t.src.getTypeConstraints() &&
+           t.tgt.getTypeConstraints(t.src.getFnAttrs());
 
   if (t.precondition)
     c &= t.precondition->getTypeConstraints();
@@ -1687,12 +1734,10 @@ TypingAssignments TransformVerify::getTypings() const {
 }
 
 void TransformVerify::fixupTypes(const TypingAssignments &ty) {
-  if (ty.has_only_one_solution)
-    return;
-  if (t.precondition)
+  if (t.precondition && !ty.has_only_one_solution)
     t.precondition->fixupTypes(ty.r.getModel());
-  t.src.fixupTypes(ty.r.getModel());
-  t.tgt.fixupTypes(ty.r.getModel());
+  ty.fixupTypes(t.src);
+  ty.fixupTypes(t.tgt);
 }
 
 static map<string_view, Instr*> can_remove_init(Function &fn) {
@@ -1821,7 +1866,7 @@ static void optimize_ptrcmp(Function &f) {
         return false;
 
       // ptr only in bounds if some idx is non-zero
-      for (auto &[sz, idx, scalable] : gep->getIdxs()) {
+      for (auto &[sz, idx, scalable_ty] : gep->getIdxs()) {
         auto n = getInt(*idx);
         if (sz != 0 && n.value_or(0) != 0)
           return true;
@@ -1990,10 +2035,10 @@ void Transform::preprocess() {
       } else if (auto *gep = dynamic_cast<const GEP*>(i)) {
         int mul_bits = sizeof(uint64_t) * 8 - 1;
         uint64_t const_offset = 0;
-        for (auto &[mul, v, scalable] : gep->getIdxs()) {
+        for (auto &[mul, v, scalable_ty] : gep->getIdxs()) {
           if (mul == 0)
             continue;
-          if (auto n = getInt(*v); n && !scalable)
+          if (auto n = getInt(*v); n && !scalable_ty)
             const_offset += mul * (uint64_t)*n;
           else
             mul_bits = min(mul_bits, countr_zero(mul));
@@ -2054,11 +2099,12 @@ void Transform::preprocess() {
       if (!seen.emplace(src_bb).second)
         continue;
 
-      unordered_map<unsigned, uint64_t> src_loads, src_stores;
+      // indexed by size, which may be symbolic. bits() gives the minimum size
+      map<expr, uint64_t> src_loads, src_stores;
       uint64_t min_loads = UINT64_MAX, min_stores = UINT64_MAX;
       for (auto &i : src_bb->instrs()) {
         if (auto *src_i = dynamic_cast<const Load*>(&i)) {
-          auto [it, inserted] = src_loads.emplace(src_i->getType().bits(),
+          auto [it, inserted] = src_loads.emplace(src_i->getType().sizeVar(),
                                                   src_i->getAlign());
           if (!inserted)
             it->second = min(it->second, src_i->getAlign());
@@ -2066,7 +2112,7 @@ void Transform::preprocess() {
         }
         else if (auto *src_i = dynamic_cast<const Store*>(&i)) {
           auto [it, inserted]
-            = src_stores.emplace(src_i->getValue().getType().bits(),
+            = src_stores.emplace(src_i->getValue().getType().sizeVar(),
                                  src_i->getAlign());
           if (!inserted)
             it->second = min(it->second, src_i->getAlign());
@@ -2076,22 +2122,22 @@ void Transform::preprocess() {
 
       for (auto &i : tgt_bb->instrs()) {
         if (auto *tgt_i = const_cast<Load*>(dynamic_cast<const Load*>(&i))) {
-          unsigned bits = tgt_i->getType().bits();
-          auto it = src_loads.find(bits);
+          auto &ty = tgt_i->getType();
+          auto it = src_loads.find(ty.sizeVar());
           if (it != src_loads.end()) {
             auto new_align = min(min(it->second, min_loads),
-                                 bit_floor(uint64_t(bits/8)));
+                                 bit_floor(uint64_t(ty.bits() / 8)));
             if (tgt_i->getAlign() < new_align)
               tgt_i->setAlign(new_align);
           }
         }
         else if (auto *tgt_i
                    = const_cast<Store*>(dynamic_cast<const Store*>(&i))) {
-          unsigned bits = tgt_i->getValue().getType().bits();
-          auto it = src_stores.find(bits);
+          auto &ty = tgt_i->getValue().getType();
+          auto it = src_stores.find(ty.sizeVar());
           if (it != src_stores.end()) {
             auto new_align = min(min(it->second, min_stores),
-                                 bit_floor(uint64_t(bits/8)));
+                                 bit_floor(uint64_t(ty.bits() / 8)));
             if (tgt_i->getAlign() < new_align)
               tgt_i->setAlign(new_align);
           }

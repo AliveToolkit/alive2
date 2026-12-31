@@ -922,7 +922,7 @@ class GEP final : public MemInstr {
   struct Index {
     uint64_t size;
     Value *value;
-    bool scalable;
+    VectorType *scalable_ty; // if set, size is multiplied by its vscale
 
     uint64_t getStride() const;
   };
@@ -940,7 +940,7 @@ public:
     nusw |= inbounds;
   }
 
-  void addIdx(uint64_t obj_size, Value &idx, bool scalable = false);
+  void addIdx(uint64_t obj_size, Value &idx, VectorType *scalable_ty = nullptr);
   Value& getPtr() const { return *ptr; }
   auto& getIdxs() const { return idxs; }
   bool isInBounds() const { return inbounds; }
@@ -959,6 +959,7 @@ public:
   void print(std::ostream &os) const override;
   StateValue toSMT(State &s) const override;
   smt::expr getTypeConstraints(const Function &f) const override;
+  void fixupTypes(const smt::Model &m) override;
   std::unique_ptr<Instr>
     dup(Function &f, const std::string &suffix) const override;
 };

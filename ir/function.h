@@ -133,6 +133,8 @@ public:
   bool has(FnAttrs::Attribute a) const { return attrs.has(a); }
 
   smt::expr getTypeConstraints() const;
+  // For tgt functions: src's attributes define for which types tgt is checked
+  smt::expr getTypeConstraints(const FnAttrs &src_attrs) const;
   void fixupTypes(const smt::Model &m);
   void rauw(const Value &what, Value &with);
 

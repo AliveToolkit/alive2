@@ -4250,12 +4250,12 @@ unique_ptr<Instr> EndLifetime::dup(Function &f, const string &suffix) const {
 }
 
 
-void GEP::addIdx(uint64_t obj_size, Value &idx, bool scalable) {
-  idxs.push_back({obj_size, &idx, scalable});
+void GEP::addIdx(uint64_t obj_size, Value &idx, VectorType *scalable_ty) {
+  idxs.push_back({obj_size, &idx, scalable_ty});
 }
 
 uint64_t GEP::Index::getStride() const {
-  return size * (scalable ? config::vscale_value : 1);
+  return size * (scalable_ty ? scalable_ty->getVScale() : 1);
 }
 
 DEFINE_AS_RETZEROALIGN(GEP, getMaxAllocSize)
@@ -4326,8 +4326,8 @@ void GEP::print(ostream &os) const {
     os << "nuw ";
   os << *ptr;
 
-  for (auto &[sz, idx, scalable] : idxs) {
-    os << ", " << sz << (scalable ? " x vscale" : "") << " x " << *idx;
+  for (auto &[sz, idx, scalable_ty] : idxs) {
+    os << ", " << sz << (scalable_ty ? " x vscale" : "") << " x " << *idx;
   }
 }
 
@@ -4436,12 +4436,22 @@ expr GEP::getTypeConstraints(const Function &f) const {
   auto c = Value::getTypeConstraints() &&
            getType().enforceVectorTypeIff(ptr->getType()) &&
            getType().enforcePtrOrVectorType();
-  for (auto &[sz, idx, scalable] : idxs) {
+  for (auto &[sz, idx, scalable_ty] : idxs) {
     // It is allowed to have non-vector idx with vector pointer operand
     c &= idx->getType().enforceIntOrVectorType() &&
           getType().enforceVectorTypeIff(idx->getType());
+    if (scalable_ty)
+      c &= scalable_ty->getTypeConstraints();
   }
   return c;
+}
+
+void GEP::fixupTypes(const Model &m) {
+  Value::fixupTypes(m);
+  for (auto &idx : idxs) {
+    if (idx.scalable_ty)
+      idx.scalable_ty->fixup(m);
+  }
 }
 
 unique_ptr<Instr> GEP::dup(Function &f, const string &suffix) const {
@@ -5584,7 +5594,7 @@ subvector_start(const Type &vec, const Type &subvec, uint64_t idx) {
   uint64_t n = vec.getAsAggregateType()->numElementsConst();
   uint64_t sub_n = subvec.getAsAggregateType()->numElementsConst();
   auto *sub_vty = dynamic_cast<const VectorType*>(&subvec);
-  uint64_t scale = sub_vty && sub_vty->isScalable() ? config::vscale_value : 1;
+  uint64_t scale = sub_vty ? sub_vty->getVScale() : 1;
 
   // avoid overflow: idx could be large
   if (sub_n > n || idx > (n - sub_n) / scale)
