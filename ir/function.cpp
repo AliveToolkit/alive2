@@ -160,6 +160,10 @@ unsigned Function::FnDecl::hash() const {
 }
 
 expr Function::getTypeConstraints() const {
+  return getTypeConstraints(attrs);
+}
+
+expr Function::getTypeConstraints(const FnAttrs &src_attrs) const {
   expr t(true);
   for (auto bb : getBBs()) {
     t &= bb->getTypeConstraints(*this);
@@ -169,6 +173,8 @@ expr Function::getTypeConstraints() const {
       t &= v.getTypeConstraints();
     }
   }
+  if (t.vars().count(vscale_var()))
+    t &= src_attrs.getVScaleConstraints();
   return t;
 }
 

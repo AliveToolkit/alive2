@@ -192,6 +192,7 @@ class Memory {
   smt::FunctionExpr local_blk_size;
   smt::FunctionExpr local_blk_align;
   smt::FunctionExpr local_blk_kind;
+  smt::FunctionExpr local_blk_family;
 
   smt::FunctionExpr non_local_blk_size;
   smt::FunctionExpr non_local_blk_align;
@@ -224,6 +225,7 @@ class Memory {
   smt::expr isBlockAlive(const smt::expr &bid, bool local) const;
 
   void mkNonlocalValAxioms(const smt::expr &block) const;
+  void mkInitialMemAxioms(const smt::expr &block) const;
 
   bool mayalias(const Pointer &p, bool local, unsigned bid,
                 const smt::expr &offset, const smt::expr &bytes, uint64_t align,
@@ -289,12 +291,16 @@ public:
     smt::expr non_local_liveness;
     smt::expr writes_block;
     smt::expr writes_args;
+    smt::expr reads_args;
     smt::expr frees_block;
 
     smt::expr getSize(unsigned bid) const;
 
   public:
     smt::expr writes(unsigned idx) const;
+    smt::expr writesArg(unsigned idx) const;
+    smt::expr readsArg(unsigned idx) const;
+    smt::expr accessesArgs() const;
     static CallState mkIf(const smt::expr &cond, const CallState &then,
                           const CallState &els);
     smt::expr operator==(const CallState &rhs) const;
@@ -321,6 +327,7 @@ public:
   struct FnRetData {
     smt::expr size;
     smt::expr align;
+    smt::expr family;
     smt::expr var;
 
     static FnRetData mkIf(const smt::expr &cond, const FnRetData &a,
@@ -334,8 +341,7 @@ public:
   CallState mkCallState(const std::string &fnname, bool nofree,
                         unsigned num_ptr_args, const SMTMemoryAccess &access);
   void setState(const CallState &st, const SMTMemoryAccess &access,
-                const std::vector<PtrInput> &ptr_inputs,
-                unsigned inaccessible_bid);
+                const std::vector<PtrInput> &ptr_inputs);
 
   // Allocates a new memory block and returns (pointer expr, allocated).
   // If bid is not specified, it creates a fresh block id by increasing
@@ -348,7 +354,7 @@ public:
       BlockKind blockKind, const smt::expr &precond = true,
       const smt::expr &nonnull = false,
       std::optional<unsigned> bid = std::nullopt, unsigned *bid_out = nullptr,
-      bool is_function = false);
+      bool is_function = false, unsigned family = 0);
 
   // Start lifetime of a local block.
   void startLifetime(const StateValue &ptr);
@@ -361,7 +367,7 @@ public:
   void free(const StateValue &ptr, bool unconstrained);
 
   static unsigned getStoreByteSize(const Type &ty);
-  static unsigned getInaccessibleBid(unsigned idx);
+  static unsigned getInaccessibleBid();
   void store(const smt::expr &ptr, const StateValue &val, const Type &type,
              uint64_t align, const std::set<smt::expr> &undef_vars);
   std::pair<StateValue, std::pair<smt::AndExpr, smt::expr>>
@@ -397,7 +403,8 @@ public:
   std::tuple<smt::expr, Pointer, std::set<smt::expr>>
     refined(const Memory &other, bool fncall,
             const std::vector<PtrInput> *set_ptrs = nullptr,
-            const std::vector<PtrInput> *set_ptrs_other = nullptr) const;
+            const std::vector<PtrInput> *set_ptrs_other = nullptr,
+            bool cmp_inaccessible = true) const;
 
   void escapeLocalPtr(const smt::expr &ptr, const smt::expr &is_ptr);
   void observesAddr(const Pointer &ptr, bool escapes);

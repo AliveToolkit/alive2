@@ -7,6 +7,7 @@
 #include "ir/instr.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include <vector>
 
 using namespace IR;
@@ -542,6 +543,39 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
 
   auto tci = parse_fn_tailcall(i);
 
+  // replace the call with a call to another library function
+  auto mk_call = [&](llvm::LibFunc fn, const char *name, Type &ret_ty,
+                     const vector<Value*> &args)
+                    -> pair<unique_ptr<Instr>, bool> {
+    ENSURE(!implict_attrs_(fn, attrs, param_attrs, false, args));
+    // the function may have a non-standard name in some targets,
+    // e.g., fwrite$UNIX2003
+    auto target_name = TLI.getName(fn);
+    auto call
+      = make_unique<FnCall>(ret_ty, value_name(i),
+                            target_name.empty() ? name
+                                                : '@' + target_name.str(),
+                            std::move(attrs));
+    for (unsigned idx = 0; idx != args.size(); ++idx) {
+      call->addArg(*args[idx], std::move(param_attrs[idx]));
+    }
+    RETURN_VAL(std::move(call));
+  };
+
+  auto mk_fputc = [&](Value &str, Value &file) {
+    auto &byteTy = *get_int_type(8); // FIXME
+    auto &i32 = *get_int_type(32);
+    auto load = make_unique<Load>(byteTy, value_name(i) + "#load", str, 1);
+    // LLVM sign-extends the char
+    auto load_sext
+      = make_unique<ConversionOp>(i32, value_name(i) + "#sext", *load,
+                                  ConversionOp::SExt);
+    vector<Value*> args = { load_sext.get(), &file };
+    BB.addInstr(std::move(load));
+    BB.addInstr(std::move(load_sext));
+    return mk_call(llvm::LibFunc_fputc, "@fputc", i32, args);
+  };
+
   switch (libfn) {
   case llvm::LibFunc_memset: // void* memset(void *ptr, int val, size_t bytes)
     BB.addInstr(make_unique<Memset>(*args[0], *args[1], *args[2], 1, tci));
@@ -653,31 +687,33 @@ known_call(llvm::CallInst &i, const llvm::TargetLibraryInfo &TLI,
           make_unique<UnaryOp>(*ty, value_name(i),
                                *make_intconst(0, ty->bits()), UnaryOp::Copy));
     }
-    if (size && count) {
-      auto bytes = *size * *count;
-      // (void)fwrite(const void *ptr, 1, 1, FILE *stream) ->
-      //   (void)fputc(int c, FILE *stream))
-      if (bytes == 1 && i.use_empty() && TLI.has(llvm::LibFunc_fputc)) {
-        auto &byteTy = *get_int_type(8); // FIXME
-        auto &i32 = *get_int_type(32);
-        auto load
-          = make_unique<Load>(byteTy, value_name(i) + "#load", *args[0], 1);
-        auto load_zext
-           = make_unique<ConversionOp>(i32, value_name(i) + "#zext", *load,
-                                       ConversionOp::ZExt);
-
-        ENSURE(!implict_attrs_(llvm::LibFunc_fputc, attrs, param_attrs, false,
-                               {load_zext.get(), args[3]}));
-        auto call
-          = make_unique<FnCall>(i32, value_name(i), "@fputc", std::move(attrs));
-        call->addArg(*load_zext, std::move(param_attrs[0]));
-        call->addArg(*args[3], std::move(param_attrs[1]));
-        BB.addInstr(std::move(load));
-        BB.addInstr(std::move(load_zext));
-        RETURN_VAL(std::move(call));
-      }
-    }
+    // (void)fwrite(const void *ptr, 1, 1, FILE *stream) ->
+    //   (void)fputc(int c, FILE *stream))
+    if (size && count && *size * *count == 1 && i.use_empty() &&
+        TLI.has(llvm::LibFunc_fputc))
+      return mk_fputc(*args[0], *args[3]);
     break;
+  }
+  case llvm::LibFunc_fprintf: {
+    // (void)fprintf(FILE *stream, "str") ->
+    //   (void)fwrite("str", strlen("str"), 1, FILE *stream)
+    llvm::StringRef str;
+    if (args.size() != 2 || !i.use_empty() || !TLI.has(llvm::LibFunc_fwrite) ||
+        !llvm::getConstantStringInfo(i.getArgOperand(1), str) ||
+        str.contains('%'))
+      break;
+
+    if (str.empty())
+      RETURN_VAL(
+        make_unique<UnaryOp>(*ty, value_name(i), *make_intconst(0, ty->bits()),
+                             UnaryOp::Copy));
+    if (str.size() == 1 && TLI.has(llvm::LibFunc_fputc))
+      return mk_fputc(*args[1], *args[0]);
+
+    unsigned size_t_bits = TLI.getSizeTSize(*i.getModule());
+    return mk_call(llvm::LibFunc_fwrite, "@fwrite", *get_int_type(size_t_bits),
+                   { args[1], make_intconst(str.size(), size_t_bits),
+                     make_intconst(1, size_t_bits), args[0] });
   }
   default:
     break;

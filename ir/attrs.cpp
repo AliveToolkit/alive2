@@ -10,7 +10,9 @@
 #include "ir/state_value.h"
 #include "ir/type.h"
 #include "util/compiler.h"
+#include "util/config.h"
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <numeric>
 
@@ -167,7 +169,10 @@ ostream& operator<<(ostream &os, const FnAttrs &attr) {
     os << " asm";
   if (attr.has(FnAttrs::NoFreeObj))
     os << " nofreeobj";
-  return os << attr.mem;
+  os << attr.mem;
+  if (!attr.hasDefaultVScaleRange())
+    os << " vscale_range(" << attr.vscaleMin << ", " << attr.vscaleMax << ')';
+  return os;
 }
 
 
@@ -509,7 +514,7 @@ bool FnAttrs::isNonNull() const {
 
 bool FnAttrs::poisonImpliesUB() const {
   return has(NoUndef) || has(Dereferenceable) || has(DereferenceableOrNull) ||
-         has(AllocSize) || has(NNaN);
+         has(AllocSize);
 }
 
 void FnAttrs::setFPDenormal(FPDenormalAttrs attr, unsigned bits) {
@@ -527,6 +532,22 @@ FPDenormalAttrs FnAttrs::getFPDenormal(const Type &ty) const {
   }
 }
 
+expr FnAttrs::getVScaleConstraints() const {
+  auto vscale = vscale_var();
+  // vscale is a power of two
+  uint64_t val = bit_ceil(max(config::min_vscale, vscaleMin));
+  uint64_t max_val = config::max_vscale ? config::max_vscale : 4 * val;
+  if (vscaleMax)
+    max_val = min(max_val, (uint64_t)vscaleMax);
+  max_val = min(max_val, (uint64_t)max_vector_elements);
+
+  expr ret(false);
+  for (; val <= max_val; val *= 2) {
+    ret |= vscale == val;
+  }
+  return ret;
+}
+
 bool FnAttrs::refinedBy(const FnAttrs &other) const {
   // check attributes that can't be added, removed, or changed
   unsigned attrs =
@@ -539,7 +560,8 @@ bool FnAttrs::refinedBy(const FnAttrs &other) const {
   if (has(NoReturn) && other.has(WillReturn))
     return false;
 
-  return fp_denormal == other.fp_denormal &&
+  return other.vscaleRangeIncludes(*this) &&
+         fp_denormal == other.fp_denormal &&
          fp_denormal32 == other.fp_denormal32;
 }
 
@@ -679,22 +701,26 @@ ostream& operator<<(std::ostream &os, const TailCallInfo &tci) {
 }
 
 void TailCallInfo::check(State &s, const Instr &i,
-                         const vector<PtrInput> &args, const expr *size) const {
+                         const vector<PtrInput> &args,
+                         const expr &accesses) const {
   if (type == TailCallInfo::None)
     return;
 
-  // the callee doesn't access any memory if size == 0
-  expr accesses_mem = size ? *size != 0 : expr(true);
-
   // Cannot access allocas, va_args, or byval arguments from the caller.
   // Exception: alloca or byval arg may be passed to the callee as byval
+  assert(args.empty() || accesses.isBool() || accesses.bits() == args.size());
+  unsigned idx = 0;
   for (const auto &arg : args) {
+    expr accessed = accesses.isBool() ? accesses
+                                      : accesses.extract(idx, idx) == 1;
     Pointer ptr(s.getMemory(), arg.val.value);
-    // if the ptr is poison, it can be replaced by an alloca
-    s.addUB(accesses_mem.implies(arg.val.non_poison &&
+    // if the ptr is poison and accessed, it can be replaced by an alloca
+    s.addUB(accessed.implies(
+      arg.val.non_poison &&
       (ptr.isStackAllocated() || ptr.isByval()).implies(arg.byval != 0) &&
       true // TODO: check for !var_args
     ));
+    ++idx;
   }
 
   if (type != TailCallInfo::MustTail)

@@ -32,10 +32,13 @@ public:
 
 
 class VScaleConst final : public Constant {
+  VectorType &scalable_ty; // any scalable type, to get vscale from
 public:
-  VScaleConst(Type &type) : Constant(type, "vscale") {}
+  VScaleConst(Type &type, VectorType &scalable_ty)
+    : Constant(type, "vscale"), scalable_ty(scalable_ty) {}
   StateValue toSMT(State &s) const override;
   smt::expr getTypeConstraints() const override;
+  void fixupTypes(const smt::Model &m) override;
 };
 
 

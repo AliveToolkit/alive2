@@ -46,9 +46,10 @@ extern unsigned max_offset_bits;
 // size and size of pointers (not to be confused with program pointer size).
 extern unsigned max_sizet_bits;
 
-// Concrete vscale used to give scalable vector types a fixed number of
-// elements.
-extern unsigned vscale_value;
+// Range of the vscales to check. If max_vscale is 0, check the 3 smallest powers
+// of two that the source function supports.
+extern unsigned min_vscale;
+extern unsigned max_vscale;
 
 std::ostream &dbg();
 void set_debug(std::ostream &os);

@@ -187,8 +187,15 @@ llvm::cl::opt<bool> opt_disallow_ub_exploitation(
 
 llvm::cl::opt<unsigned> opt_single_vscale(LLVM_ARGS_PREFIX "single-vscale",
   llvm::cl::desc("Check scalable vectors at this one concrete vscale, "
-                 "which must be a power of two (default=2)"),
-  llvm::cl::init(2), llvm::cl::value_desc("value"),
+                 "which must be a power of two no greater than 32768 "
+                 "(default: check the 3 smallest vscales of the source)"),
+  llvm::cl::value_desc("value"), llvm::cl::cat(alive_cmdargs));
+
+llvm::cl::opt<unsigned> opt_max_vscale(LLVM_ARGS_PREFIX "max-vscale",
+  llvm::cl::desc("Check scalable vectors at every power-of-two vscale from "
+                 "the minimum of the source's vscale_range up to this one, "
+                 "which must be a power of two no greater than 32768"),
+  llvm::cl::init(0), llvm::cl::value_desc("value"),
   llvm::cl::cat(alive_cmdargs));
 
 }

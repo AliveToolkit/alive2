@@ -32,9 +32,9 @@ using namespace util;
 // 4. nonlocal blocks returned by loads/calls:
 //      has_null_block + num_globals_src + num_ptrinputs -> ...
 // 5. a block reserved for encoding the memory touched by calls:
-//      num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall
-// 6. 1 block per inaccessiblememonly
-//      + num_inaccessiblememonly_fns ~ num_nonlocals_src - 1
+//      num_nonlocals_src - has_inaccessiblememonly_fns - has_write_fncall
+// 6. at most 1 block for inaccessible memory, shared by all functions
+//      + has_inaccessiblememonly_fns ~ num_nonlocals_src - 1
 // 7. constant global vars in target only:
 //      num_nonlocals_src ~ num_nonlocals - 1
 //            (constant globals in target only)
@@ -71,12 +71,12 @@ static bool is_constglb(unsigned bid, bool src_only = false) {
 // Return true if bid is the nonlocal block used to encode function calls' side
 // effects
 static unsigned get_fncallmem_bid() {
-  assert(has_write_fncall || num_inaccessiblememonly_fns > 0);
-  return num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall;
+  assert(has_write_fncall || has_inaccessiblememonly_fns);
+  return num_nonlocals_src - has_inaccessiblememonly_fns - has_write_fncall;
 }
 
 static bool is_fncall_mem(unsigned bid) {
-  if (!has_write_fncall && num_inaccessiblememonly_fns == 0)
+  if (!has_write_fncall && !has_inaccessiblememonly_fns)
     return false;
   return bid >= get_fncallmem_bid() && bid < num_nonlocals_src;
 }
@@ -910,7 +910,7 @@ static set<expr> extract_possible_local_bids(Memory &m, const expr &eptr) {
 }
 
 static unsigned max_program_nonlocal_bid() {
-  return num_nonlocals_src-1 - num_inaccessiblememonly_fns - has_write_fncall;
+  return num_nonlocals_src-1 - has_inaccessiblememonly_fns - has_write_fncall;
 }
 
 unsigned Memory::nextNonlocalBid() {
@@ -1026,8 +1026,7 @@ Memory::AliasSet Memory::computeAliasing(const Pointer &ptr, const expr &bytes,
 
   auto check_alias = [&](const Pointer &p, AliasSet &alias, bool local,
                          unsigned bid, const expr &offset) {
-    if (!alias.mayAlias(local, bid) &&
-        mayalias(p, local, bid, offset, bytes, align, write))
+    if (mayalias(p, local, bid, offset, bytes, align, write))
       alias.setMayAlias(local, bid);
   };
 
@@ -1063,6 +1062,8 @@ Memory::AliasSet Memory::computeAliasing(const Pointer &ptr, const expr &bytes,
       if ((local && is_local.isFalse()) || (!local && is_local.isTrue()))
         continue;
       for (unsigned i = 0, e = local ? sz_local : sz_nonlocal; i < e; ++i) {
+        if (this_alias.mayAlias(local, i))
+          continue;
         // initial memory doesn't have local ptrs stored
         if (local && is_init_memory)
           continue;
@@ -1436,12 +1437,6 @@ void Memory::mkNonlocalValAxioms(const expr &block) const {
   const char *name = "#axoff";
   TypedByte byte(Byte(*this, ::raw_load(block, offset)), DATA_ANY);
 
-  // Users may request the initial memory to be non-poisonous
-  if ((config::disable_poison_input && state->isSource()) &&
-      (does_int_mem_access() || does_ptr_mem_access())) {
-    state->addAxiom(expr::mkForAll(1, &offset, &name, !byte.isPoison()));
-  }
-
   if (!does_ptr_mem_access())
     return;
 
@@ -1454,11 +1449,11 @@ void Memory::mkNonlocalValAxioms(const expr &block) const {
     // initial memory cannot contain a pointer to fncall mem block.
     if (is_fncall_mem(upperbid)) {
       upperbid = get_fncallmem_bid() - 1;
-    } else if (has_write_fncall && !num_inaccessiblememonly_fns) {
+    } else if (has_write_fncall && !has_inaccessiblememonly_fns) {
       assert(!state->isSource()); // target-only glb vars exist
       bid_cond = bid != get_fncallmem_bid();
-    } else if (num_inaccessiblememonly_fns) {
-      bid_cond = bid.ult(num_nonlocals_src - num_inaccessiblememonly_fns
+    } else if (has_inaccessiblememonly_fns) {
+      bid_cond = bid.ult(num_nonlocals_src - has_inaccessiblememonly_fns
                                             - has_write_fncall);
       if (upperbid > num_nonlocals_src)
         bid_cond |= bid.ugt(num_nonlocals_src - 1);
@@ -1476,6 +1471,26 @@ void Memory::mkNonlocalValAxioms(const expr &block) const {
       byte.isPtr().implies(
         !loadedptr.isNocapture(false) &&
         mkIf_fold(loadedptr.isLogical(), log_cond, phy_cond))));
+}
+
+void Memory::mkInitialMemAxioms(const expr &block) const {
+  expr offset = expr::mkQVar(0, Pointer::bitsShortOffset());
+  const char *name = "#axoff";
+  TypedByte byte(Byte(*this, ::raw_load(block, offset)), DATA_ANY);
+
+  // Users may request the initial memory to be non-poisonous
+  if (config::disable_poison_input &&
+      (does_int_mem_access() || does_ptr_mem_access())) {
+    state->addAxiom(expr::mkForAll(1, &offset, &name, !byte.isPoison()));
+  }
+
+  // initial memory cannot contain a pointer to a byval block
+  if (does_ptr_mem_access() && !byval_blks.empty()) {
+    Pointer ptr = byte.ptr();
+    state->addAxiom(
+      expr::mkForAll(1, &offset, &name,
+        (byte.isPtr() && ptr.isLogical()).implies(!ptr.isByval())));
+  }
 }
 
 bool Memory::isAsmMode() const {
@@ -1540,6 +1555,7 @@ Memory Memory::dupNoRead() const {
   ret.local_blk_align = local_blk_align;
   ret.local_blk_size = local_blk_size;
   ret.local_blk_kind = local_blk_kind;
+  ret.local_blk_family = local_blk_family;
   return ret;
 }
 
@@ -1548,10 +1564,12 @@ void Memory::mkAxioms(const Memory &tgt) const {
   if (memory_unused())
     return;
 
-  // Non-local blocks cannot initially contain pointers to local blocks
-  // and no-capture pointers.
+  // Non-local blocks cannot initially contain pointers to local blocks,
+  // byval blocks, or no-capture pointers.
   for (unsigned i = skip_null(), e = numNonlocals(); i != e; ++i) {
-    mkNonlocalValAxioms(mk_block_val_array(i));
+    expr block = mk_block_val_array(i);
+    mkNonlocalValAxioms(block);
+    mkInitialMemAxioms(block);
   }
 
   auto skip_bid = [&](unsigned bid) {
@@ -1745,6 +1763,7 @@ Memory::FnRetData Memory::FnRetData::mkIf(const expr &cond, const FnRetData &a,
                                           const FnRetData &b) {
   return { expr::mkIf(cond, a.size, b.size),
            expr::mkIf(cond, a.align, b.align),
+           expr::mkIf(cond, a.family, b.family),
            expr::mkIf(cond, a.var, b.var) };
 }
 
@@ -1765,6 +1784,10 @@ Memory::mkFnRet(const char *name0, const vector<PtrInput> &ptr_inputs,
     expr align = data ? data->align
                       : expr::mkFreshVar((name + "#align").c_str(),
                                          expr::mkUInt(0, bitsAlignmentInfo()));
+    expr family
+      = data ? data->family
+             : expr::mkFreshVar((name + "#family").c_str(),
+                                expr::mkUInt(0, Pointer::bits_alloc_family));
 
     expr var
       = data ? data->var
@@ -1787,9 +1810,11 @@ Memory::mkFnRet(const char *name0, const vector<PtrInput> &ptr_inputs,
 
     static_assert((Pointer::MALLOC & 2) == 2 && (Pointer::CXX_NEW & 2) == 2);
     local_blk_kind.add(short_bid, expr::mkUInt(1, 2).concat(alloc_ty));
+    local_blk_family.add(short_bid, expr(family));
 
     return { expr::mkIf(is_null, Pointer::mkNullPointer(*this)(), ptr()),
-             { std::move(size), std::move(align), std::move(var) } };
+             { std::move(size), std::move(align), std::move(family),
+               std::move(var) } };
   }
 
   bool has_local = hasEscapedLocals();
@@ -1839,6 +1864,19 @@ expr Memory::CallState::getSize(unsigned bid) const {
                                       : expr::mkUInt(0, bits_size_t);
 }
 
+expr Memory::CallState::writesArg(unsigned idx) const {
+  return writes_args.extract(idx, idx) == 1;
+}
+
+expr Memory::CallState::readsArg(unsigned idx) const {
+  return reads_args.extract(idx, idx) == 1;
+}
+
+expr Memory::CallState::accessesArgs() const {
+  assert(writes_args.isValid() == reads_args.isValid());
+  return writes_args.isValid() ? (writes_args | reads_args) : expr(false);
+}
+
 Memory::CallState Memory::CallState::mkIf(const expr &cond,
                                           const CallState &then,
                                           const CallState &els) {
@@ -1870,7 +1908,10 @@ Memory::CallState Memory::CallState::mkIf(const expr &cond,
 
   ret.writes_block = expr::mkIf(cond, then.writes_block, els.writes_block);
   ret.frees_block = expr::mkIf(cond, then.frees_block, els.frees_block);
+  assert(then.writes_args.isValid() == els.writes_args.isValid());
+  assert(then.reads_args.isValid() == els.reads_args.isValid());
   ret.writes_args = expr::mkIf(cond, then.writes_args, els.writes_args);
+  ret.reads_args = expr::mkIf(cond, then.reads_args, els.reads_args);
   ret.non_local_liveness = expr::mkIf(cond, then.non_local_liveness,
                                       els.non_local_liveness);
   return ret;
@@ -1893,8 +1934,12 @@ expr Memory::CallState::operator==(const CallState &rhs) const {
 
   ret &= writes_block == rhs.writes_block;
   ret &= frees_block == rhs.frees_block;
+  assert(writes_args.isValid() == rhs.writes_args.isValid());
+  assert(reads_args.isValid() == rhs.reads_args.isValid());
   if (writes_args.isValid())
     ret &= writes_args == rhs.writes_args;
+  if (reads_args.isValid())
+    ret &= reads_args == rhs.reads_args;
   return ret;
 }
 
@@ -1908,7 +1953,7 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
 
   {
     unsigned num_blocks = 1;
-    unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
+    unsigned limit = num_nonlocals_src - has_inaccessiblememonly_fns;
     for (unsigned i = 0; i < limit; ++i) {
       if (!always_nowrite(i, true, true))
         ++num_blocks;
@@ -1916,10 +1961,15 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
     st.writes_block = expr::mkUInt(0, num_blocks);
   }
 
-  if (access.canWriteSomething().isFalse()) {
-    st.writes_args = expr::mkUInt(0, num_ptr_args);
-    return st;
+  if (num_ptr_args) {
+    st.reads_args
+      = expr::mkFreshVar("reads_args", expr::mkUInt(0, num_ptr_args));
+    st.writes_args
+      = expr::mkFreshVar("writes_args", expr::mkUInt(0, num_ptr_args));
   }
+
+  if (access.canWriteSomething().isFalse())
+    return st;
 
   if (!access.canWrite(MemoryAccess::Other).isFalse())
     st.non_local_sizes.resize(num_nonlocals_src, expr::mkUInt(0, bits_size_t));
@@ -1944,7 +1994,7 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
   expr only_write_inaccess = access.canOnlyWrite(MemoryAccess::Inaccessible);
 
   if (!only_write_inaccess.isTrue()) {
-    unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
+    unsigned limit = num_nonlocals_src - has_inaccessiblememonly_fns;
     for (unsigned i = 0; i < limit; ++i) {
       if (always_nowrite(i, true, true))
         continue;
@@ -1952,6 +2002,11 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
         expr::mkFreshVar("blk_val", mk_block_val_array(i)));
     }
     st.writes_block = expr::mkFreshVar("writes_block", st.writes_block);
+    // tgt's call may have weaker attributes, but it still can't write to
+    // inaccessible memory if src's doesn't. Clear bit 0 (inaccessible memory).
+    st.writes_block
+      = mkIf_fold(access.canWrite(MemoryAccess::Inaccessible), st.writes_block,
+                  st.writes_block & expr::mkInt(-2, st.writes_block));
     assert(st.writes_block.bits() == st.non_local_block_val.size());
   }
   else if (!only_write_inaccess.isFalse()) {
@@ -1961,9 +2016,6 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
     else
       st.writes_block = std::move(var);
   }
-
-  st.writes_args
-    = expr::mkFreshVar("writes_args", expr::mkUInt(0, num_ptr_args));
 
   if (num_nonlocals_src && !nofree) {
     auto may_free = access.canAccess(MemoryAccess::Other) ||
@@ -1987,8 +2039,7 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
 
 void Memory::setState(const Memory::CallState &st,
                       const SMTMemoryAccess &access,
-                      const vector<PtrInput> &ptr_inputs,
-                      unsigned inaccessible_bid) {
+                      const vector<PtrInput> &ptr_inputs) {
   assert(has_fncall);
 
   if (access.canWriteSomething().isFalse())
@@ -2002,12 +2053,12 @@ void Memory::setState(const Memory::CallState &st,
   // 1) Havoc memory
 
   expr only_write_inaccess = access.canOnlyWrite(MemoryAccess::Inaccessible);
-  if (!only_write_inaccess.isFalse()) {
-    assert(inaccessible_bid != -1u);
-    unsigned bid = getInaccessibleBid(inaccessible_bid);
+  expr write_inaccess = access.canWrite(MemoryAccess::Inaccessible);
+  if (has_inaccessiblememonly_fns && !write_inaccess.isFalse()) {
+    unsigned bid = getInaccessibleBid();
     assert(non_local_block_val[bid].undef.empty());
     auto &cur_val = non_local_block_val[bid].val;
-    cur_val = mk_block_if(only_write_inaccess && st.writes(0),
+    cur_val = mk_block_if(write_inaccess && st.writes(0),
                           st.non_local_block_val[0], cur_val);
   }
 
@@ -2015,24 +2066,8 @@ void Memory::setState(const Memory::CallState &st,
 
   if (!only_write_inaccess.isTrue()) {
     unsigned idx = 1;
-    unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
+    unsigned limit = num_nonlocals_src - has_inaccessiblememonly_fns;
     const auto written_blocks = st.non_local_block_val.size();
-
-    // These constraints can't depend on the number of bids allocated so far, as
-    // that number may differ between src & tgt.
-    if (written_blocks > 1) {
-      unsigned arg_idx = 0;
-      for (auto &ptr_in : ptr_inputs) {
-        expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
-        expr cond = !ptr_in.nowrite &&
-                    ptr_in.byval == 0 &&
-                    access.canWrite(MemoryAccess::Args) &&
-                    writes;
-        state->addUB(cond.implies(ptr_in.val.non_poison));
-        state->addUB(ptr_in.nowrite.implies(!writes));
-        ++arg_idx;
-      }
-    }
 
     for (unsigned bid = 0; bid < limit && idx < written_blocks; ++bid) {
       if (always_nowrite(bid, true, true))
@@ -2043,7 +2078,7 @@ void Memory::setState(const Memory::CallState &st,
       if (!is_fncall_mem(bid)) {
         unsigned arg_idx = 0;
         for (auto &ptr_in : ptr_inputs) {
-          expr writes = st.writes_args.extract(arg_idx, arg_idx) == 1;
+          expr writes = st.writesArg(arg_idx);
           expr cond = !ptr_in.nowrite &&
                       ptr_in.byval == 0 &&
                       access.canWrite(MemoryAccess::Args) &&
@@ -2077,17 +2112,18 @@ void Memory::setState(const Memory::CallState &st,
   if (!st.non_local_liveness.isAllOnes()) {
     expr one  = expr::mkUInt(1, num_nonlocals);
     expr zero = expr::mkUInt(0, one);
-    expr mask = always_nowrite(0) ? one : zero;
+    expr can_free = zero;
     expr may_free = access.canAccess(MemoryAccess::Other) ||
                     access.canAccess(MemoryAccess::Inaccessible);
 
     for (unsigned bid = always_nowrite(0); bid < num_nonlocals; ++bid) {
+      if (is_fncall_mem(bid))
+        continue;
       expr heap = Pointer(*this, bid, false).isHeapAllocated();
-      mask = mask | expr::mkIf(heap && may_free && !is_fncall_mem(bid) &&
-                                 st.frees_block.extract(bid, bid) == 1,
-                               zero,
-                               one << expr::mkUInt(bid, one));
+      can_free = can_free | expr::mkIf(heap && may_free,
+                                       one << expr::mkUInt(bid, one), zero);
     }
+    expr mask = ~(st.frees_block & can_free);
 
     // functions can free an object, but cannot bring a dead one back to live
     non_local_block_liveness
@@ -2184,7 +2220,8 @@ void Memory::mkLocalDisjAddrAxioms(const expr &allocated, const expr &short_bid,
 pair<expr, expr>
 Memory::alloc(const expr *size, uint64_t align, BlockKind blockKind,
               const expr &precond, const expr &nonnull,
-              optional<unsigned> bidopt, unsigned *bid_out, bool is_function) {
+              optional<unsigned> bidopt, unsigned *bid_out, bool is_function,
+              unsigned family) {
   assert(!memory_unused());
 
   // Produce a local block if blockKind is heap or stack.
@@ -2262,6 +2299,9 @@ Memory::alloc(const expr *size, uint64_t align, BlockKind blockKind,
     .add(short_bid, std::move(align_expr));
   (is_local ? local_blk_kind : non_local_blk_kind)
     .add(short_bid, expr::mkUInt(alloc_ty, 3));
+  if (is_local)
+    local_blk_family.add(short_bid,
+                         expr::mkUInt(family, Pointer::bits_alloc_family));
 
   if (Pointer(*this, bid, is_local).isBlkSingleByte()) {
     if (is_local)
@@ -2335,9 +2375,9 @@ void Memory::free(const StateValue &ptr, bool unconstrained) {
   }
 }
 
-unsigned Memory::getInaccessibleBid(unsigned idx) {
-  assert(idx < num_inaccessiblememonly_fns);
-  unsigned bid = num_nonlocals_src - num_inaccessiblememonly_fns + idx;
+unsigned Memory::getInaccessibleBid() {
+  assert(has_inaccessiblememonly_fns);
+  unsigned bid = num_nonlocals_src - 1;
   assert(is_fncall_mem(bid));
   return bid;
 }
@@ -2816,7 +2856,8 @@ expr Memory::bytesRefined(const Pointer &src0, Memory &other,
 tuple<expr, Pointer, set<expr>>
 Memory::refined(const Memory &other, bool fncall,
                 const vector<PtrInput> *set_ptrs,
-                const vector<PtrInput> *set_ptrs2) const {
+                const vector<PtrInput> *set_ptrs2,
+                bool cmp_inaccessible) const {
   if (num_nonlocals == 0)
     return { true, Pointer(*this, expr()), {} };
 
@@ -2869,12 +2910,8 @@ Memory::refined(const Memory &other, bool fncall,
       if (has_write_fncall)
         block_alias.setMayAlias(false, get_fncallmem_bid());
 
-      if (!fncall) {
-        for (unsigned bid = num_nonlocals_src - num_inaccessiblememonly_fns;
-             bid < num_nonlocals_src; ++bid) {
-          block_alias.setMayAlias(false, bid);
-        }
-      }
+      if (cmp_inaccessible && has_inaccessiblememonly_fns)
+        block_alias.setMayAlias(false, getInaccessibleBid());
     }
   }
 
@@ -3129,6 +3166,7 @@ Memory Memory::mkIf(const expr &cond, Memory &&then, Memory &&els) {
   ret.local_blk_size.add(els.local_blk_size);
   ret.local_blk_align.add(els.local_blk_align);
   ret.local_blk_kind.add(els.local_blk_kind);
+  ret.local_blk_family.add(els.local_blk_family);
   ret.non_local_blk_size
     = FunctionExpr::mkIf(cond, then.non_local_blk_size, els.non_local_blk_size);
   ret.non_local_blk_align.add(els.non_local_blk_align);

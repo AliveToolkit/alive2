@@ -2,6 +2,7 @@
 // Distributed under the MIT license that can be found in the LICENSE file.
 
 #include "cache/cache.h"
+#include "ir/globals.h"
 #include "llvm_util/llvm2alive.h"
 #include "llvm_util/utils.h"
 #include "smt/smt.h"
@@ -39,6 +40,12 @@ llvm::cl::opt<string> opt_file(llvm::cl::Positional,
   llvm::cl::desc("bitcode_file"), llvm::cl::Required,
   llvm::cl::value_desc("filename"), llvm::cl::cat(alive_cmdargs));
 
+llvm::cl::opt<unsigned> opt_vscale("vscale",
+  llvm::cl::desc("Value of vscale, which must be a power of two no greater "
+                 "than 32768 (default=2)"),
+  llvm::cl::init(2), llvm::cl::value_desc("value"),
+  llvm::cl::cat(alive_cmdargs));
+
 StateValue eval(const Result &r, const StateValue &v) {
   auto &m = r.getModel();
   return { m[v.value], m[v.non_poison] };
@@ -61,7 +68,13 @@ StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
       cerr << "Internal ERROR: program doesn't type check!\n\n";
       return {};
     }
-    assert(types.hasSingleTyping());
+    types.fixupTypes(*Func);
+
+    ++types;
+    if (types || types.hasError()) {
+      cerr << "Internal ERROR: program has more than one typing!\n\n";
+      return {};
+    }
   }
 
   auto error = [&](const Result &r) {
@@ -81,6 +94,14 @@ StateValue exec(llvm::Function &F, llvm::TargetLibraryInfoWrapperPass &TLI) {
     }
     return true;
   };
+
+  // Only the function's inputs can be nocapture pointers. If there are none,
+  // skip the expensive check for captured pointers on return.
+  has_nocapture = false;
+  for (auto &v : Func->getInputs()) {
+    auto *in = dynamic_cast<const Input*>(&v);
+    has_nocapture |= in && in->hasAttribute(ParamAttrs::NoCapture);
+  }
 
   try {
     State state(*Func, true);
@@ -233,6 +254,14 @@ If it doesn't exist, alive-exec executes every function in the bitcode file.
 
 #define ARGS_MODULE_VAR M
 #include "llvm_util/cmd_args_def.h"
+
+  // programs are executed with a single concrete vscale
+  if (has_single_vscale || has_max_vscale) {
+    cerr << "Alive2: use -vscale to set the value of vscale\n";
+    return -1;
+  }
+  check_vscale(opt_vscale, "vscale");
+  config::min_vscale = config::max_vscale = opt_vscale;
 
   if (llvm::verifyModule(*M.get(), &llvm::errs())) {
     cerr << "Input file is broken\n";

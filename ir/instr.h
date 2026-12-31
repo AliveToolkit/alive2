@@ -922,7 +922,7 @@ class GEP final : public MemInstr {
   struct Index {
     uint64_t size;
     Value *value;
-    bool scalable;
+    VectorType *scalable_ty; // if set, size is multiplied by its vscale
 
     uint64_t getStride() const;
   };
@@ -940,7 +940,7 @@ public:
     nusw |= inbounds;
   }
 
-  void addIdx(uint64_t obj_size, Value &idx, bool scalable = false);
+  void addIdx(uint64_t obj_size, Value &idx, VectorType *scalable_ty = nullptr);
   Value& getPtr() const { return *ptr; }
   auto& getIdxs() const { return idxs; }
   bool isInBounds() const { return inbounds; }
@@ -959,6 +959,7 @@ public:
   void print(std::ostream &os) const override;
   StateValue toSMT(State &s) const override;
   smt::expr getTypeConstraints(const Function &f) const override;
+  void fixupTypes(const smt::Model &m) override;
   std::unique_ptr<Instr>
     dup(Function &f, const std::string &suffix) const override;
 };
@@ -1432,12 +1433,69 @@ public:
 };
 
 
-class VPMask final : public Instr {
-  Value *mask, *evl;
+// llvm.vector.extract. The index is as written in the IR: it is multiplied by
+// vscale if the result is a scalable vector
+class VectorExtract final : public Instr {
+  Value *vec;
+  uint64_t idx;
 
 public:
-  VPMask(Type &type, std::string &&name, Value &mask, Value &evl)
-    : Instr(type, std::move(name)), mask(&mask), evl(&evl) {}
+  VectorExtract(Type &type, std::string &&name, Value &vec, uint64_t idx)
+    : Instr(type, std::move(name)), vec(&vec), idx(idx) {}
+
+  uint64_t getIdx() const { return idx; }
+  std::vector<Value*> operands() const override;
+  bool propagatesPoison() const override;
+  bool hasSideEffects() const override;
+  void rauw(const Value &what, Value &with) override;
+  void print(std::ostream &os) const override;
+  StateValue toSMT(State &s) const override;
+  smt::expr getTypeConstraints(const Function &f) const override;
+  std::unique_ptr<Instr>
+    dup(Function &f, const std::string &suffix) const override;
+};
+
+
+// llvm.vector.insert. The index is as written in the IR: it is multiplied by
+// vscale if the subvector is a scalable vector
+class VectorInsert final : public Instr {
+  Value *vec, *subvec;
+  uint64_t idx;
+
+public:
+  VectorInsert(Type &type, std::string &&name, Value &vec, Value &subvec,
+               uint64_t idx)
+    : Instr(type, std::move(name)), vec(&vec), subvec(&subvec), idx(idx) {}
+
+  uint64_t getIdx() const { return idx; }
+  std::vector<Value*> operands() const override;
+  bool propagatesPoison() const override;
+  bool hasSideEffects() const override;
+  void rauw(const Value &what, Value &with) override;
+  void print(std::ostream &os) const override;
+  StateValue toSMT(State &s) const override;
+  smt::expr getTypeConstraints(const Function &f) const override;
+  std::unique_ptr<Instr>
+    dup(Function &f, const std::string &suffix) const override;
+};
+
+
+// Combines the mask and evl arguments of a VP intrinsic into a single mask
+class VPMask final : public Instr {
+public:
+  // Which lanes are poison if evl is larger than the vector:
+  // all of them, or only those not disabled by mask
+  enum EvlOOB { PoisonAll, PoisonEnabled };
+
+private:
+  Value *mask, *evl;
+  EvlOOB evl_oob;
+
+public:
+  VPMask(Type &type, std::string &&name, Value &mask, Value &evl,
+         EvlOOB evl_oob)
+    : Instr(type, std::move(name)), mask(&mask), evl(&evl),
+      evl_oob(evl_oob) {}
 
   std::vector<Value*> operands() const override;
   bool propagatesPoison() const override;

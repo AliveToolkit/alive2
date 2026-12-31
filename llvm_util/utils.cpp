@@ -43,6 +43,8 @@ FloatType bfloat_type("bfloat", FloatType::BFloat);
 
 // cache complex types
 unordered_map<const llvm::Type*, unique_ptr<Type>> type_cache;
+vector<unique_ptr<Type>> padding_types;
+vector<VectorType*> scalable_types;
 unsigned type_id_counter; // for unnamed types
 
 Function *current_fn;
@@ -72,14 +74,28 @@ bool hasOpaqueType(llvm::Type *ty) {
 
 namespace llvm_util {
 
-// Bytes of padding when bits are stored in space, at the configured vscale.
-static uint64_t layout_padding(llvm::TypeSize space, llvm::TypeSize bits) {
+// Get the type of the padding needed to store bits in space.
+// It's set to nullptr if there's no padding. Returns false on error.
+static bool get_padding_type(llvm::TypeSize space, llvm::TypeSize bits,
+                             Type *&ty) {
   assert(space.isScalable() == bits.isScalable());
-  auto scale = space.isScalable() ? util::config::vscale_value : 1;
-  auto sz = llvm::divideCeil(bits.getKnownMinValue() * scale, 8);
-  auto space_sz = space.getKnownMinValue() * scale;
-  assert(sz <= space_sz);
-  return space_sz - sz;
+  uint64_t space_bytes = space.getKnownMinValue();
+  uint64_t data_bits = bits.getKnownMinValue();
+  assert(data_bits <= 8 * space_bytes);
+  ty = nullptr;
+
+  if (space.isScalable()) {
+    if (data_bits != 8 * space_bytes)
+      ty = padding_types.emplace_back(make_unique<ScalablePaddingType>(
+             "ty_" + to_string(type_id_counter++), space_bytes, data_bits))
+             .get();
+    return true;
+  }
+
+  auto padding = space_bytes - llvm::divideCeil(data_bits, 8);
+  if (padding != 0)
+    ty = get_int_type(8 * padding);
+  return padding == 0 || ty;
 }
 
 FastMathFlags parse_fmath(llvm::Instruction &i) {
@@ -196,16 +212,14 @@ Type* llvm_type2alive(const llvm::Type *ty) {
         auto ofs_next = i + 1 == strty->getNumElements() ?
                           layout->getSizeInBytes() :
                           layout->getElementOffset(i + 1);
-        auto padding = layout_padding(ofs_next - layout->getElementOffset(i),
-                                      DL->getTypeSizeInBits(e));
-        if (padding != 0) {
-          unsigned padsz = 8 * padding;
-          auto padding_ty = llvm::IntegerType::get(strty->getContext(), padsz);
-          if (auto ty = llvm_type2alive(padding_ty)) {
-            elems.push_back(ty);
-            is_padding.push_back(true);
-          } else
-            return nullptr;
+        Type *padding_ty;
+        if (!get_padding_type(ofs_next - layout->getElementOffset(i),
+                              DL->getTypeSizeInBits(e), padding_ty))
+          return nullptr;
+
+        if (padding_ty) {
+          elems.push_back(padding_ty);
+          is_padding.push_back(true);
         }
       }
       cache = make_unique<StructType>("ty_" + to_string(type_id_counter++),
@@ -224,13 +238,17 @@ Type* llvm_type2alive(const llvm::Type *ty) {
         return nullptr;
       uint64_t count = elems;
       if (vty->isScalableTy())
-        count *= util::config::vscale_value;
+        count *= util::config::min_vscale;
       if (!count || count > max_vector_elements) {
         *out << "ERROR: Vector type is too large\n";
         return nullptr;
       }
-      cache = make_unique<VectorType>("ty_" + to_string(type_id_counter++),
-                                      elems, *ety, vty->isScalableTy());
+      auto new_ty
+        = make_unique<VectorType>("ty_" + to_string(type_id_counter++), elems,
+                                  *ety, vty->isScalableTy());
+      if (new_ty->isScalable())
+        scalable_types.emplace_back(new_ty.get());
+      cache = std::move(new_ty);
     }
     return cache.get();
   }
@@ -249,14 +267,9 @@ Type* llvm_type2alive(const llvm::Type *ty) {
         auto sz_with_padding = DL->getTypeAllocSize(elemty);
         assert(DL->getTypeAllocSize(const_cast<llvm::ArrayType *>(aty)) ==
                sz_with_padding * elems);
-        auto padding = layout_padding(sz_with_padding,
-                                      DL->getTypeSizeInBits(elemty));
-        if (padding != 0) {
-          paddingTy = llvm_type2alive(llvm::IntegerType::get(
-            aty->getContext(), 8 * padding));
-          if (!paddingTy)
-            return nullptr;
-        }
+        if (!get_padding_type(sz_with_padding, DL->getTypeSizeInBits(elemty),
+                              paddingTy))
+          return nullptr;
       } else if (!elemty->isScalableTy())
         return nullptr;
       cache = make_unique<ArrayType>("ty_" + to_string(type_id_counter++),
@@ -547,6 +560,11 @@ void reset_state() {
   value_cache.clear();
   value_names.clear();
   value_id_counter = 0;
+
+  // types are shared between functions; forget the last vscale verified
+  for (auto *ty : scalable_types) {
+    ty->resetVScale();
+  }
 }
 
 void reset_state(Function &f) {
