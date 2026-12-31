@@ -893,6 +893,10 @@ static StateValue fm_poison(State &s, expr a, const expr &ap,
 // unchanged
 static StateValue fm_identity(State &s, const StateValue &v, const Type &ty,
                               FastMathFlags fmath) {
+  // A rewrite requires all the instructions of the expression to have the flag.
+  // There's nothing to rewrite in an instruction that doesn't compute anything.
+  fmath.flags &= FastMathFlags::NNaN | FastMathFlags::NInf | FastMathFlags::NSZ;
+
   if (fmath.isNone())
     return v;
 
@@ -2077,6 +2081,8 @@ FpConversionOp::FpConversionOp(Type &type, std::string &&name, Value &val,
     break;
   }
   switch (op) {
+  case SIntToFP:
+  case UIntToFP:
   case FPTrunc:
   case FPExt:
     break;
@@ -2121,10 +2127,10 @@ void FpConversionOp::print(ostream &os) const {
   if (constrained)
     os << "constrained_";
   os << str;
-  if (flags & NNEG)
-    os << "nneg ";
   if (!fmath.isNone())
     os << fmath;
+  if (flags & NNEG)
+    os << "nneg ";
   os << *val << print_type(getType(), " to ", "");
   if (!rm.isDefault())
     os << ", rounding=" << rm;
@@ -2249,11 +2255,13 @@ StateValue FpConversionOp::toSMT(State &s) const {
       StateValue ret = round_value(s, rm, np, fn_rm);
       np.add(std::move(ret.non_poison));
 
-      return {to_type.isFloatType() ? to_type.getAsFloatType()->fromFloat(
-                                          s, ret.value, from_type,
-                                          from_type.isFloatType(), sv.value)
-                                    : std::move(ret.value),
-              np()};
+      if (!to_type.isFloatType())
+        return { std::move(ret.value), np() };
+
+      ret = { to_type.getAsFloatType()->fromFloat(s, ret.value, from_type,
+                                                  from_type.isFloatType(),
+                                                  sv.value), np() };
+      return fm_identity(s, ret, to_type, fmath);
     };
 
   if (getType().isVectorType()) {
