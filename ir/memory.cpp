@@ -32,9 +32,9 @@ using namespace util;
 // 4. nonlocal blocks returned by loads/calls:
 //      has_null_block + num_globals_src + num_ptrinputs -> ...
 // 5. a block reserved for encoding the memory touched by calls:
-//      num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall
+//      num_nonlocals_src - has_inaccessiblememonly_fns - has_write_fncall
 // 6. at most 1 block for inaccessible memory, shared by all functions
-//      + num_inaccessiblememonly_fns ~ num_nonlocals_src - 1
+//      + has_inaccessiblememonly_fns ~ num_nonlocals_src - 1
 // 7. constant global vars in target only:
 //      num_nonlocals_src ~ num_nonlocals - 1
 //            (constant globals in target only)
@@ -71,12 +71,12 @@ static bool is_constglb(unsigned bid, bool src_only = false) {
 // Return true if bid is the nonlocal block used to encode function calls' side
 // effects
 static unsigned get_fncallmem_bid() {
-  assert(has_write_fncall || num_inaccessiblememonly_fns > 0);
-  return num_nonlocals_src - num_inaccessiblememonly_fns - has_write_fncall;
+  assert(has_write_fncall || has_inaccessiblememonly_fns);
+  return num_nonlocals_src - has_inaccessiblememonly_fns - has_write_fncall;
 }
 
 static bool is_fncall_mem(unsigned bid) {
-  if (!has_write_fncall && num_inaccessiblememonly_fns == 0)
+  if (!has_write_fncall && !has_inaccessiblememonly_fns)
     return false;
   return bid >= get_fncallmem_bid() && bid < num_nonlocals_src;
 }
@@ -910,7 +910,7 @@ static set<expr> extract_possible_local_bids(Memory &m, const expr &eptr) {
 }
 
 static unsigned max_program_nonlocal_bid() {
-  return num_nonlocals_src-1 - num_inaccessiblememonly_fns - has_write_fncall;
+  return num_nonlocals_src-1 - has_inaccessiblememonly_fns - has_write_fncall;
 }
 
 unsigned Memory::nextNonlocalBid() {
@@ -1456,11 +1456,11 @@ void Memory::mkNonlocalValAxioms(const expr &block,
     // initial memory cannot contain a pointer to fncall mem block.
     if (is_fncall_mem(upperbid)) {
       upperbid = get_fncallmem_bid() - 1;
-    } else if (has_write_fncall && !num_inaccessiblememonly_fns) {
+    } else if (has_write_fncall && !has_inaccessiblememonly_fns) {
       assert(!state->isSource()); // target-only glb vars exist
       bid_cond = bid != get_fncallmem_bid();
-    } else if (num_inaccessiblememonly_fns) {
-      bid_cond = bid.ult(num_nonlocals_src - num_inaccessiblememonly_fns
+    } else if (has_inaccessiblememonly_fns) {
+      bid_cond = bid.ult(num_nonlocals_src - has_inaccessiblememonly_fns
                                             - has_write_fncall);
       if (upperbid > num_nonlocals_src)
         bid_cond |= bid.ugt(num_nonlocals_src - 1);
@@ -1945,7 +1945,7 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
 
   {
     unsigned num_blocks = 1;
-    unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
+    unsigned limit = num_nonlocals_src - has_inaccessiblememonly_fns;
     for (unsigned i = 0; i < limit; ++i) {
       if (!always_nowrite(i, true, true))
         ++num_blocks;
@@ -1986,7 +1986,7 @@ Memory::mkCallState(const string &fnname, bool nofree, unsigned num_ptr_args,
   expr only_write_inaccess = access.canOnlyWrite(MemoryAccess::Inaccessible);
 
   if (!only_write_inaccess.isTrue()) {
-    unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
+    unsigned limit = num_nonlocals_src - has_inaccessiblememonly_fns;
     for (unsigned i = 0; i < limit; ++i) {
       if (always_nowrite(i, true, true))
         continue;
@@ -2046,7 +2046,7 @@ void Memory::setState(const Memory::CallState &st,
 
   expr only_write_inaccess = access.canOnlyWrite(MemoryAccess::Inaccessible);
   expr write_inaccess = access.canWrite(MemoryAccess::Inaccessible);
-  if (num_inaccessiblememonly_fns && !write_inaccess.isFalse()) {
+  if (has_inaccessiblememonly_fns && !write_inaccess.isFalse()) {
     unsigned bid = getInaccessibleBid();
     assert(non_local_block_val[bid].undef.empty());
     auto &cur_val = non_local_block_val[bid].val;
@@ -2058,7 +2058,7 @@ void Memory::setState(const Memory::CallState &st,
 
   if (!only_write_inaccess.isTrue()) {
     unsigned idx = 1;
-    unsigned limit = num_nonlocals_src - num_inaccessiblememonly_fns;
+    unsigned limit = num_nonlocals_src - has_inaccessiblememonly_fns;
     const auto written_blocks = st.non_local_block_val.size();
 
     for (unsigned bid = 0; bid < limit && idx < written_blocks; ++bid) {
@@ -2368,7 +2368,7 @@ void Memory::free(const StateValue &ptr, bool unconstrained) {
 }
 
 unsigned Memory::getInaccessibleBid() {
-  assert(num_inaccessiblememonly_fns == 1);
+  assert(has_inaccessiblememonly_fns);
   unsigned bid = num_nonlocals_src - 1;
   assert(is_fncall_mem(bid));
   return bid;
@@ -2902,7 +2902,7 @@ Memory::refined(const Memory &other, bool fncall,
       if (has_write_fncall)
         block_alias.setMayAlias(false, get_fncallmem_bid());
 
-      if (cmp_inaccessible && num_inaccessiblememonly_fns)
+      if (cmp_inaccessible && has_inaccessiblememonly_fns)
         block_alias.setMayAlias(false, getInaccessibleBid());
     }
   }

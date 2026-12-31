@@ -1190,7 +1190,7 @@ static void calculateAndInitConstants(Transform &t) {
   has_ptr_arg = false;
   has_initializes_attr = false;
 
-  num_inaccessiblememonly_fns = 0;
+  has_inaccessiblememonly_fns = false;
 
   // Minimum access size (in bytes)
   optional<uint64_t> min_access_size;
@@ -1280,11 +1280,11 @@ static void calculateAndInitConstants(Transform &t) {
               (mem.canWrite(MemoryAccess::Inaccessible) &&
                !mem.canWrite(MemoryAccess::Other)) ||
               (!call->isIndirect() && fn->getGlobalVar(call->getFnName())))
-            num_inaccessiblememonly_fns = 1;
+            has_inaccessiblememonly_fns = true;
         }
         if (call->isIndirect()) {
           has_indirect_fncalls = true;
-          num_inaccessiblememonly_fns = 1;
+          has_inaccessiblememonly_fns = true;
         }
       }
 
@@ -1371,7 +1371,7 @@ static void calculateAndInitConstants(Transform &t) {
                    does_ptr_load || does_ptr_store || has_fncall || has_int2ptr;
 
   num_nonlocals_src = num_globals_src + num_ptrinputs + num_nonlocals_inst_src +
-                      num_inaccessiblememonly_fns + has_null_block;
+                      has_inaccessiblememonly_fns + has_null_block;
 
   null_is_dereferenceable = t.src.getFnAttrs().has(FnAttrs::NullPointerIsValid);
 
@@ -1483,8 +1483,8 @@ static void calculateAndInitConstants(Transform &t) {
                   << "\nnum_locals_tgt: " << num_locals_tgt
                   << "\nnum_nonlocals_src: " << num_nonlocals_src
                   << "\nnum_nonlocals: " << num_nonlocals
-                  << "\nnum_inaccessiblememonly_fns: "
-                    << num_inaccessiblememonly_fns
+                  << "\nhas_inaccessiblememonly_fns: "
+                    << has_inaccessiblememonly_fns
                   << "\nbits_for_bid: " << bits_for_bid
                   << "\nbits_for_offset: " << bits_for_offset
                   << "\nbits_size_t: " << bits_size_t
