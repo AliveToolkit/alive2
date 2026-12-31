@@ -1473,6 +1473,7 @@ static void calculateAndInitConstants(Transform &t) {
   memcmp_unroll_cnt = 10;
 
   little_endian = t.src.isLittleEndian();
+  has_target_nans = t.src.hasTargetNaNs();
 
   if (config::debug)
     config::dbg() << "\nnum_locals_src: " << num_locals_src
@@ -1496,6 +1497,7 @@ static void calculateAndInitConstants(Transform &t) {
                   << "\nstrlen_unroll_cnt: " << strlen_unroll_cnt
                   << "\nmemcmp_unroll_cnt: " << memcmp_unroll_cnt
                   << "\nlittle_endian: " << little_endian
+                  << "\nhas_target_nans: " << has_target_nans
                   << "\nnullptr_is_used: " << has_null_pointer
                   << "\nobserves_addresses: " << observes_addresses
                   << "\nhas_null_block: " << has_null_block

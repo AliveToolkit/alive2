@@ -22,6 +22,7 @@
 #include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/ModRef.h"
+#include "llvm/TargetParser/Triple.h"
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
@@ -2189,9 +2190,14 @@ public:
     if (!type)
       return {};
 
+    // LangRef: the set of extra NaN payloads is empty on x86 and ARM
+    auto &triple = f.getParent()->getTargetTriple();
+    bool has_target_nans = !triple.isX86() && !triple.isARM() &&
+                           !triple.isThumb() && !triple.isAArch64();
+
     Function Fn(*type, f.getName().str(), 8 * DL().getPointerSize(),
                 DL().getIndexSizeInBits(0), DL().isLittleEndian(),
-                f.isVarArg());
+                f.isVarArg(), has_target_nans);
     reset_state(Fn);
 
     alive_fn = &Fn;

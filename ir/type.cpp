@@ -496,16 +496,20 @@ expr FloatType::fromFloat(State &s, const expr &fp, const Type &from_type0,
 
   // 4) target specific preferred QNaN (a set, possibly empty)
   // approximated by adding just one more value
-  auto preferred_qnan_fraction
-    = expr::mkVar("#preferred_qnan", expr::mkUInt(0, fraction_bits - 1));
-  exprs.add(expr::mkUInt(1, 1).concat(preferred_qnan_fraction), expr(true));
+  if (has_target_nans) {
+    auto preferred_qnan_fraction
+      = expr::mkVar("#preferred_qnan", expr::mkUInt(0, fraction_bits - 1));
+    exprs.add(expr::mkUInt(1, 1).concat(preferred_qnan_fraction), expr(true));
+  }
 
   auto [fraction, domain, choice_var, pre] = std::move(exprs)();
   assert(!domain.isValid() || domain.isTrue());
   expr nan = var.sign().concat(expr::mkInt(-1, expBits())).concat(fraction);
   assert(isNaNInt(nan));
 
-  s.addNonDetVar(std::move(choice_var));
+  // there's nothing to choose if there's a single option
+  if (choice_var.isValid())
+    s.addNonDetVar(std::move(choice_var));
   s.addPre(std::move(pre));
 
   return expr::mkIf(isnan, nan, val);

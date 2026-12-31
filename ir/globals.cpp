@@ -29,6 +29,7 @@ unsigned bits_byte = 8;
 unsigned strlen_unroll_cnt = 8;
 unsigned memcmp_unroll_cnt = 8;
 bool little_endian = true;
+bool has_target_nans = true;
 bool observes_addresses = true;
 bool has_int2ptr = true;
 bool has_alloca = true;

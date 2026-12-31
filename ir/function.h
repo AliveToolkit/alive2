@@ -87,6 +87,7 @@ class Function final {
   unsigned bits_ptr_offset = 64;
   bool little_endian = true;
   bool is_var_args = false;
+  bool has_target_nans = true;
 
   // constants used in this function
   std::vector<std::unique_ptr<Value>> constants;
@@ -117,10 +118,10 @@ public:
   Function() = default;
   Function(Type &type, std::string &&name, unsigned bits_pointers = 64,
            unsigned bits_ptr_offset = 64, bool little_endian = true,
-           bool is_var_args = false)
+           bool is_var_args = false, bool has_target_nans = true)
     : type(&type), name(std::move(name)), bits_pointers(bits_pointers),
       bits_ptr_offset(bits_ptr_offset), little_endian(little_endian),
-      is_var_args(is_var_args) {}
+      is_var_args(is_var_args), has_target_nans(has_target_nans) {}
 
   const IR::Type& getType() const { return type ? *type : Type::voidTy; }
   void setType(IR::Type &t) { type = &t; }
@@ -184,6 +185,7 @@ public:
   unsigned bitsPointers() const { return bits_pointers; }
   unsigned bitsPtrOffset() const { return bits_ptr_offset; }
   bool isLittleEndian() const { return little_endian; }
+  bool hasTargetNaNs() const { return has_target_nans; }
   bool isVarArgs() const { return is_var_args; }
 
   void syncDataWithSrc(Function &src);

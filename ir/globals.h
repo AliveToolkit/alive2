@@ -56,6 +56,9 @@ extern unsigned memcmp_unroll_cnt;
 
 extern bool little_endian;
 
+/// Whether FP operations may return NaNs with a target-specific payload
+extern bool has_target_nans;
+
 /// Whether pointer addresses are observed
 extern bool observes_addresses;
 extern bool has_int2ptr;
