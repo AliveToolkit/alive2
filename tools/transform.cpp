@@ -1199,6 +1199,7 @@ static void calculateAndInitConstants(Transform &t) {
   unsigned min_vect_elem_sz = 0;
   bool does_mem_access = false;
   bool compares_bytes = false;
+  bool has_byval_input = false;
 
   auto update_min_vect_sz = [&](const Type &ty) {
     auto elemsz = minVectorElemSize(ty);
@@ -1245,6 +1246,7 @@ static void calculateAndInitConstants(Transform &t) {
         does_mem_access = true;
       }
       if (i->hasAttribute(ParamAttrs::ByVal)) {
+        has_byval_input = true;
         does_mem_access = true;
         uint64_t sz = i->getAttributes().blockSize;
         min_global_size = min_global_size != UINT64_MAX
@@ -1367,8 +1369,11 @@ static void calculateAndInitConstants(Transform &t) {
 
   // check if null block is needed
   // Global variables cannot be null pointers
+  // Initial memory can't have pointers to byval blocks, so make sure there's
+  // another block that pointers in memory can refer to.
   has_null_block = num_null_ptrinputs > 0 || has_null_pointer ||
-                   does_ptr_load || does_ptr_store || has_fncall || has_int2ptr;
+                   does_ptr_load || (does_ptr_store && has_byval_input) ||
+                   has_fncall || has_int2ptr;
 
   num_nonlocals_src = num_globals_src + num_ptrinputs + num_nonlocals_inst_src +
                       has_inaccessiblememonly_fns + has_null_block;

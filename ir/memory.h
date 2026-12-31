@@ -224,7 +224,8 @@ class Memory {
 
   smt::expr isBlockAlive(const smt::expr &bid, bool local) const;
 
-  void mkNonlocalValAxioms(const smt::expr &block, bool is_initial_mem) const;
+  void mkNonlocalValAxioms(const smt::expr &block) const;
+  void mkInitialMemAxioms(const smt::expr &block) const;
 
   bool mayalias(const Pointer &p, bool local, unsigned bid,
                 const smt::expr &offset, const smt::expr &bytes, uint64_t align,
