@@ -289,10 +289,13 @@ ostream& operator<<(ostream &os, const MemoryAccess &a) {
   if (a.val == 0)
     return os << " memory(none)";
 
-  if (a.canReadAnything())
-    return a.canWriteAnything() ? os : (os << " memory(read)");
+  if (a.canAccessAnything())
+    return os;
 
-  if (a.canWriteAnything())
+  if (a.canReadAnything() && !a.canWriteSomething())
+    return os << " memory(read)";
+
+  if (a.canWriteAnything() && !a.canReadSomething())
     return os << " memory(write)";
 
   array<const char*, 5> vals = {
