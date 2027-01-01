@@ -9,6 +9,7 @@
 #include "util/unionfind.h"
 #include <algorithm>
 #include <fstream>
+#include <functional>
 #include <set>
 #include <unordered_set>
 
@@ -605,6 +606,8 @@ void Function::unroll(unsigned k) {
   auto &forest = la.getLoopForest();
   auto &sink = getSinkBB();
 
+  unsigned phi_counter = 0;
+
   vector<tuple<BasicBlock*, unsigned, bool>> worklist;
   // insert in reverse order because the worklist is iterated in LIFO
   for (auto I = roots.rbegin(), E = roots.rend(); I != E; ++I) {
@@ -723,12 +726,17 @@ void Function::unroll(unsigned k) {
       }
     }
 
-    // cache of introduced phis
-    map<pair<const BasicBlock*, const Value*>, Phi*> new_phis;
-    unsigned phi_counter = 0;
-
     topSort();
-    DomTree dom_tree(*this, CFG(*this));
+
+    // predecessors in the unrolled CFG
+    unordered_map<const BasicBlock*, vector<BasicBlock*>> preds;
+    for (auto *bb : getBBs()) {
+      for (auto &dst : bb->targets()) {
+        auto &v = preds[&dst];
+        if (find(v.begin(), v.end(), bb) == v.end())
+          v.emplace_back(bb);
+      }
+    }
 
     auto bb_of = [&](const Value *val) {
       for (auto *bb : loop_bbs) {
@@ -746,116 +754,123 @@ void Function::unroll(unsigned k) {
       if (I == users.end())
         continue;
 
-      BasicBlock *bb_val = bb_of(val);
+      auto *orig = const_cast<Value*>(val);
+
+      // the reaching definition at the end of each block
+      unordered_map<const BasicBlock*, Value*> def_at_end;
+      def_at_end[bb_of(val)] = orig;
+      for (auto &[bb, v] : copies) {
+        def_at_end[bb] = v;
+      }
+
+      vector<pair<BasicBlock*, unique_ptr<Phi>>> new_phis;
+
+      function<Value*(BasicBlock*)> read_at_end;
+
+      auto make_phi = [&](BasicBlock *bb) -> Value* {
+        auto phi_ptr
+          = make_unique<Phi>(val->getType(),
+                             val->getName() + "#phi#" +
+                               to_string(phi_counter++));
+        auto *phi = phi_ptr.get();
+        new_phis.emplace_back(bb, std::move(phi_ptr));
+        // record the phi before visiting the predecessors to break cycles
+        def_at_end[bb] = phi;
+
+        for (auto *pred : preds.at(bb)) {
+          phi->addValue(*read_at_end(pred), string(pred->getName()));
+        }
+
+        // remove the phi if it is trivial, i.e., it merges a single value
+        Value *same = nullptr;
+        for (auto &[v, _] : phi->getValues()) {
+          if (v == phi || v == same)
+            continue;
+          if (same)
+            return phi;
+          same = v;
+        }
+        if (!same)
+          return phi;
+
+        for (auto &[_, other] : new_phis) {
+          if (other)
+            other->rauw(*phi, *same);
+        }
+        for (auto &[_, v] : def_at_end) {
+          if (v == phi)
+            v = same;
+        }
+        for (auto &[_, p] : new_phis) {
+          if (p.get() == phi) {
+            p.reset();
+            break;
+          }
+        }
+        return same;
+      };
+
+      read_at_end = [&](BasicBlock *bb) -> Value* {
+        // follow chains of single-predecessor blocks iteratively
+        vector<BasicBlock*> chain;
+        unordered_set<BasicBlock*> seen;
+        Value *ret;
+        while (true) {
+          if (auto I = def_at_end.find(bb); I != def_at_end.end()) {
+            ret = I->second;
+            break;
+          }
+          auto I = preds.find(bb);
+          // not reachable from a definition (dead code); any value will do
+          if (I == preds.end() || I->second.empty() ||
+              !seen.insert(bb).second) {
+            ret = orig;
+            break;
+          }
+          if (I->second.size() > 1) {
+            ret = make_phi(bb);
+            break;
+          }
+          chain.emplace_back(bb);
+          bb = I->second[0];
+        }
+        for (auto *bb : chain) {
+          def_at_end[bb] = ret;
+        }
+        return ret;
+      };
 
       for (auto &[user, user_bb] : I->second) {
         // users inside the loop have been patched already
-        if (bbmap.count(user_bb))
+        if (!user_bb || bbmap.count(user_bb))
           continue;
 
-        // insert a new phi on each dominator exit
-        set<pair<BasicBlock*, Phi*>> added_phis;
-        Phi *first_added_phi = nullptr;
-
-        for (auto &[exit, dst] : exit_edges) {
-          if (!dom_tree.dominates(bb_val, exit))
-            continue;
-
-          if (auto phi = dynamic_cast<Phi*>(user);
-              phi && user_bb == dst) {
-            // Check if the phi uses this value through this predecessor
-            auto &vals = phi->getValues();
-            auto *used_val = val;
-            auto *ex = exit;
-            if (!any_of(vals.begin(), vals.end(),
-                        [&](const auto &p) {
-                          return p.first == used_val && &getBB(p.second) == ex;
-                        }))
+        if (auto *phi = dynamic_cast<Phi*>(user)) {
+          auto vals = phi->getValues();
+          for (auto &[pv, pred_name] : vals) {
+            if (pv != val)
               continue;
+            auto &pred = getBB(pred_name);
+            phi->replace(pred_name, *read_at_end(&pred));
 
-            auto &exit_copies = bbmap.at(exit);
-            auto exit_I = exit_copies.begin(), exit_E = exit_copies.end();
-            for (auto &[bb, val] : copies) {
-              if (++exit_I == exit_E)
-                break;
-              phi->addValue(*val, string((*exit_I)->getName()));
-            }
-            continue;
-          }
-
-          auto &newphi = new_phis[make_pair(dst, val)];
-          if (!newphi) {
-            auto name = val->getName() + "#phi#" + to_string(phi_counter++);
-            auto phi = make_unique<Phi>(val->getType(), std::move(name));
-            newphi = phi.get();
-            dst->addInstr(std::move(phi), true);
-          }
-
-          // we may have multiple edges from the loop into this BB
-          // we need to duplicate the predecessor list for each of the
-          // original incoming BB
-          auto all_preds = newphi->sources();
-          if (find(all_preds.begin(), all_preds.end(), exit->getName()) ==
-                all_preds.end()) {
-            newphi->addValue(*const_cast<Value*>(val), string(exit->getName()));
-            auto &bb_dups = bbmap.at(exit);
-            auto bb_I = bb_dups.begin(), bb_E = bb_dups.end();
-            for (auto &[_, val] : copies) {
-              if (++bb_I == bb_E)
-                break;
-              newphi->addValue(*val, string((*bb_I)->getName()));
-            }
-          }
-
-          if (auto phi = dynamic_cast<Phi*>(user)) {
-            for (auto &[pv, pred] : phi->getValues()) {
-              if (pv == val && dom_tree.dominates(dst, &getBB(pred))){
-                phi->replace(pred, *newphi);
+            // an edge from the loop: add the edges from the copies
+            if (auto I = bbmap.find(&pred); I != bbmap.end()) {
+              for (auto *dup : I->second) {
+                if (dup != &pred)
+                  phi->addValue(*read_at_end(dup), string(dup->getName()));
               }
             }
-          } else if (dynamic_cast<Instr*>(user)) {
-            user->rauw(*val, *newphi);
-            added_phis.emplace(dst, newphi);
-            if (!first_added_phi)
-              first_added_phi = newphi;
           }
+        } else if (dynamic_cast<Instr*>(user)) {
+          // user_bb has no definition, so the value at its entry is the same
+          // as at its end
+          user->rauw(*val, *read_at_end(user_bb));
         }
+      }
 
-        // We have more than 1 dominating exit
-        // add load/stores to avoid complex SSA building algorithms
-        if (added_phis.size() > 1) {
-          static PtrType ptr_type(0);
-          static IntType i32(string("i32"), 32);
-          auto &type = val->getType();
-          auto size_alloc
-            = make_unique<IntConst>(i32, Memory::getStoreByteSize(type));
-          auto *size = size_alloc.get();
-          addConstant(std::move(size_alloc));
-
-          unsigned align = 16;
-          auto name = val->getName() + "#ptr#" + to_string(phi_counter++);
-          auto alloca = make_unique<Alloc>(ptr_type, string(name), *size,
-                                           nullptr, align);
-
-          auto store = [&](auto *bb, const auto *val) {
-            bb->addInstrAt(make_unique<Store>(*alloca.get(),
-                                              *const_cast<Value*>(val), align),
-                           static_cast<const Instr*>(val), false);
-          };
-
-          store(bb_val, val);
-          for (auto &[bb, val] : copies) {
-            store(bb, val);
-          }
-
-          auto load
-            = make_unique<Load>(type, name + "#load", *alloca.get(), align);
-          auto *i = static_cast<Instr*>(user);
-          i->rauw(*first_added_phi, *load.get());
-          user_bb->addInstrAt(std::move(load), i, true);
-
-          getFirstBB().addInstr(std::move(alloca), true);
-        }
+      for (auto &[bb, phi] : new_phis) {
+        if (phi)
+          bb->addInstr(std::move(phi), true);
       }
     }
 
