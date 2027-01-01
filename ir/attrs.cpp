@@ -97,7 +97,7 @@ static ostream& operator<<(ostream &os, FPDenormalAttrs::Type t) {
 }
 
 void FPDenormalAttrs::print(ostream &os, bool is_fp32) const {
-  if (input == IEEE && output == IEEE)
+  if (!is_fp32 && input == IEEE && output == IEEE)
     return;
   os << " denormal-fp-math" << (is_fp32 ? "-f32=" : "=")
      << output << ',' << input;

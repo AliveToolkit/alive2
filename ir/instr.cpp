@@ -2732,6 +2732,8 @@ void FnCall::print(ostream &os) const {
     os << attrs << *arg;
     first = false;
   }
+  if (idx == var_arg_idx)
+    os << "...";
   os << ')' << attrs;
 }
 
