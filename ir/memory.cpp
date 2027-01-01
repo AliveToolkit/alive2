@@ -2180,7 +2180,13 @@ void Memory::mkLocalDisjAddrAxioms(const expr &allocated, const expr &short_bid,
   if (!observesAddresses())
     return;
 
-  unsigned var_bw = bits_ptr_address - align_bits - Pointer::hasLocalBit();
+  // We need at least 1 bit for the address. If the alignment is half of the
+  // address space, the only aligned address is the one with just the local bit.
+  // There are no valid addresses for larger alignments, so use that one as well.
+  unsigned addr_bits = bits_ptr_address - Pointer::hasLocalBit();
+  align_bits = min(align_bits, addr_bits - 1);
+
+  unsigned var_bw = addr_bits - align_bits;
   auto addr_var = expr::mkFreshVar("local_addr", expr::mkUInt(0, var_bw));
   state->addQuantVar(addr_var);
 
