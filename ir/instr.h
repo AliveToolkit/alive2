@@ -1480,6 +1480,26 @@ public:
 };
 
 
+// llvm.get.active.lane.mask: lane i is base + i <u n, without overflow
+class ActiveLaneMask final : public Instr {
+  Value *base, *n;
+
+public:
+  ActiveLaneMask(Type &type, std::string &&name, Value &base, Value &n)
+    : Instr(type, std::move(name)), base(&base), n(&n) {}
+
+  std::vector<Value*> operands() const override;
+  bool propagatesPoison() const override;
+  bool hasSideEffects() const override;
+  void rauw(const Value &what, Value &with) override;
+  void print(std::ostream &os) const override;
+  StateValue toSMT(State &s) const override;
+  smt::expr getTypeConstraints(const Function &f) const override;
+  std::unique_ptr<Instr>
+    dup(Function &f, const std::string &suffix) const override;
+};
+
+
 // Combines the mask and evl arguments of a VP intrinsic into a single mask
 class VPMask final : public Instr {
 public:
