@@ -2598,6 +2598,11 @@ uint64_t FnCall::getMaxAccessSize() const {
   if (attrs.has(FnAttrs::DereferenceableOrNull))
     sz = max(sz, attrs.derefOrNullBytes);
 
+  // Addresses must be wide enough to distinguish the alignment of the returned
+  // pointer from larger ones
+  if (!attrs.isAlloc())
+    sz = max(sz, getAlign());
+
   for (auto &[arg, attrs] : args) {
     // includes byval
     sz = max(sz, attrs.getDerefBytes());
