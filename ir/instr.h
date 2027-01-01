@@ -1480,7 +1480,6 @@ public:
 };
 
 
-// llvm.get.active.lane.mask: lane i is base + i <u n, without overflow
 class ActiveLaneMask final : public Instr {
   Value *base, *n;
 

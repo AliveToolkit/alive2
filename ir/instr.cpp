@@ -5746,8 +5746,6 @@ StateValue ActiveLaneMask::toSMT(State &s) const {
   auto vty = getType().getAsAggregateType();
   unsigned lanes = vty->numElementsConst();
 
-  // wide enough for base + i not to overflow, even if the lane index doesn't
-  // fit in the type of the arguments
   unsigned bw = max(b.bits(), ilog2_ceil(lanes, true)) + 1;
   expr wide_base = b.value.zextOrTrunc(bw);
   expr wide_limit = limit.value.zextOrTrunc(bw);
