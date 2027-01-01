@@ -134,7 +134,7 @@ DisjointExpr<expr>::DisjointExpr(const expr &e, unsigned depth_limit) {
   do {
     // Limit exponential growth
     if ((worklist.size() + vals.size()) >= 32 ||
-        hit_half_memory_limit()) {
+        hit_memory_limit(2)) {
       for (auto &[v, c] : worklist) {
         add(std::move(v), std::move(c));
       }

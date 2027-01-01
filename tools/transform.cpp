@@ -402,7 +402,9 @@ static void instantiate_undef(const Input *in, map<expr, expr> &instances,
   unsigned child = next_child++;
 
   // Bail out if it gets too big. It's unlikely we can solve it anyway.
-  if (instances.size() >= 128 || hit_half_memory_limit())
+  // Each instance is a copy of the formula, and Z3 may need over 10x the memory
+  // of the formula to solve it.
+  if (instances.size() >= 128 || hit_memory_limit(8))
     return;
 
   auto var = in->getUndefVar(ty, child);
@@ -418,7 +420,7 @@ static void instantiate_undef(const Input *in, map<expr, expr> &instances,
   for (auto I = instances.begin(); I != instances.end();
        I = instances.erase(I)) {
 
-    if (hit_half_memory_limit()) {
+    if (hit_memory_limit(8)) {
       instances2.insert(instances.begin(), instances.end());
       break;
     }
@@ -444,7 +446,7 @@ static void instantiate_undef(const Input *in, map<expr, expr> &instances,
 
 static expr preprocess(const Transform &t, const set<expr> &qvars0,
                        const set<expr> &undef_qvars, expr &&e) {
-  if (hit_half_memory_limit())
+  if (hit_memory_limit(2))
     return expr::mkForAll(qvars0, std::move(e));
 
   // eliminate all quantified boolean vars; Z3 gets too slow with those
@@ -456,7 +458,7 @@ static expr preprocess(const Transform &t, const set<expr> &qvars0,
       ++I;
       continue;
     }
-    if (hit_half_memory_limit())
+    if (hit_memory_limit(2))
       break;
 
     expr t = e.subst(var, true);
@@ -472,7 +474,7 @@ static expr preprocess(const Transform &t, const set<expr> &qvars0,
   }
 
   if (config::disable_undef_input || undef_qvars.empty() ||
-      hit_half_memory_limit())
+      hit_memory_limit(2))
     return expr::mkForAll(qvars, std::move(e));
 
   // The source is UB if a noundef input is undef, hence refinement holds

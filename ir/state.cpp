@@ -531,7 +531,7 @@ const StateValue& State::eval(const Value &val, bool quantify_nondet) {
     repls.emplace_back(u, expr::mkFreshVar("undef", u));
   }
 
-  if (hit_half_memory_limit())
+  if (hit_memory_limit(2))
     throw_oom_exception();
 
   unsigned undef_repls = repls.size();
@@ -1425,7 +1425,7 @@ void State::resetUndefVars(bool quantify) {
 StateValue State::rewriteUndef(StateValue &&val, const set<expr> &undef_vars) {
   if (undef_vars.empty())
     return std::move(val);
-  if (hit_half_memory_limit())
+  if (hit_memory_limit(2))
     throw_oom_exception();
 
   vector<pair<expr, expr>> repls;

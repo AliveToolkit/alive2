@@ -25,8 +25,8 @@ void set_random_seed(std::string seed);
 const char *get_random_seed();
 
 void set_memory_limit(uint64_t limit);
-bool hit_memory_limit();
-bool hit_half_memory_limit();
+// returns true if the memory usage is at least limit / divisor
+bool hit_memory_limit(unsigned divisor = 1);
 
 void start_logging(const char *path = "z3_log.txt");
 

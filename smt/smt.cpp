@@ -66,12 +66,8 @@ void set_memory_limit(uint64_t limit) {
   z3_memory_limit = limit;
 }
 
-bool hit_memory_limit() {
-  return Z3_get_estimated_alloc_size() >= z3_memory_limit;
-}
-
-bool hit_half_memory_limit() {
-  return Z3_get_estimated_alloc_size() >= (z3_memory_limit / 2);
+bool hit_memory_limit(unsigned divisor) {
+  return Z3_get_estimated_alloc_size() >= z3_memory_limit / divisor;
 }
 
 void start_logging(const char *path) {
