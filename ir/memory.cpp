@@ -2100,8 +2100,13 @@ void Memory::setState(const Memory::CallState &st,
       if (!modifies.isFalse()) {
         non_local_block_val[bid].type = DATA_ANY;
         auto &stores = stored_pointers[bid];
-        stores.first.clear();
-        stores.second = false;
+        if (!access.canWrite(MemoryAccess::Other).isTrue()) {
+          stores.first.clear();
+          stores.second = true;
+        } else if (access.canRead(MemoryAccess::Other).isTrue()) {
+          stores.first.clear();
+          stores.second = false;
+        }
       }
     }
     assert(idx == written_blocks);
