@@ -1300,6 +1300,8 @@ void StructType::print(ostream &os) const {
   for (unsigned i = 0; i < elements; ++i) {
     if (i != 0)
       os << ", ";
+    if (isPadding(i))
+      os << "padding: ";
     children[i]->print(os);
   }
   os << '}';
