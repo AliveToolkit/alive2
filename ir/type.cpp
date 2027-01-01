@@ -34,7 +34,7 @@ unsigned Type::np_bits(bool fromInt) const {
   if (!fromInt)
     return 1;
   auto bw = bits();
-  return min(bw, (unsigned)divide_up(bw * bits_poison_per_byte, bits_byte));
+  return min(bw, (unsigned)divide_up((uint64_t)bw * bits_poison_per_byte, bits_byte));
 }
 
 expr vscale_var() {
