@@ -1365,14 +1365,20 @@ void FpUnaryOpVerticalZip::print(ostream &os) const {
 StateValue FpUnaryOpVerticalZip::toSMT(State &s) const {
   function<pair<expr, expr>(const expr&)> fn;
 
+  auto retty = getType().getAsAggregateType();
+  unsigned v2idx = 1 + retty->isPadding(1);
+  auto &v2ty = retty->getChild(v2idx);
+
   switch (op) {
   case FrExp:
     fn = [&](const expr &v) {
-      auto frexp = v.frexp();
+      auto [fraction, exponent] = v.frexp();
+      auto vty = v2ty.getAsAggregateType();
+      exponent = exponent.sextOrTrunc((vty ? vty->getChild(0) : v2ty).bits());
       expr cond = v.isNaN() || v.isInf();
-      expr nondet = s.getFreshNondetVar("frexp", frexp.second);
-      return make_pair(expr::mkIf(cond, v, frexp.first),
-                       expr::mkIf(cond, nondet, frexp.second));
+      expr nondet = s.getFreshNondetVar("frexp", exponent);
+      return make_pair(expr::mkIf(cond, v, fraction),
+                       expr::mkIf(cond, nondet, exponent));
     };
     break;
   }
@@ -1401,18 +1407,16 @@ StateValue FpUnaryOpVerticalZip::toSMT(State &s) const {
       v1s.emplace_back(std::move(v1));
       v2s.emplace_back(std::move(v2));
     }
-    auto retty = getType().getAsAggregateType();
-    unsigned v2idx = 1 + retty->isPadding(1);
     vals.emplace_back(
       retty->getChild(0).getAsAggregateType()->aggregateVals(v1s));
     vals.emplace_back(
-      retty->getChild(v2idx).getAsAggregateType()->aggregateVals(v2s));
+      v2ty.getAsAggregateType()->aggregateVals(v2s));
   } else {
     auto [v1, v2] = scalar(v, val->getType());
     vals.emplace_back(std::move(v1));
     vals.emplace_back(std::move(v2));
   }
-  return getType().getAsAggregateType()->aggregateVals(vals);
+  return retty->aggregateVals(vals);
 }
 
 expr FpUnaryOpVerticalZip::getTypeConstraints(const Function &f) const {
@@ -1423,7 +1427,7 @@ expr FpUnaryOpVerticalZip::getTypeConstraints(const Function &f) const {
     unsigned v2idx = 1 + ty->isPadding(1);
     c &= ty->numElementsExcludingPadding() == 2 &&
          ty->getChild(0) == val->getType() &&
-         ty->getChild(v2idx).enforceIntOrVectorType(32);
+         ty->getChild(v2idx).enforceIntOrVectorType();
   }
   return c;
 }
