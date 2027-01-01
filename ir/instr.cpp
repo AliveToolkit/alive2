@@ -5718,6 +5718,60 @@ unique_ptr<Instr> VectorInsert::dup(Function &f, const string &suffix) const {
 }
 
 
+vector<Value*> ActiveLaneMask::operands() const {
+  return { base, n };
+}
+
+bool ActiveLaneMask::propagatesPoison() const {
+  return true;
+}
+
+bool ActiveLaneMask::hasSideEffects() const {
+  return false;
+}
+
+void ActiveLaneMask::rauw(const Value &what, Value &with) {
+  RAUW(base);
+  RAUW(n);
+}
+
+void ActiveLaneMask::print(ostream &os) const {
+  os << getName() << " = get.active.lane.mask " << getType() << ' ' << *base
+     << ", " << *n;
+}
+
+StateValue ActiveLaneMask::toSMT(State &s) const {
+  auto &b = s[*base];
+  auto &limit = s[*n];
+  auto vty = getType().getAsAggregateType();
+  unsigned lanes = vty->numElementsConst();
+
+  unsigned bw = max(b.bits(), ilog2_ceil(lanes, true)) + 1;
+  expr wide_base = b.value.zextOrTrunc(bw);
+  expr wide_limit = limit.value.zextOrTrunc(bw);
+  expr np = b.non_poison && limit.non_poison;
+
+  vector<StateValue> vals;
+  for (unsigned i = 0; i != lanes; ++i) {
+    expr active = (wide_base + expr::mkUInt(i, bw)).ult(wide_limit);
+    vals.emplace_back(active.toBVBool(), expr(np));
+  }
+  return vty->aggregateVals(vals);
+}
+
+expr ActiveLaneMask::getTypeConstraints(const Function &f) const {
+  return Value::getTypeConstraints() &&
+         getType().enforceVectorType() &&
+         getType().enforceIntOrVectorType(1) &&
+         base->getType().enforceIntType() &&
+         base->getType() == n->getType();
+}
+
+unique_ptr<Instr> ActiveLaneMask::dup(Function &f, const string &suffix) const {
+  return make_unique<ActiveLaneMask>(getType(), getName() + suffix, *base, *n);
+}
+
+
 vector<Value*> VPMask::operands() const {
   return { mask, evl };
 }

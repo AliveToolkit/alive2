@@ -1369,6 +1369,12 @@ public:
       ret = make_unique<VectorInsert>(*ty, value_name(i), *a, *b, idx);
       break;
     }
+    case llvm::Intrinsic::get_active_lane_mask: {
+      PARSE_BINOP();
+      handleIntrinsicArgAttrs(i, {&a, &b});
+      ret = make_unique<ActiveLaneMask>(*ty, value_name(i), *a, *b);
+      break;
+    }
     case llvm::Intrinsic::vp_merge: {
       PARSE_QUADOP();
       handleIntrinsicArgAttrs(i, {&a, &b, &c, &d});
